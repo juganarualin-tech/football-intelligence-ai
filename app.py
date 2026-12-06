@@ -126,7 +126,7 @@ def health():
 async def matches(date_from: Optional[str]=None, date_to: Optional[str]=None):
     today = date.today()
     start = date_from or today.isoformat()
-    end = date_to or (today + timedelta(days=7)).isoformat()
+    end = date_to or (today + timedelta(days=1)).isoformat()
     data = await fd_get("/matches", {"dateFrom":start,"dateTo":end})
     return {"matches":data.get("matches",[]), "count":len(data.get("matches",[])),
             "source":"football-data.org", "updated_at":datetime.now(timezone.utc).isoformat()}
@@ -164,7 +164,7 @@ async def refresh(x_admin_token: Optional[str]=Header(default=None)):
         raise HTTPException(503,"Configurează FOOTBALL_DATA_TOKEN.")
     today=date.today()
     start=today.isoformat()
-    end=(today+timedelta(days=7)).isoformat()
+    end=(today+timedelta(days=0)).isoformat()
     matches_data=await fd_get("/matches",{"dateFrom":start,"dateTo":end})
     # Table calls are limited: fetch each unique competition once; tolerate unsupported free-tier competitions.
     competitions={m.get("competition",{}).get("code") for m in matches_data.get("matches",[])}
@@ -203,7 +203,7 @@ async def refresh(x_admin_token: Optional[str]=Header(default=None)):
 def predictions(status: Optional[str]=None):
     with db() as con:
         if status:
-            rows=con.execute("SELECT * FROM predictions WHERE status=? ORDER BY kickoff",(status,)).fetchall()
+            rows=con.execute("SELECT * FROM predictions WHERE status=? ORDER BY confidence DESC, kickoff",(status,)).fetchall()
         else:
             rows=con.execute("SELECT * FROM predictions ORDER BY kickoff DESC LIMIT 300").fetchall()
     return {"predictions":[dict(r) for r in rows]}
