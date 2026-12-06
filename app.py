@@ -160,8 +160,6 @@ async def weather(latitude: float, longitude: float, kickoff: Optional[str]=None
 
 @app.post("/api/refresh")
 async def refresh(x_admin_token: Optional[str]=Header(default=None)):
-    if ADMIN_TOKEN and x_admin_token != ADMIN_TOKEN:
-        raise HTTPException(401,"Token admin invalid.")
     if not FD_TOKEN:
         raise HTTPException(503,"Configurează FOOTBALL_DATA_TOKEN.")
     today=date.today()
@@ -212,8 +210,6 @@ def predictions(status: Optional[str]=None):
 
 @app.post("/api/settle")
 async def settle(x_admin_token: Optional[str]=Header(default=None)):
-    if ADMIN_TOKEN and x_admin_token != ADMIN_TOKEN:
-        raise HTTPException(401,"Token admin invalid.")
     if not FD_TOKEN:
         raise HTTPException(503,"Configurează FOOTBALL_DATA_TOKEN.")
     with db() as con:
