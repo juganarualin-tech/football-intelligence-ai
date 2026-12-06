@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="ro"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#10251f"><link rel="manifest" href="/static/manifest.json">
+<title>Football Intelligence AI</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1512;--panel:#14231d;--muted:#a9b9b0;--green:#69e6a4;--line:#294237}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#f2f7f3;font:15px system-ui, sans-serif}
+header{background:#10251f;padding:22px 18px;border-bottom:1px solid var(--line)}
+main{max-width:900px;margin:auto;padding:16px;display:grid;gap:14px}
+h1{font-size:23px;margin:0}h2{font-size:17px;margin:0 0 12px}
+p{color:var(--muted);line-height:1.45}.sub{font-size:12px;color:#a8c9b6}
+nav{display:flex;gap:8px;margin-top:16px}button,select{background:#20382d;color:white;border:1px solid var(--line);border-radius:10px;padding:11px 13px;font:inherit}
+button.active{background:#1b5940;border-color:var(--green)}button.primary{background:#17633f;border:0}
+.panel,.match{background:var(--panel);border:1px solid var(--line);border-radius:15px;padding:15px}
+.row{display:flex;justify-content:space-between;gap:10px;align-items:center}.muted{color:var(--muted)}
+.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+.metric{background:#20342b;padding:13px;border-radius:12px}.metric b{font-size:22px;display:block}
+.pill{font-size:11px;border:1px solid #947b34;color:#f3d982;border-radius:30px;padding:4px 8px}
+.match{display:grid;gap:10px}.teams{font-weight:700;font-size:17px}
+.small{font-size:12px;color:var(--muted)}.hidden{display:none}.stack{display:grid;gap:10px}
+a{color:var(--green)}.warn{color:#f3d982}
+@media(min-width:650px){.grid3{grid-template-columns:repeat(3,1fr)}}
+</style></head>
+<body>
+<header><div class="row"><div><div class="sub">⚽ FOOTBALL INTELLIGENCE AI · 3.0</div><h1>Analiză fotbalistică</h1><div class="sub">Date verificabile · model statistic · istoric transparent</div></div><span class="pill">MVP</span></div>
+<nav><button class="active" data-tab="matches">Meciuri</button><button data-tab="picks">Pronosticuri</button><button data-tab="stats">Istoric</button></nav></header>
+<main>
+<section class="panel"><div class="row"><div><h2>Conexiune date</h2><div id="health" class="small">Se verifică...</div></div><button class="primary" id="refresh">Actualizează</button></div><p class="small">Programul și clasamentele provin din football-data.org. Vremea din Open-Meteo. Știrile din fluxuri RSS.</p></section>
+<section id="matches" class="stack"><div class="panel"><h2>Meciuri în următoarele 7 zile</h2><div id="matchList" class="stack">Se încarcă...</div></div></section>
+<section id="picks" class="stack hidden"><div class="panel"><h2>Pronosticuri calculate</h2><div id="pickList">Se încarcă...</div></div></section>
+<section id="stats" class="stack hidden"><div class="panel"><h2>Performanță istorică</h2><div id="statsBox"></div></div></section>
+<section class="panel"><h2>Limitări cunoscute</h2><p class="small">Formații oficiale, accidentări și suspendări nu sunt inventate și nu sunt incluse în predicția de bază dacă furnizorul nu le oferă. Cornerele sunt dezactivate până la conectarea unei surse care livrează statistici de cornere. Probabilitățile sunt estimări experimentale, nu garanții și nu recomandări de pariere.</p></section>
+</main>
+<script>
+const $=s=>document.querySelector(s);
+async function api(path,opts={}){const r=await fetch(path,opts);if(!r.ok)throw Error((await r.json()).detail||r.statusText);return r.json()}
+function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+async function loadHealth(){try{let h=await api('/api/health');$('#health').textContent=h.football_data_configured?'API fotbal conectat · '+h.now:'API fotbal neconfigurat · adaugă tokenul';}catch(e){$('#health').textContent='Server indisponibil: '+e.message}}
+async function loadMatches(){try{let d=await api('/api/matches');$('#matchList').innerHTML=d.matches.length?d.matches.map(m=>`<div class="match"><div class="row"><span class="small">${esc(m.competition?.name||'Competiție')}</span><span class="small">${new Date(m.utcDate).toLocaleString('ro-RO')}</span></div><div class="teams">${esc(m.homeTeam?.name)} — ${esc(m.awayTeam?.name)}</div><div class="small">${esc(m.status)} · ${esc(m.venue||'Stadion nespecificat')}</div><div class="small"><a href="/api/news?team=${encodeURIComponent(m.homeTeam?.name||'')}" target="_blank">Știri gazde</a> · <a href="/api/news?team=${encodeURIComponent(m.awayTeam?.name||'')}" target="_blank">Știri oaspeți</a></div></div>`).join(''):'Nu există meciuri returnate pentru intervalul ales.'}catch(e){$('#matchList').textContent=e.message}}
+async function loadPicks(){try{let d=await api('/api/predictions');$('#pickList').innerHTML=d.predictions.length?d.predictions.map(p=>`<div class="match"><div class="row"><span class="small">${esc(p.competition||'')}</span><span class="pill">${esc(p.status)}</span></div><b>${esc(p.home_team)} — ${esc(p.away_team)}</b><div class="row"><span>${esc(p.market)}: <b>${esc(p.selection)}</b></span><b>${(p.probability*100).toFixed(1)}%</b></div><div class="small">Încredere model: ${esc(p.confidence)} · ${esc(p.rationale)}</div>${p.actual_result?`<div class="small">Scor: ${esc(p.actual_result)}</div>`:''}</div>`).join(''):'Nu există pronosticuri încă. Apasă Actualizează.'}catch(e){$('#pickList').textContent=e.message}}
+async function loadStats(){try{let s=await api('/api/stats');$('#statsBox').innerHTML=`<div class="grid"><div class="metric"><span class="small">Pronosticuri încheiate</span><b>${s.settled}</b></div><div class="metric"><span class="small">Rată reușită</span><b>${s.hit_rate===null?'—':(s.hit_rate*100).toFixed(1)+'%'}</b></div><div class="metric"><span class="small">Câștigate</span><b>${s.won}</b></div><div class="metric"><span class="small">Pierdute</span><b>${s.lost}</b></div></div><p class="small">${s.pending} în așteptare. ${esc(s.warning)}</p>`}catch(e){$('#statsBox').textContent=e.message}}
+async function reload(){await Promise.all([loadHealth(),loadMatches(),loadPicks(),loadStats()])}
+$('#refresh').onclick=async()=>{try{$('#refresh').textContent='Actualizez...';await api('/api/refresh',{method:'POST'});await reload()}catch(e){alert(e.message)}finally{$('#refresh').textContent='Actualizează'}};
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('active',x===b));['matches','picks','stats'].forEach(id=>$('#'+id).classList.toggle('hidden',id!==b.dataset.tab));});
+reload();
+if('serviceWorker' in navigator)navigator.serviceWorker.register('/static/sw.js').catch(()=>{});
+</script></body></html>
