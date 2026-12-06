@@ -205,7 +205,7 @@ def predictions(status: Optional[str]=None):
         if status:
             rows=con.execute("SELECT * FROM predictions WHERE status=? ORDER BY confidence DESC, kickoff",(status,)).fetchall()
         else:
-            rows=con.execute("SELECT * FROM predictions ORDER BY confidence DESC, kickoff DESC LIMIT 300).fetchall()
+            rows=con.execute("SELECT * FROM predictions ORDER BY confidence DESC, kickoff DESC LIMIT 300").fetchall()
     return {"predictions":[dict(r) for r in rows]}
 
 @app.post("/api/settle")
