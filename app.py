@@ -148,7 +148,7 @@ async def news(team: str):
 async def weather(latitude: float, longitude: float, kickoff: Optional[str]=None):
     params={"latitude":latitude,"longitude":longitude,
             "hourly":"temperature_2m,precipitation_probability,precipitation,wind_speed_10m",
-            "forecast_days":7,"timezone":"auto"}
+            "forecast_days":1,"timezone":"auto"}
     async with httpx.AsyncClient(timeout=20) as client:
         r=await client.get("https://api.open-meteo.com/v1/forecast",params=params)
         r.raise_for_status()
@@ -164,7 +164,7 @@ async def refresh(x_admin_token: Optional[str]=Header(default=None)):
         raise HTTPException(503,"Configurează FOOTBALL_DATA_TOKEN.")
     today=date.today()
     start=today.isoformat()
-    end=(today+timedelta(days=0)).isoformat()
+    end=(today+timedelta(days=1)).isoformat()
     matches_data=await fd_get("/matches",{"dateFrom":start,"dateTo":end})
     # Table calls are limited: fetch each unique competition once; tolerate unsupported free-tier competitions.
     competitions={m.get("competition",{}).get("code") for m in matches_data.get("matches",[])}
