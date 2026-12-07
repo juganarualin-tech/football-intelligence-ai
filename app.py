@@ -94,3 +94,468 @@ def init_db():
 
 async def reserve_api_call():
     # Free football-data plan: at most 10 requests/minute per process.
+    async with api_lock:
+        loop = asyncio.get_running_loop()
+        while True:
+            now = loop.time()
+            while api_calls and now - api_calls[0] >= 61:
+                api_calls.popleft()
+            if len(api_calls) < 10:
+                api_calls.append(now)
+                return
+            await asyncio.sleep(max(0.1, 61 - (now - api_calls[0])))
+
+async def fd_get(path, params=None, extra_headers=None):
+    if not FD_TOKEN:
+        raise HTTPException(503, "Lipsește FOOTBALL_DATA_TOKEN. Adaugă tokenul gratuit în variabilele de mediu.")
+    await reserve_api_call()
+    async with httpx.AsyncClient(timeout=25) as client:
+        r = await client.get(FD_BASE + path, params=params,
+                             headers={"X-Auth-Token": FD_TOKEN, **(extra_headers or {})})
+    if r.status_code == 429:
+        raise HTTPException(429, "Limită API atinsă. Datele existente au fost păstrate.")
+    if r.status_code == 403:
+        raise HTTPException(403, "Competiția sau informația nu este inclusă în planul API.")
+    r.raise_for_status()
+    return r.json()
+
+def utc(value):
+    try:
+        t = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return t.astimezone(timezone.utc) if t.tzinfo else None
+    except (AttributeError, ValueError, TypeError):
+        return None
+
+
+def team_id(match, side):
+    return (match.get(side + "Team") or {}).get("id")
+
+
+def regulation_score(match):
+    score = match.get("score") or {}
+    result = (score.get("regularTime") if score.get("duration") in
+              ("EXTRA_TIME", "PENALTY_SHOOTOUT") else score.get("fullTime")) or {}
+    h, a = result.get("home"), result.get("away")
+    if type(h) is int and type(a) is int and h >= 0 and a >= 0:
+        return h, a
+    return None
+
+
+def historical_games(matches, cutoff):
+    games = []
+    seen = set()
+    for m in matches:
+        t = utc(m.get("utcDate"))
+        h, a = team_id(m, "home"), team_id(m, "away")
+        score = regulation_score(m)
+        mid = m.get("id")
+        if (m.get("status") != "FINISHED" or not t or t >= cutoff
+                or not h or not a or h == a or not score or mid is None or mid in seen):
+            continue
+        age = (cutoff - t).total_seconds() / 86400
+        if age > HISTORY_DAYS:
+            continue
+        seen.add(mid)
+        games.append((t, h, a, *score, 2 ** (-age / HALF_LIFE_DAYS)))
+    return sorted(games)
+
+
+def fit_strengths(games):
+    # Poisson multiplicativ regularizat, cu forțe atac/apărare ajustate după adversar.
+    # Ponderile temporale oferă mai multă importanță formei recente.
+    if len(games) < 25:
+        return None
+    teams = {g[1] for g in games} | {g[2] for g in games}
+    w = sum(g[5] for g in games)
+    base_h = (sum(g[3]*g[5] for g in games) + 1.4*10)/(w+10)
+    base_a = (sum(g[4]*g[5] for g in games) + 1.1*10)/(w+10)
+    attack, defence = dict.fromkeys(teams, 1.0), dict.fromkeys(teams, 1.0)
+    prior = 6.0
+    for _ in range(35):
+        an, ad = dict.fromkeys(teams, prior), dict.fromkeys(teams, prior)
+        dn, dd = dict.fromkeys(teams, prior), dict.fromkeys(teams, prior)
+        for _, h, a, hg, ag, wt in games:
+            an[h] += wt*hg; ad[h] += wt*base_h*defence[a]
+            an[a] += wt*ag; ad[a] += wt*base_a*defence[h]
+            dn[h] += wt*ag; dd[h] += wt*base_a*attack[a]
+            dn[a] += wt*hg; dd[a] += wt*base_h*attack[h]
+        attack = {t: 0.5*attack[t]+0.5*an[t]/ad[t] for t in teams}
+        defence = {t: 0.5*defence[t]+0.5*dn[t]/dd[t] for t in teams}
+    def rates(h, a):
+        return (max(.15,min(4.5,base_h*attack[h]*defence[a])),
+                max(.15,min(4.5,base_a*attack[a]*defence[h])))
+    # Estimare regularizată a corecției Dixon–Coles pe scoruri observate.
+    # Nu este o validare out-of-sample; parametrul rămâne deliberat conservator.
+    observations = [(hg, ag, *rates(h,a), wt) for _,h,a,hg,ag,wt in games
+                    if hg <= 1 and ag <= 1]
+    candidates = [i/100 for i in range(-10, 11)]
+    def objective(rho):
+        factors = [(dc_factor(hg,ag,lh,la,rho),wt) for hg,ag,lh,la,wt in observations]
+        if any(f <= 0 for f,_ in factors):
+            return -math.inf
+        return sum(wt*math.log(f) for f,wt in factors) - 25*rho*rho
+    rho = max(candidates, key=objective)
+    return rates, rho, teams
+
+
+def dc_factor(i,j,lh,la,rho):
+    if (i,j)==(0,0): return 1-lh*la*rho
+    if (i,j)==(0,1): return 1+lh*rho
+    if (i,j)==(1,0): return 1+la*rho
+    if (i,j)==(1,1): return 1-rho
+    return 1.0
+
+
+def score_distribution(lh, la, rho):
+    # Distribuția exactă discretizată; 0–20 goluri per echipă, apoi normalizare.
+    # Se limitează rho pentru a garanta ponderi pozitive.
+    rho = max(-0.99/max(lh,la), min(rho, .99/(lh*la), .99))
+    def poisson(lam):
+        p = [math.exp(-lam)]
+        for k in range(1,21): p.append(p[-1]*lam/k)
+        return p
+    ph, pa = poisson(lh), poisson(la)
+    scores = {(i,j): x*y*dc_factor(i,j,lh,la,rho)
+              for i,x in enumerate(ph) for j,y in enumerate(pa)}
+    total = sum(scores.values())
+    return {k:v/total for k,v in scores.items()}
+
+
+def probabilities(scores):
+    p1 = sum(v for (i,j),v in scores.items() if i>j)
+    px = sum(v for (i,j),v in scores.items() if i==j)
+    p2 = sum(v for (i,j),v in scores.items() if i<j)
+    o15 = sum(v for (i,j),v in scores.items() if i+j>=2)
+    o25 = sum(v for (i,j),v in scores.items() if i+j>=3)
+    btts = sum(v for (i,j),v in scores.items() if i>0 and j>0)
+    return {"1":p1,"X":px,"2":p2,"1X":p1+px,"X2":px+p2,"12":p1+p2,
+            "Over 1.5":o15,"Over 2.5":o25,"Under 2.5":1-o25,
+            "BTTS Yes":btts,"BTTS No":1-btts}
+
+
+def simulate(scores, seed):
+    # Monte Carlo 10.000 de scoruri; procentele afișate provin din distribuția exactă,
+    # nu din eșantionul aleatoriu. Simularea este un rezumat de scenarii.
+    rng = random.Random(seed)
+    keys, cdf, acc = list(scores), [], 0.0
+    for v in scores.values():
+        acc += v; cdf.append(acc)
+    cdf[-1] = 1.0
+    outcomes = defaultdict(int)
+    for _ in range(10000): outcomes[keys[bisect_left(cdf,rng.random())]] += 1
+    return max(outcomes, key=outcomes.get)
+
+
+def team_form(games, tid):
+    rows = [g for g in games if tid in g[1:3]]
+    form = []
+    for _,h,a,hg,ag,_ in rows[-5:]:
+        gf,ga = (hg,ag) if tid==h else (ag,hg)
+        form.append("V" if gf>ga else "E" if gf==ga else "Î")
+    return rows, "".join(form) or "n/d"
+
+
+def choose_picks(match, games, fit, weather_note="Meteo: indisponibilă"):
+    if not fit: return []
+    h,a = team_id(match,"home"), team_id(match,"away")
+    rates,rho,teams = fit
+    if h not in teams or a not in teams: return []
+    home_rows,hform = team_form(games,h)
+    away_rows,aform = team_form(games,a)
+    if min(len(home_rows),len(away_rows)) < 5: return []
+    lh,la = rates(h,a)
+    scores = score_distribution(lh,la,rho)
+    probs = probabilities(scores)
+    scenario = simulate(scores, match["id"])
+    markets = [("1X2",("1","X","2")),("Double chance",("1X","X2","12")),
+               ("Over/Under",("Over 1.5","Over 2.5","Under 2.5")),
+               ("BTTS",("BTTS Yes","BTTS No"))]
+    kickoff = utc(match.get("utcDate"))
+    rest = [round((kickoff-r[-1][0]).total_seconds()/86400,1) for r in (home_rows,away_rows)]
+    h2h = sum({g[1],g[2]}=={h,a} for g in games)
+    lineups = [(match.get(side+"Team") or {}).get("lineup") for side in ("home","away")]
+    lineup_note = ("Formații furnizate: " + "/".join(str(len(x) if isinstance(x,list) else 0) for x in lineups)
+                   if any(isinstance(x,list) and x for x in lineups) else "Formații indisponibile")
+    formations = [(match.get(side+"Team") or {}).get("formation") for side in ("home","away")]
+    if any(formations): lineup_note += " (" + "/".join(str(x or "n/d") for x in formations) + ")"
+    rationale = (f"Poisson regularizat + Dixon–Coles (rho={rho:.2f}); goluri estimate {lh:.2f}–{la:.2f}; "
+                 f"{len(games)} rezultate în competiție; eșantioane echipe {len(home_rows)}/{len(away_rows)}; "
+                 f"forma ultimelor 5 (vechi→nou) {hform}/{aform}; "
+                 f"10.000 simulări, scor modal simulat {scenario[0]}–{scenario[1]}. "
+                 f"Context (fără ajustare nevalidată): repaus în competiție {rest[0]}/{rest[1]} zile; "
+                 f"H2H {h2h}; {lineup_note}; {weather_note}. Accidentări, suspendări și xG reale: neintegrate.")
+    picks=[]
+    for market, selections in markets:
+        selection=max(selections,key=probs.get)
+        prob=probs[selection]
+        if prob < MIN_PROBABILITY: continue
+        # Confidence is data coverage, never a guarantee or validated calibration.
+        confidence="MEDIUM" if min(len(home_rows),len(away_rows))>=10 else "LOW"
+        picks.append(dict(market=market,selection=selection,probability=round(prob,4),
+                          confidence=confidence,rationale=rationale))
+    return sorted(picks,key=lambda p:p["probability"],reverse=True)[:MAX_PICKS]
+
+
+async def weather_for_match(match):
+    venue = match.get("venue")
+    # Nu presupunem stadionul sau orașul dacă lipsesc coordonatele verificate.
+    coords = VENUE_COORDS.get(venue) if isinstance(venue,str) else None
+    if not isinstance(coords,(list,tuple)) or len(coords)!=2:
+        return "Meteo: coordonate stadion indisponibile"
+    try:
+        lat,lon=map(float,coords)
+        if not (-90<=lat<=90 and -180<=lon<=180): raise ValueError()
+        kickoff=utc(match.get("utcDate"))
+        hour=kickoff.replace(minute=0,second=0,microsecond=0).strftime("%Y-%m-%dT%H:%M")
+        params=dict(latitude=lat,longitude=lon,timezone="GMT",forecast_days=3,
+                    hourly="temperature_2m,precipitation,wind_speed_10m")
+        async with httpx.AsyncClient(timeout=10) as client:
+            r=await client.get("https://api.open-meteo.com/v1/forecast",params=params)
+            r.raise_for_status()
+        data=r.json()["hourly"]; i=data["time"].index(hour)
+        temp,rain,wind=(data[k][i] for k in ("temperature_2m","precipitation","wind_speed_10m"))
+        if any(x is None for x in (temp,rain,wind)): raise ValueError()
+        return f"Meteo Open-Meteo: {temp}°C, precipitații {rain} mm, vânt {wind} km/h"
+    except Exception:
+        return "Meteo: prognoză indisponibilă"
+
+
+@app.get("/")
+def home():
+    return FileResponse(APP_DIR / "static" / "index.html")
+
+@app.get("/api/health")
+def health():
+    return {"ok":True,"version":MODEL_VERSION,"football_data_configured":bool(FD_TOKEN),
+            "last_settlement":last_settlement,"settle_interval_seconds":SETTLE_INTERVAL,
+            "db": "sqlite", "now":datetime.now(timezone.utc).isoformat()}
+
+@app.get("/api/matches")
+async def matches(date_from: Optional[str]=None, date_to: Optional[str]=None):
+    today = date.today()
+    start = date_from or today.isoformat()
+    end = date_to or (today + timedelta(days=1)).isoformat()
+    data = await fd_get("/matches", {"dateFrom":start,"dateTo":end})
+    return {"matches":data.get("matches",[]), "count":len(data.get("matches",[])),
+            "source":"football-data.org", "updated_at":datetime.now(timezone.utc).isoformat()}
+
+@app.get("/api/news")
+async def news(team: str):
+    # Google News RSS is a discovery feed, not a verified injury/lineup source.
+    query = httpx.QueryParams({"q":f'"{team}" football',"hl":"en","gl":"GB","ceid":"GB:en"})
+    url = "https://news.google.com/rss/search?" + str(query)
+    async with httpx.AsyncClient(timeout=20, headers={"User-Agent":"FootballIntelligenceAI/3.0"}) as client:
+        r = await client.get(url)
+        r.raise_for_status()
+    feed = feedparser.parse(r.text)
+    return {"team":team,"items":[{"title":e.get("title"),"url":e.get("link"),
+            "published":e.get("published")} for e in feed.entries[:10]],
+            "note":"Titlurile sunt rezultate RSS; verifică sursa originală. Nu sunt confirmări automate de accidentări."}
+
+@app.get("/api/weather")
+async def weather(latitude: float, longitude: float, kickoff: Optional[str]=None):
+    params={"latitude":latitude,"longitude":longitude,
+            "hourly":"temperature_2m,precipitation_probability,precipitation,wind_speed_10m",
+            "forecast_days":1,"timezone":"auto"}
+    async with httpx.AsyncClient(timeout=20) as client:
+        r=await client.get("https://api.open-meteo.com/v1/forecast",params=params)
+        r.raise_for_status()
+    data=r.json()
+    # Caller should match the kickoff hour to hourly.time; return forecast series, not a guessed match value.
+    return {"source":"Open-Meteo","latitude":latitude,"longitude":longitude,
+            "hourly":data.get("hourly",{}),"timezone":data.get("timezone"),
+            "attribution":"Weather data by Open-Meteo (CC BY 4.0)."}
+
+def save_forecast(match, picks):
+    # Păstrăm fiecare versiune anterioară; doar ultima selecție pre-meci este evaluată.
+    # Nu modificăm rezultate încheiate sau predicții ale meciurilor deja începute.
+    now = datetime.now(timezone.utc)
+    kickoff = utc(match.get("utcDate"))
+    if not kickoff or kickoff <= now or match.get("status") not in ("SCHEDULED","TIMED"):
+        return 0
+    with db() as con:
+        con.execute("BEGIN IMMEDIATE")
+        old = con.execute("SELECT * FROM predictions WHERE match_id=?",(match["id"],)).fetchall()
+        if any(r["status"]!="PENDING" or not utc(r["kickoff"]) or utc(r["kickoff"])<=now for r in old):
+            return 0
+        stamp = now.isoformat()
+        for row in old:
+            con.execute("INSERT INTO prediction_revisions(match_id,archived_at,snapshot) VALUES(?,?,?)",
+                        (match["id"],stamp,json.dumps(dict(row),ensure_ascii=False)))
+        con.execute("DELETE FROM predictions WHERE match_id=? AND status='PENDING'",(match["id"],))
+        for pick in picks:
+            con.execute("""INSERT INTO predictions
+                (match_id,kickoff,home_team,away_team,competition,market,selection,
+                 probability,confidence,rationale,source_updated,created_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (match["id"],match["utcDate"],match["homeTeam"]["name"],match["awayTeam"]["name"],
+                 (match.get("competition") or {}).get("name"),pick["market"],pick["selection"],
+                 pick["probability"],pick["confidence"],pick["rationale"],stamp,stamp))
+    return len(picks)
+
+
+@app.post("/api/refresh")
+async def refresh(x_admin_token: Optional[str]=Header(default=None)):
+    if not FD_TOKEN:
+        raise HTTPException(503,"Configurează FOOTBALL_DATA_TOKEN.")
+    if refresh_lock.locked():
+        raise HTTPException(409,"O actualizare este deja în curs.")
+    async with refresh_lock:
+        now=datetime.now(timezone.utc)
+        today=now.date()
+        params={"dateFrom":today.isoformat(),"dateTo":(today+timedelta(days=2)).isoformat()}
+        # Unfold lineups doar dacă abonamentul le oferă; nu inventăm date lipsă.
+        try:
+            data=await fd_get("/matches",params,{"X-Unfold-Lineups":"true"})
+        except HTTPException as e:
+            if e.status_code!=403: raise
+            data=await fd_get("/matches",params)
+        fixtures=[m for m in data.get("matches",[]) if m.get("status") in ("TIMED","SCHEDULED")
+                  and utc(m.get("utcDate")) and utc(m["utcDate"])>now]
+        groups=defaultdict(list)
+        for m in fixtures:
+            code=(m.get("competition") or {}).get("code")
+            if code: groups[code].append(m)
+        updated=0; skipped=0; errors=[]
+        for code, matches in groups.items():
+            try:
+                history=await fd_get(f"/competitions/{code}/matches",{
+                    "status":"FINISHED","dateFrom":(today-timedelta(days=HISTORY_DAYS)).isoformat(),
+                    "dateTo":today.isoformat()})
+                games=historical_games(history.get("matches",[]),now)
+                fit=fit_strengths(games)
+            except Exception as e:
+                logger.warning("History %s: %s",code,e)
+                errors.append(code); skipped+=len(matches); continue
+            for m in matches:
+                if not fit or any(len(team_form(games,team_id(m,side))[0])<5 for side in ("home","away")):
+                    skipped+=1; continue
+                weather_note=await weather_for_match(m)
+                picks=choose_picks(m,games,fit,weather_note)
+                updated+=save_forecast(m,picks)
+        stamp=datetime.now(timezone.utc).isoformat()
+        details={"fixtures":len(fixtures),"new_predictions":updated,"skipped_matches":skipped,
+                 "competition_errors":errors,"model":MODEL_VERSION}
+        with db() as con:
+            con.execute("INSERT INTO refresh_log(refreshed_at,status,details) VALUES(?,?,?)",
+                        (stamp,"PARTIAL" if skipped or errors else "OK",json.dumps(details)))
+        return {"ok":True,**details,"updated_at":stamp,
+                "note":"Maxim 3 selecții pre-meci. Date insuficiente: estimările existente rămân neschimbate. Procente necalibrate."}
+
+@app.get("/api/predictions")
+def predictions(status: Optional[str]=None):
+    with db() as con:
+        if status:
+            rows=con.execute("SELECT * FROM predictions WHERE status=? ORDER BY probability DESC,kickoff DESC,id",(status,)).fetchall()
+        else:
+            rows=con.execute("SELECT * FROM predictions ORDER BY probability DESC,kickoff DESC,id LIMIT 300").fetchall()
+    result=[]; counts=defaultdict(int)
+    for row in rows:
+        if row["status"]=="PENDING":
+            if counts[row["match_id"]]>=MAX_PICKS: continue
+            counts[row["match_id"]]+=1
+        result.append(dict(row))
+    return {"predictions":result}
+
+def prediction_won(market, selection, hg, ag):
+    actual = "1" if hg > ag else ("X" if hg == ag else "2")
+    if market == "1X2" and selection in ("1", "X", "2"):
+        return selection == actual
+    if market == "Double chance" and selection in ("1X", "X2", "12"):
+        return actual in selection
+    if market == "Over/Under":
+        rules = {"Over 1.5": hg + ag >= 2, "Over 2.5": hg + ag >= 3,
+                 "Under 2.5": hg + ag <= 2}
+        return rules.get(selection)
+    if market == "BTTS" and selection in ("BTTS Yes", "BTTS No"):
+        return (hg > 0 and ag > 0) == (selection == "BTTS Yes")
+    return None
+
+async def settle_pending():
+    global last_settlement
+    async with settle_lock:
+        # Do not query future matches. Keep DB transactions out of network awaits.
+        with db() as con:
+            pending = con.execute("""SELECT DISTINCT match_id FROM predictions
+                WHERE status='PENDING' AND julianday(kickoff) <= julianday('now')
+                ORDER BY match_id""").fetchall()
+        ids = [row["match_id"] for row in pending]
+        changed = 0
+        errors = 0
+        # football-data v4 supports retrieving multiple match IDs at once.
+        for start in range(0, len(ids), 25):
+            batch = ids[start:start+25]
+            try:
+                data = await fd_get("/matches", {"ids": ",".join(map(str, batch))})
+            except Exception as exc:
+                errors += 1
+                logger.warning("Settlement: API error: %s", exc)
+                if isinstance(exc, HTTPException) and exc.status_code == 429:
+                    break
+                continue
+            seen = set()
+            for m in data.get("matches", []):
+                match_id = m.get("id")
+                if match_id not in batch:
+                    continue
+                seen.add(match_id)
+                if m.get("status") != "FINISHED":
+                    continue
+                score = m.get("score") or {}
+                # For extra time or penalties, prefer the 90-minute score.
+                if score.get("duration") in ("EXTRA_TIME", "PENALTY_SHOOTOUT"):
+                    final = score.get("regularTime") or {}
+                else:
+                    final = score.get("fullTime") or {}
+                hg, ag = final.get("home"), final.get("away")
+                if hg is None or ag is None:
+                    continue
+                with db() as con:
+                    rows = con.execute("""SELECT id,market,selection FROM predictions
+                        WHERE match_id=? AND status='PENDING'""", (match_id,)).fetchall()
+                    for row in rows:
+                        won = prediction_won(row["market"], row["selection"], hg, ag)
+                        if won is None:
+                            continue
+                        cur = con.execute("""UPDATE predictions SET status=?,actual_result=?
+                            WHERE id=? AND status='PENDING'""",
+                            ("WON" if won else "LOST", f"{hg}-{ag}", row["id"]))
+                        changed += cur.rowcount
+            if set(batch) - seen:
+                errors += 1
+                logger.warning("Settlement: API omitted match IDs: %s", sorted(set(batch)-seen))
+        last_settlement = datetime.now(timezone.utc).isoformat()
+        return {"ok": errors == 0, "settled": changed, "matches_checked": len(ids),
+                "errors": errors, "checked_at": last_settlement}
+
+@app.post("/api/settle")
+async def settle(x_admin_token: Optional[str]=Header(default=None)):
+    if ADMIN_TOKEN and not compare_digest((x_admin_token or "").encode(), ADMIN_TOKEN.encode()):
+        raise HTTPException(403, "Token de administrare invalid.")
+    if not FD_TOKEN:
+        raise HTTPException(503, "Configurează FOOTBALL_DATA_TOKEN.")
+    return await settle_pending()
+
+async def automatic_settlement():
+    while True:
+        try:
+            result = await settle_pending()
+            logger.info("Settlement automatic: %s", result)
+        except Exception:
+            logger.exception("Settlement automatic failed")
+        await asyncio.sleep(SETTLE_INTERVAL)
+
+@app.get("/api/stats")
+def stats():
+    with db() as con:
+        total=con.execute("SELECT COUNT(*) n FROM predictions WHERE status IN ('WON','LOST')").fetchone()["n"]
+        won=con.execute("SELECT COUNT(*) n FROM predictions WHERE status='WON'").fetchone()["n"]
+        lost=con.execute("SELECT COUNT(*) n FROM predictions WHERE status='LOST'").fetchone()["n"]
+        pending=con.execute("SELECT COUNT(*) n FROM predictions WHERE status='PENDING'").fetchone()["n"]
+        brier=con.execute("""SELECT AVG((probability - CASE WHEN status='WON' THEN 1.0 ELSE 0.0 END)*
+            (probability - CASE WHEN status='WON' THEN 1.0 ELSE 0.0 END)) AS score
+            FROM predictions WHERE status IN ('WON','LOST')""").fetchone()["score"]
+    return {"settled":total,"won":won,"lost":lost,"pending":pending,
+            "brier_score":round(brier,4) if brier is not None else None,
+            "hit_rate":round(won/total,4) if total else None,
+            "warning":"Rata istorică nu garantează rezultate viitoare; selecțiile duplicate pe același meci nu sunt independente."}
