@@ -50,8 +50,23 @@ last_settlement = None
 NEWS_CACHE_SECONDS = 900
 NEWS_MAX_AGE_DAYS = 7
 NEWS_MAX_PER_TEAM = 6
+# Surse cu redacții sportive în limba română. Nu revenim la ediția engleză.
+RO_NEWS_DOMAINS = frozenset({
+    "digisport.ro", "gsp.ro", "prosport.ro", "sport.ro", "as.ro",
+    "primasport.ro", "orangesport.ro", "fanatik.ro", "golazo.ro",
+    "iamsport.ro", "playsport.ro", "eurosport.ro", "flashscore.ro",
+    "sportnews.ro", "spotmedia.ro", "hotnews.ro",
+    "adevarul.ro", "libertatea.ro", "digi24.ro", "antena3.ro", "stirileprotv.ro",
+    "news.ro", "agerpres.ro", "mediafax.ro", "observatornews.ro",
+    "ziaruldeiasi.ro", "g4media.ro", "ziare.com", "sptfm.ro",
+})
 news_cache = {}
 news_lock = asyncio.Lock()
+
+STANDINGS_CACHE_SECONDS = 900
+standings_cache = {}
+standings_fixture_cache = {}
+standings_lock = asyncio.Lock()
 
 @asynccontextmanager
 async def lifespan(app):
@@ -385,16 +400,18 @@ async def matches(date_from: Optional[str]=None, date_to: Optional[str]=None):
 
 @app.get("/api/news")
 async def news(team: str):
-    # Google News RSS is a discovery feed, not a verified injury/lineup source.
-    query = httpx.QueryParams({"q":f'"{team}" football',"hl":"en","gl":"GB","ceid":"GB:en"})
-    url = "https://news.google.com/rss/search?" + str(query)
-    async with httpx.AsyncClient(timeout=20, headers={"User-Agent":"FootballIntelligenceAI/3.0"}) as client:
-        r = await client.get(url)
-        r.raise_for_status()
-    feed = feedparser.parse(r.text)
-    return {"team":team,"items":[{"title":e.get("title"),"url":e.get("link"),
-            "published":e.get("published")} for e in feed.entries[:10]],
-            "note":"Titlurile sunt rezultate RSS; verifică sursa originală. Nu sunt confirmări automate de accidentări."}
+    # Folosește aceeași filtrare în română și pentru linkurile din tabul Meciuri.
+    if not team.strip() or len(team) > 160:
+        raise HTTPException(400, "Numele echipei nu este valid.")
+    try:
+        async with httpx.AsyncClient(timeout=12, follow_redirects=True,
+                headers={"User-Agent": "FootballIntelligenceAI/4.2 (RSS reader)",
+                         "Accept-Language": "ro-RO,ro;q=0.9"}) as client:
+            items = await fetch_team_headlines(client, team.strip(), datetime.now(timezone.utc), limit=10)
+    except (httpx.HTTPError, ValueError):
+        raise HTTPException(502, "Sursa de știri în limba română este indisponibilă.")
+    return {"team": team, "items": items, "language": "ro",
+            "note": "Articole din presa în limba română. Verifică sursa originală; nu sunt confirmări automate de accidentări."}
 
 def news_team_names(team):
     # Football-data often includes a legal suffix that headlines omit.
@@ -443,12 +460,61 @@ def todays_news_teams(today_start, today_end):
     return teams
 
 
-async def fetch_team_headlines(client, team, now):
+def romanian_news_source(entry):
+    # RSS oferă URL-ul publicației separat de URL-ul Google al articolului.
+    try:
+        publisher = urlsplit(str((entry.get("source") or {}).get("href") or ""))
+        host = (publisher.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    if publisher.scheme not in ("http", "https") or not host or publisher.username:
+        return False
+    return any(host == domain or host.endswith("." + domain) for domain in RO_NEWS_DOMAINS)
+
+
+def romanian_news_title(headline):
+    # Filtru conservator pentru titlurile RSS: dacă limba este incertă, omitem articolul.
+    # Nu necesită o bibliotecă nouă și nu traduce titlurile străine.
+    words = set(news_normalize(headline).split())
+    ro_words = set("""si cu pentru dupa despre dintre dinspre impotriva inainte
+        echipa echipe echipei echipelor meci meciul meciuri meciului partida partide
+        fotbal fotbalist fotbalistul fotbalisti jucator jucatorul jucatori antrenor
+        antrenorul antrenorului accidentat accidentare accidentari suspendat suspendare
+        titular titulari lotul lotului absente absentii convocat convocati clasament
+        clasamentul campionat campionatul etapa etape victorie victorii infrangere
+        egal remiza goluri golul marcheaza marcat castigat castiga pierde pierdut
+        invins invinge scorul rezultat rezultate urmeaza joaca jocul incepe inceput
+        finalul declaratii declarat spune spus anunt anuntat anunta oficiala oficial
+        pleaca vine revenire revine transferuri transferul mutare decizie decizia
+        schimbari schimbarea veste vestea stire stiri astazi maine aseara ieri
+        astazi cine cand unde cum cat cati care fost este sunt eram vor poate
+        putea trebuie sau fara fata locul pozitia puncte punctul incredibil
+        surpriza duelul confruntarea deplasare gazdele oaspetii terenul primul
+        ultimele ultimul noul noua buna mari cel cea cele cei lui
+        intrat iesit transmisiune urmarire vedeta vedetele stadionul
+        derbyul derbiul meciurile calificare calificat eliminat pregateste
+        pregatiri spera vrea doreste reactioneaza reactie reactia jucat
+        sezonul sezonului clasice portarul fundasul atacantul mijlocasul
+        lovitura lovituri penaltyuri arbitru arbitrul arbitraj""".split())
+    en_words = set("""the with against after before will from have has had their
+        they this that these those about could would should what when where why
+        who how injury injuries injured preview lineup lineups news match matches
+        football soccer players player manager coach squad latest updates today
+        tomorrow report reports confirmed prediction predictions odds betting
+        live coverage highlights standings table goals win wins defeat beaten
+        scores score ahead clash expected ruled out signs returns return""".split())
+    ro_score = len(words & ro_words)
+    en_score = len(words & en_words)
+    diacritics = bool(re.search(r"[ăâîșşțţ]", headline, re.IGNORECASE))
+    return (diacritics or ro_score >= 1) and not (en_score >= 2 and en_score > ro_score)
+
+
+async def fetch_team_headlines(client, team, now, limit=NEWS_MAX_PER_TEAM):
     aliases = news_team_names(team)
     quoted = ['"' + name.replace('"', '') + '"' for name in aliases]
     phrase = quoted[0] if len(quoted) == 1 else '(' + ' OR '.join(quoted) + ')'
-    params = {"q": f"{phrase} football when:{NEWS_MAX_AGE_DAYS}d",
-              "hl": "en", "gl": "GB", "ceid": "GB:en"}
+    params = {"q": f"{phrase} fotbal when:{NEWS_MAX_AGE_DAYS}d",
+              "hl": "ro", "gl": "RO", "ceid": "RO:ro"}
     response = await client.get("https://news.google.com/rss/search", params=params)
     response.raise_for_status()
     feed = feedparser.parse(response.content)
@@ -462,7 +528,12 @@ async def fetch_team_headlines(client, team, now):
         source = str((entry.get("source") or {}).get("title") or "").strip()
         # Google RSS appends the publisher to the headline. Do not match on publisher alone.
         headline = title.removesuffix(" - " + source) if source else title
-        if not title or not news_title_matches(headline, aliases):
+        # Nu afișăm articole străine sau titluri a căror limbă nu poate fi identificată.
+        language = str(entry.get("language") or "").lower().replace("_", "-")
+        if language and language.split("-")[0] not in ("ro", "ron", "rum"):
+            continue
+        if (not title or not news_title_matches(headline, aliases)
+                or not romanian_news_source(entry) or not romanian_news_title(headline)):
             continue
         try:
             parsed_link = urlsplit(link)
@@ -484,7 +555,7 @@ async def fetch_team_headlines(client, team, now):
         items.append({"title": headline, "url": link, "source": source or "Google News",
                       "published": published.isoformat()})
     items.sort(key=lambda item: item["published"], reverse=True)
-    return items[:NEWS_MAX_PER_TEAM]
+    return items[:limit]
 
 
 @app.get("/api/news/today")
@@ -505,7 +576,8 @@ async def daily_news():
         if missing:
             sem = asyncio.Semaphore(6)
             async with httpx.AsyncClient(timeout=12, follow_redirects=True,
-                    headers={"User-Agent": "FootballIntelligenceAI/4.2 (RSS reader)"}) as client:
+                    headers={"User-Agent": "FootballIntelligenceAI/4.2 (RSS reader)",
+                             "Accept-Language": "ro-RO,ro;q=0.9"}) as client:
                 async def fetch_one(name):
                     async with sem:
                         try:
@@ -521,6 +593,124 @@ async def daily_news():
                    "error": name in failures} for name, fixtures in teams.items()]
     return {"local_date": today.isoformat(), "teams": groups, "source": "Google News RSS",
             "updated_at": datetime.now(timezone.utc).isoformat()}
+
+
+def todays_standings_picks(start, end):
+    # Aceleași criterii ca pentru știrile zilei; și pronosticurile deja evaluate.
+    with db() as con:
+        rows = con.execute("""SELECT match_id, kickoff, home_team, away_team, competition,
+                   MAX(probability) AS max_probability FROM predictions
+            WHERE julianday(kickoff)>=julianday(?) AND julianday(kickoff)<julianday(?)
+              AND model_version=? AND probability>=? AND confidence IN ('MEDIUM','HIGH')
+              AND status IN ('PENDING','WON','LOST')
+            GROUP BY match_id,kickoff,home_team,away_team,competition
+            ORDER BY max_probability DESC,kickoff,match_id""",
+            (start.isoformat(), end.isoformat(), MODEL_VERSION, MIN_PROBABILITY)).fetchall()
+    return {r["match_id"]: dict(r) for r in rows}
+
+
+def standings_error(exc):
+    if isinstance(exc, HTTPException):
+        return str(exc.detail)
+    if isinstance(exc, httpx.HTTPStatusError):
+        if exc.response.status_code == 404:
+            return "Competiția nu are clasament disponibil prin API."
+        return f"Sursa clasamentelor a răspuns cu eroarea HTTP {exc.response.status_code}."
+    return "Datele nu au putut fi preluate momentan. Încearcă din nou."
+
+
+def standings_tables(data, target_ids):
+    tables, found = [], set()
+    for standing in data.get("standings", []):
+        if standing.get("type") != "TOTAL":
+            continue
+        rows = []
+        for entry in standing.get("table", []):
+            team = entry.get("team") or {}
+            tid = team.get("id")
+            if tid is None:
+                continue
+            highlighted = tid in target_ids
+            row = {key: entry.get(key) for key in (
+                "position", "playedGames", "won", "draw", "lost", "goalsFor",
+                "goalsAgainst", "goalDifference", "points")}
+            rows.append({**row, "team_id": tid, "team": team.get("name") or team.get("shortName") or str(tid),
+                         "highlighted": highlighted})
+        # În competițiile cu grupe, afișăm numai grupele echipelor cu pronosticuri.
+        highlighted_ids = {r["team_id"] for r in rows if r["highlighted"]}
+        if not highlighted_ids:
+            continue
+        found.update(highlighted_ids)
+        rows.sort(key=lambda r: r["position"] if type(r["position"]) is int else 9999)
+        tables.append({"group": standing.get("group"), "stage": standing.get("stage"), "rows": rows})
+    return tables, found
+
+
+@app.get("/api/standings/today")
+async def daily_standings():
+    today, start, end = day_bounds()
+    picks = todays_standings_picks(start, end)
+    result = {"local_date": today.isoformat(), "source": "football-data.org",
+              "competitions": [], "unresolved_matches": [], "match_count": len(picks)}
+    if not picks:
+        return {**result, "updated_at": datetime.now(timezone.utc).isoformat()}
+    async with standings_lock:
+        now = datetime.now(timezone.utc)
+        for cache in (standings_cache, standings_fixture_cache):
+            for key, value in list(cache.items()):
+                if key[0] != today or value[0] <= now:
+                    del cache[key]
+        # Obținem ID-urile echipelor și competițiilor numai pentru meciurile selectate.
+        missing = [mid for mid in picks if (today, mid) not in standings_fixture_cache]
+        fixture_errors = {}
+        for offset in range(0, len(missing), 25):
+            batch = missing[offset:offset+25]
+            try:
+                data = await fd_get("/matches", {"ids": ",".join(map(str, batch))})
+                for match in data.get("matches", []):
+                    if match.get("id") in batch and in_day(match.get("utcDate"), start, end):
+                        standings_fixture_cache[(today, match["id"])] = (
+                            datetime.now(timezone.utc) + timedelta(seconds=STANDINGS_CACHE_SECONDS), match)
+            except Exception as exc:
+                logger.warning("Standings match lookup: %s", exc)
+                fixture_errors.update({mid: standings_error(exc) for mid in batch})
+        groups = {}
+        for mid, pick in picks.items():
+            match = standings_fixture_cache.get((today, mid), (None, {}))[1]
+            competition = match.get("competition") or {}
+            cid = competition.get("id")
+            home_id, away_id = team_id(match, "home"), team_id(match, "away")
+            fixture = {k: pick[k] for k in ("home_team", "away_team", "kickoff", "competition")}
+            if not cid or not home_id or not away_id:
+                result["unresolved_matches"].append({**fixture, "error": fixture_errors.get(mid,
+                    "Meciul sau identificatorii echipelor nu sunt disponibili pentru ziua curentă.")})
+                continue
+            group = groups.setdefault(cid, {"name": competition.get("name") or pick["competition"],
+                "code": competition.get("code"), "matches": [], "targets": {}})
+            group["matches"].append(fixture)
+            group["targets"].update({home_id: pick["home_team"], away_id: pick["away_team"]})
+        for cid, group in groups.items():
+            out = {"name": group["name"], "code": group["code"], "matches": group["matches"],
+                   "target_teams": list(group["targets"].values()), "tables": [], "missing_teams": []}
+            try:
+                key = (today, cid)
+                cached = standings_cache.get(key)
+                if not cached or cached[0] <= datetime.now(timezone.utc):
+                    data = await fd_get(f"/competitions/{cid}/standings")
+                    fetched = datetime.now(timezone.utc)
+                    cached = (fetched + timedelta(seconds=STANDINGS_CACHE_SECONDS), data, fetched)
+                    standings_cache[key] = cached
+                data, fetched = cached[1], cached[2]
+                out["tables"], found = standings_tables(data, set(group["targets"]))
+                out["missing_teams"] = [name for tid, name in group["targets"].items() if tid not in found]
+                out["fetched_at"] = fetched.isoformat()
+                if not out["tables"]:
+                    out["error"] = "Nu există un clasament general disponibil pentru echipele selectate."
+            except Exception as exc:
+                logger.warning("Standings competition %s: %s", cid, exc)
+                out["error"] = standings_error(exc)
+            result["competitions"].append(out)
+    return {**result, "updated_at": datetime.now(timezone.utc).isoformat()}
 
 
 @app.get("/api/weather")
