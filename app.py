@@ -6,6 +6,7 @@ from collections import deque, defaultdict
 from hmac import compare_digest
 from datetime import datetime, date, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from typing import Optional
 
 import httpx
@@ -22,7 +23,8 @@ ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
 FD_BASE = "https://api.football-data.org/v4"
 logger = logging.getLogger("uvicorn.error")
 SETTLE_INTERVAL = 300
-MODEL_VERSION = "4.0.0"
+MODEL_VERSION = "4.1.0"
+LOCAL_TZ = ZoneInfo("Europe/Bucharest")
 MIN_PROBABILITY = 0.60  # Prag de afișare, nu garanție de reușită.
 MAX_PICKS = 3
 HISTORY_DAYS = 150
@@ -44,12 +46,14 @@ last_settlement = None
 @asynccontextmanager
 async def lifespan(app):
     init_db()
-    task = asyncio.create_task(automatic_settlement()) if FD_TOKEN else None
+    tasks = [asyncio.create_task(automatic_settlement()),
+             asyncio.create_task(automatic_daily_refresh())] if FD_TOKEN else []
     try:
         yield
     finally:
-        if task is not None:
+        for task in tasks:
             task.cancel()
+        for task in tasks:
             with suppress(asyncio.CancelledError):
                 await task
 
@@ -125,6 +129,25 @@ def utc(value):
         return t.astimezone(timezone.utc) if t.tzinfo else None
     except (AttributeError, ValueError, TypeError):
         return None
+
+
+def day_bounds(now=None):
+    """Intervalul [00:00, 00:00 următoare), în ora României, convertit în UTC."""
+    local_day = (now or datetime.now(timezone.utc)).astimezone(LOCAL_TZ).date()
+    start = datetime.combine(local_day, datetime.min.time(), tzinfo=LOCAL_TZ)
+    end = datetime.combine(local_day + timedelta(days=1), datetime.min.time(), tzinfo=LOCAL_TZ)
+    return local_day, start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+
+
+def in_day(value, start, end):
+    stamp = utc(value)
+    return stamp is not None and start <= stamp < end
+
+
+def day_api_params(start, end):
+    # Cerem intervalul UTC suficient de larg, apoi filtrăm exact după ora României.
+    return {"dateFrom": start.date().isoformat(),
+            "dateTo": (end.date() + timedelta(days=1)).isoformat()}
 
 
 def team_id(match, side):
@@ -328,15 +351,21 @@ def home():
 def health():
     return {"ok":True,"version":MODEL_VERSION,"football_data_configured":bool(FD_TOKEN),
             "last_settlement":last_settlement,"settle_interval_seconds":SETTLE_INTERVAL,
-            "db": "sqlite", "now":datetime.now(timezone.utc).isoformat()}
+            "db": "sqlite", "now":datetime.now(timezone.utc).isoformat(),
+            "local_date":day_bounds()[0].isoformat(), "refresh_in_progress":refresh_lock.locked()}
 
 @app.get("/api/matches")
 async def matches(date_from: Optional[str]=None, date_to: Optional[str]=None):
-    today = date.today()
-    start = date_from or today.isoformat()
-    end = date_to or (today + timedelta(days=1)).isoformat()
-    data = await fd_get("/matches", {"dateFrom":start,"dateTo":end})
-    return {"matches":data.get("matches",[]), "count":len(data.get("matches",[])),
+    today, start, end = day_bounds()
+    if date_from or date_to:
+        params = {"dateFrom": date_from or today.isoformat(),
+                  "dateTo": date_to or (today + timedelta(days=1)).isoformat()}
+        data = await fd_get("/matches", params)
+        rows = data.get("matches", [])
+    else:
+        data = await fd_get("/matches", day_api_params(start, end))
+        rows = [m for m in data.get("matches", []) if in_day(m.get("utcDate"), start, end)]
+    return {"matches":rows, "count":len(rows), "local_date":today.isoformat(),
             "source":"football-data.org", "updated_at":datetime.now(timezone.utc).isoformat()}
 
 @app.get("/api/news")
@@ -402,8 +431,8 @@ async def refresh(x_admin_token: Optional[str]=Header(default=None)):
         raise HTTPException(409,"O actualizare este deja în curs.")
     async with refresh_lock:
         now=datetime.now(timezone.utc)
-        today=now.date()
-        params={"dateFrom":today.isoformat(),"dateTo":(today+timedelta(days=2)).isoformat()}
+        today, day_start, day_end = day_bounds(now)
+        params = day_api_params(day_start, day_end)
         # Unfold lineups doar dacă abonamentul le oferă; nu inventăm date lipsă.
         try:
             data=await fd_get("/matches",params,{"X-Unfold-Lineups":"true"})
@@ -411,7 +440,7 @@ async def refresh(x_admin_token: Optional[str]=Header(default=None)):
             if e.status_code!=403: raise
             data=await fd_get("/matches",params)
         fixtures=[m for m in data.get("matches",[]) if m.get("status") in ("TIMED","SCHEDULED")
-                  and utc(m.get("utcDate")) and utc(m["utcDate"])>now]
+                  and in_day(m.get("utcDate"), day_start, day_end) and utc(m["utcDate"])>now]
         groups=defaultdict(list)
         for m in fixtures:
             code=(m.get("competition") or {}).get("code")
@@ -435,7 +464,7 @@ async def refresh(x_admin_token: Optional[str]=Header(default=None)):
                 updated+=save_forecast(m,picks)
         stamp=datetime.now(timezone.utc).isoformat()
         details={"fixtures":len(fixtures),"new_predictions":updated,"skipped_matches":skipped,
-                 "competition_errors":errors,"model":MODEL_VERSION}
+                 "competition_errors":errors,"model":MODEL_VERSION,"local_date":today.isoformat()}
         with db() as con:
             con.execute("INSERT INTO refresh_log(refreshed_at,status,details) VALUES(?,?,?)",
                         (stamp,"PARTIAL" if skipped or errors else "OK",json.dumps(details)))
@@ -444,18 +473,26 @@ async def refresh(x_admin_token: Optional[str]=Header(default=None)):
 
 @app.get("/api/predictions")
 def predictions(status: Optional[str]=None):
+    today, start, end = day_bounds()
+    bounds = (start.isoformat(), end.isoformat())
     with db() as con:
-        if status:
+        if status == "PENDING":
+            rows=con.execute("""SELECT * FROM predictions WHERE status='PENDING'
+                AND julianday(kickoff)>=julianday(?) AND julianday(kickoff)<julianday(?)
+                ORDER BY probability DESC,kickoff DESC,id""",bounds).fetchall()
+        elif status:
             rows=con.execute("SELECT * FROM predictions WHERE status=? ORDER BY probability DESC,kickoff DESC,id",(status,)).fetchall()
         else:
-            rows=con.execute("SELECT * FROM predictions ORDER BY probability DESC,kickoff DESC,id LIMIT 300").fetchall()
+            rows=con.execute("""SELECT * FROM predictions WHERE status!='PENDING'
+                OR (julianday(kickoff)>=julianday(?) AND julianday(kickoff)<julianday(?))
+                ORDER BY probability DESC,kickoff DESC,id LIMIT 300""",bounds).fetchall()
     result=[]; counts=defaultdict(int)
     for row in rows:
         if row["status"]=="PENDING":
             if counts[row["match_id"]]>=MAX_PICKS: continue
             counts[row["match_id"]]+=1
         result.append(dict(row))
-    return {"predictions":result}
+    return {"predictions":result, "local_date":today.isoformat()}
 
 def prediction_won(market, selection, hg, ag):
     actual = "1" if hg > ag else ("X" if hg == ag else "2")
@@ -544,6 +581,31 @@ async def automatic_settlement():
         except Exception:
             logger.exception("Settlement automatic failed")
         await asyncio.sleep(SETTLE_INTERVAL)
+
+def refreshed_today(today):
+    with db() as con:
+        rows = con.execute("SELECT details FROM refresh_log WHERE status IN ('OK','PARTIAL') ORDER BY id DESC LIMIT 50").fetchall()
+    for row in rows:
+        try:
+            if json.loads(row["details"] or "{}").get("local_date") == today.isoformat():
+                return True
+        except (ValueError, TypeError, AttributeError):
+            continue
+    return False
+
+
+async def automatic_daily_refresh():
+    # Pornire imediată la trezirea serviciului; o actualizare automată pe zi.
+    # O eroare completă este reîncercată la următoarea verificare.
+    while True:
+        try:
+            today = day_bounds()[0]
+            if not refresh_lock.locked() and not refreshed_today(today):
+                result = await refresh(x_admin_token=None)
+                logger.info("Daily refresh: %s", result)
+        except Exception:
+            logger.exception("Daily refresh failed")
+        await asyncio.sleep(60 if not refresh_lock.locked() else 300)
 
 @app.get("/api/stats")
 def stats():
