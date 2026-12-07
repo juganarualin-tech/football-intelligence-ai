@@ -1,127 +1,96 @@
-            kickoff = datetime.fromisoformat(m["utcDate"].replace("Z", "+00:00"))
-            if kickoff <= datetime.now(timezone.utc):
-                continue
-            for pick in choose_picks(m,table_by_id):
-                cur=con.execute("""INSERT OR IGNORE INTO predictions
-                    (match_id,kickoff,home_team,away_team,competition,market,selection,
-                     probability,confidence,rationale,source_updated,created_at)
-                    SELECT ?,?,?,?,?,?,?,?,?,?,?,?
-                    WHERE NOT EXISTS (SELECT 1 FROM predictions WHERE match_id=? AND market=?)""",
-                    (m["id"],m["utcDate"],m["homeTeam"]["name"],m["awayTeam"]["name"],
-                     m.get("competition",{}).get("name"),pick["market"],pick["selection"],
-                     pick["probability"],pick["confidence"],pick["rationale"],now,now,m["id"],pick["market"]))
-                created += cur.rowcount
-        con.execute("INSERT INTO refresh_log(refreshed_at,status,details) VALUES(?,?,?)",
-                    (now,"OK",json.dumps({"fixtures":len(matches_data.get("matches",[])),
-                                          "new_predictions":created})))
-    return {"ok":True,"fixtures":len(matches_data.get("matches",[])),
-            "new_predictions":created,"updated_at":now,
-            "note":"Piețele de cornere nu sunt calculate: sursa gratuită nu furnizează statistică fiabilă de cornere."}
+import os, json, math, sqlite3
+import asyncio, logging, random
+from bisect import bisect_left
+from contextlib import asynccontextmanager, suppress
+from collections import deque, defaultdict
+from hmac import compare_digest
+from datetime import datetime, date, timedelta, timezone
+from pathlib import Path
+from typing import Optional
 
-@app.get("/api/predictions")
-def predictions(status: Optional[str]=None):
+import httpx
+import feedparser
+from fastapi import FastAPI, HTTPException, Header
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+APP_DIR = Path(__file__).parent
+DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
+FD_TOKEN = os.getenv("FOOTBALL_DATA_TOKEN", "")
+ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
+FD_BASE = "https://api.football-data.org/v4"
+logger = logging.getLogger("uvicorn.error")
+SETTLE_INTERVAL = 300
+MODEL_VERSION = "4.0.0"
+MIN_PROBABILITY = 0.60  # Prag de afișare, nu garanție de reușită.
+MAX_PICKS = 3
+HISTORY_DAYS = 150
+HALF_LIFE_DAYS = 55
+refresh_lock = asyncio.Lock()
+# Numai coordonate verificate, introduse de administrator, după numele stadionului.
+try:
+    VENUE_COORDS = json.loads(os.getenv("VENUE_COORDS_JSON", "{}"))
+    if not isinstance(VENUE_COORDS, dict):
+        VENUE_COORDS = {}
+except ValueError:
+    VENUE_COORDS = {}
+
+settle_lock = asyncio.Lock()
+api_lock = asyncio.Lock()
+api_calls = deque()
+last_settlement = None
+
+@asynccontextmanager
+async def lifespan(app):
+    init_db()
+    task = asyncio.create_task(automatic_settlement()) if FD_TOKEN else None
+    try:
+        yield
+    finally:
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+app = FastAPI(title="Football Intelligence AI", version=MODEL_VERSION, lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=APP_DIR / "static"), name="static")
+
+def db():
+    con = sqlite3.connect(DB_PATH, timeout=15)
+    con.row_factory = sqlite3.Row
+    return con
+
+def init_db():
     with db() as con:
-        if status:
-            rows=con.execute("SELECT * FROM predictions WHERE status=? ORDER BY CAST(probability AS REAL) DESC, kickoff DESC, kickoff",(status,)).fetchall()
-        else:
-            rows=con.execute("SELECT * FROM predictions ORDER BY CAST(probability AS REAL) DESC, kickoff DESC LIMIT 300").fetchall()
-    return {"predictions":[dict(r) for r in rows]}
+        con.execute("""CREATE TABLE IF NOT EXISTS predictions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            match_id INTEGER NOT NULL,
+            kickoff TEXT NOT NULL,
+            home_team TEXT NOT NULL,
+            away_team TEXT NOT NULL,
+            competition TEXT,
+            market TEXT NOT NULL,
+            selection TEXT NOT NULL,
+            probability REAL NOT NULL,
+            confidence TEXT NOT NULL,
+            rationale TEXT,
+            source_updated TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'PENDING',
+            actual_result TEXT,
+            created_at TEXT NOT NULL,
+            UNIQUE(match_id, market, selection)
+        )""")
+        con.execute("""CREATE TABLE IF NOT EXISTS refresh_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            refreshed_at TEXT NOT NULL,
+            status TEXT NOT NULL,
+            details TEXT
+        )""")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_predictions_status_kickoff ON predictions(status,kickoff)")
+        con.execute("""CREATE TABLE IF NOT EXISTS prediction_revisions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, match_id INTEGER NOT NULL,
+            archived_at TEXT NOT NULL, snapshot TEXT NOT NULL)""")
 
-def prediction_won(market, selection, hg, ag):
-    actual = "1" if hg > ag else ("X" if hg == ag else "2")
-    if market == "1X2" and selection in ("1", "X", "2"):
-        return selection == actual
-    if market == "Double chance" and selection in ("1X", "X2", "12"):
-        return actual in selection
-    if market == "Over/Under":
-        rules = {"Over 1.5": hg + ag >= 2, "Over 2.5": hg + ag >= 3,
-                 "Under 2.5": hg + ag <= 2}
-        return rules.get(selection)
-    if market == "BTTS" and selection in ("BTTS Yes", "BTTS No"):
-        return (hg > 0 and ag > 0) == (selection == "BTTS Yes")
-    return None
-
-async def settle_pending():
-    global last_settlement
-    async with settle_lock:
-        # Do not query future matches. Keep DB transactions out of network awaits.
-        with db() as con:
-            pending = con.execute("""SELECT DISTINCT match_id FROM predictions
-                WHERE status='PENDING' AND julianday(kickoff) <= julianday('now')
-                ORDER BY match_id""").fetchall()
-        ids = [row["match_id"] for row in pending]
-        changed = 0
-        errors = 0
-        # football-data v4 supports retrieving multiple match IDs at once.
-        for start in range(0, len(ids), 25):
-            batch = ids[start:start+25]
-            try:
-                data = await fd_get("/matches", {"ids": ",".join(map(str, batch))})
-            except Exception as exc:
-                errors += 1
-                logger.warning("Settlement: API error: %s", exc)
-                if isinstance(exc, HTTPException) and exc.status_code == 429:
-                    break
-                continue
-            seen = set()
-            for m in data.get("matches", []):
-                match_id = m.get("id")
-                if match_id not in batch:
-                    continue
-                seen.add(match_id)
-                if m.get("status") != "FINISHED":
-                    continue
-                score = m.get("score") or {}
-                # For extra time or penalties, prefer the 90-minute score.
-                if score.get("duration") in ("EXTRA_TIME", "PENALTY_SHOOTOUT"):
-                    final = score.get("regularTime") or {}
-                else:
-                    final = score.get("fullTime") or {}
-                hg, ag = final.get("home"), final.get("away")
-                if hg is None or ag is None:
-                    continue
-                with db() as con:
-                    rows = con.execute("""SELECT id,market,selection FROM predictions
-                        WHERE match_id=? AND status='PENDING'""", (match_id,)).fetchall()
-                    for row in rows:
-                        won = prediction_won(row["market"], row["selection"], hg, ag)
-                        if won is None:
-                            continue
-                        cur = con.execute("""UPDATE predictions SET status=?,actual_result=?
-                            WHERE id=? AND status='PENDING'""",
-                            ("WON" if won else "LOST", f"{hg}-{ag}", row["id"]))
-                        changed += cur.rowcount
-            if set(batch) - seen:
-                errors += 1
-                logger.warning("Settlement: API omitted match IDs: %s", sorted(set(batch)-seen))
-        last_settlement = datetime.now(timezone.utc).isoformat()
-        return {"ok": errors == 0, "settled": changed, "matches_checked": len(ids),
-                "errors": errors, "checked_at": last_settlement}
-
-@app.post("/api/settle")
-async def settle(x_admin_token: Optional[str]=Header(default=None)):
-    if ADMIN_TOKEN and not compare_digest((x_admin_token or "").encode(), ADMIN_TOKEN.encode()):
-        raise HTTPException(403, "Token de administrare invalid.")
-    if not FD_TOKEN:
-        raise HTTPException(503, "Configurează FOOTBALL_DATA_TOKEN.")
-    return await settle_pending()
-
-async def automatic_settlement():
-    while True:
-        try:
-            result = await settle_pending()
-            logger.info("Settlement automatic: %s", result)
-        except Exception:
-            logger.exception("Settlement automatic failed")
-        await asyncio.sleep(SETTLE_INTERVAL)
-
-@app.get("/api/stats")
-def stats():
-    with db() as con:
-        total=con.execute("SELECT COUNT(*) n FROM predictions WHERE status IN ('WON','LOST')").fetchone()["n"]
-        won=con.execute("SELECT COUNT(*) n FROM predictions WHERE status='WON'").fetchone()["n"]
-        lost=con.execute("SELECT COUNT(*) n FROM predictions WHERE status='LOST'").fetchone()["n"]
-        pending=con.execute("SELECT COUNT(*) n FROM predictions WHERE status='PENDING'").fetchone()["n"]
-    return {"settled":total,"won":won,"lost":lost,"pending":pending,
-            "hit_rate":round(won/total,4) if total else None,
-            "warning":"Rata istorică nu garantează rezultate viitoare; selecțiile duplicate pe același meci nu sunt independente."}
+async def reserve_api_call():
+    # Free football-data plan: at most 10 requests/minute per process.
