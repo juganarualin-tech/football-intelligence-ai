@@ -509,12 +509,14 @@ def romanian_news_title(headline):
     return (diacritics or ro_score >= 1) and not (en_score >= 2 and en_score > ro_score)
 
 
-async def fetch_team_headlines(client, team, now, limit=NEWS_MAX_PER_TEAM):
+async def fetch_team_headlines(client, team, now, limit=NEWS_MAX_PER_TEAM, injury_only=False):
     aliases = news_team_names(team)
     quoted = ['"' + name.replace('"', '') + '"' for name in aliases]
     phrase = quoted[0] if len(quoted) == 1 else '(' + ' OR '.join(quoted) + ')'
     params = {"q": f"{phrase} fotbal when:{NEWS_MAX_AGE_DAYS}d",
               "hl": "ro", "gl": "RO", "ceid": "RO:ro"}
+    if injury_only:
+        params["q"] = f"{phrase} fotbal (accidentare OR accidentat OR suspendare OR suspendat OR indisponibil OR absențe OR incert) when:{NEWS_MAX_AGE_DAYS}d"
     response = await client.get("https://news.google.com/rss/search", params=params)
     response.raise_for_status()
     feed = feedparser.parse(response.content)
@@ -546,6 +548,8 @@ async def fetch_team_headlines(client, team, now, limit=NEWS_MAX_PER_TEAM):
         except (ValueError, TypeError, OverflowError):
             continue
         if not cutoff <= published <= now:
+            continue
+        if injury_only and not injury_headline(headline):
             continue
         key = news_normalize(headline)
         if link in seen_urls or key in seen_titles:
@@ -1003,3 +1007,192 @@ def stats():
             "brier_score":round(brier,4) if brier is not None else None,
             "hit_rate":round(won/total,4) if total else None,
             "warning":"Rata istorică nu garantează rezultate viitoare; selecțiile duplicate pe același meci nu sunt independente."}
+
+
+# Context informativ, separat de modelul de pronosticuri 4.2.
+context_lock = asyncio.Lock()
+context_cache = {}
+injury_lock = asyncio.Lock()
+injury_cache = {}
+INJURY_PATTERN = re.compile(r'\b(?:accident\w*|suspend\w*|indisponibil\w*|absent\w*|absent[aei]|absent\w*|incert\w*|leziun\w*|ruptur\w*|operat\w*|recuperar\w*|entors\w*)\b')
+
+
+def injury_headline(title):
+    return bool(INJURY_PATTERN.search(news_normalize(title)))
+
+
+async def context_cached(today, kind, key, ttl, path, params):
+    now = datetime.now(timezone.utc)
+    for k, v in list(context_cache.items()):
+        if k[0] != today or v[0] <= now:
+            context_cache.pop(k, None)
+    k = (today, kind, key)
+    if k not in context_cache:
+        data = await fd_get(path, params)
+        fetched = datetime.now(timezone.utc)
+        context_cache[k] = (fetched + timedelta(seconds=ttl), data, fetched)
+    return context_cache[k][1:]
+
+
+def context_error(exc):
+    if isinstance(exc, HTTPException):
+        return str(exc.detail)
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"Date indisponibile prin API (HTTP {exc.response.status_code})."
+    return "Sursa de date nu a răspuns momentan."
+
+
+def context_history(rows, cutoff):
+    unique = {}
+    for m in rows:
+        t = utc(m.get('utcDate'))
+        score = regulation_score(m)
+        if (m.get('status') != 'FINISHED' or not t or t >= cutoff or score is None
+                or not team_id(m, 'home') or not team_id(m, 'away') or m.get('id') is None):
+            continue
+        unique[m['id']] = m
+    return sorted(unique.values(), key=lambda m: utc(m['utcDate']), reverse=True)
+
+
+def context_result(m, tid):
+    hg, ag = regulation_score(m)
+    home = team_id(m, 'home') == tid
+    gf, ga = (hg, ag) if home else (ag, hg)
+    return {'date': m['utcDate'], 'home': (m.get('homeTeam') or {}).get('name'),
+            'away': (m.get('awayTeam') or {}).get('name'), 'home_goals': hg, 'away_goals': ag,
+            'gf': gf, 'ga': ga, 'venue': 'Acasă' if home else 'Deplasare',
+            'result': 'V' if gf > ga else 'E' if gf == ga else 'Î',
+            'competition': (m.get('competition') or {}).get('name')}
+
+
+def context_summary(rows):
+    n = len(rows)
+    def mean(values):
+        return round(sum(values) / n, 2) if n else None
+    return {'n': n, 'won': sum(r['result']=='V' for r in rows),
+            'draw': sum(r['result']=='E' for r in rows), 'lost': sum(r['result']=='Î' for r in rows),
+            'gf': sum(r['gf'] for r in rows), 'ga': sum(r['ga'] for r in rows),
+            'avg_gf': mean([r['gf'] for r in rows]), 'avg_ga': mean([r['ga'] for r in rows]),
+            'over15': mean([r['gf']+r['ga'] >= 2 for r in rows]),
+            'over25': mean([r['gf']+r['ga'] >= 3 for r in rows]),
+            'btts': mean([r['gf']>0 and r['ga']>0 for r in rows]),
+            'clean': mean([r['ga']==0 for r in rows])}
+
+
+def context_team(rows, tid, name):
+    games = [context_result(m, tid) for m in rows if tid in (team_id(m,'home'), team_id(m,'away'))][:10]
+    return {'team': name, 'games': games, 'summary': context_summary(games),
+            'home': context_summary([r for r in games if r['venue']=='Acasă']),
+            'away': context_summary([r for r in games if r['venue']=='Deplasare'])}
+
+
+def context_live(m, fetched):
+    score = m.get('score') or {}
+    # fullTime contains the current score while playing; not necessarily final.
+    raw = score.get('fullTime') or {}
+    h, a = raw.get('home'), raw.get('away')
+    valid = type(h) is int and type(a) is int and h >= 0 and a >= 0
+    status = m.get('status')
+    if status in ('SCHEDULED','TIMED','POSTPONED','CANCELLED'):
+        valid = False
+    minute = m.get('minute')
+    return {'status': status, 'home_goals': h if valid else None, 'away_goals': a if valid else None,
+            'minute': minute if type(minute) is int and 0 <= minute <= 150 and status in ('IN_PLAY','PAUSED','LIVE') else None,
+            'updated_at': m.get('lastUpdated'), 'fetched_at': fetched.isoformat()}
+
+
+@app.get('/api/context/today')
+async def daily_context(view: str = 'form'):
+    if view not in ('form','h2h','stats'):
+        raise HTTPException(400, 'Tip de analiză necunoscut.')
+    today, start, end = day_bounds()
+    picks = todays_standings_picks(start, end)
+    out = {'local_date': today.isoformat(), 'matches': [], 'source':'football-data.org',
+           'history_days': HISTORY_DAYS}
+    async with context_lock:
+        fixtures, errors = {}, {}
+        for offset in range(0, len(picks), 25):
+            batch = list(picks)[offset:offset+25]
+            try:
+                data, fetched = await context_cached(today,'fixtures',tuple(sorted(batch)),60,
+                    '/matches', {'ids': ','.join(map(str, batch))})
+                fixtures.update({m['id']:(m,fetched) for m in data.get('matches',[])
+                    if m.get('id') in batch and in_day(m.get('utcDate'),start,end)})
+            except Exception as exc:
+                errors.update({mid:context_error(exc) for mid in batch})
+        for mid, pick in picks.items():
+            item = {**pick}
+            out['matches'].append(item)
+            if mid not in fixtures:
+                item['error'] = errors.get(mid, 'Meciul nu a fost returnat de API pentru ziua curentă.')
+                continue
+            m, fetched = fixtures[mid]
+            item['kickoff'] = m['utcDate']
+            if view == 'stats':
+                item['live'] = context_live(m, fetched)
+            h,a = team_id(m,'home'), team_id(m,'away')
+            comp = m.get('competition') or {}
+            code = comp.get('code') or comp.get('id')
+            if not h or not a or not code:
+                item['error'] = 'Identificatorii echipelor sau competiției lipsesc.'
+                continue
+            cutoff = min(utc(m['utcDate']), datetime.now(timezone.utc))
+            if view == 'h2h':
+                try:
+                    data,_ = await context_cached(today,'h2h',mid,3600,f'/matches/{mid}/head2head',{'limit':10})
+                    rows = context_history(data.get('matches',[]),cutoff)
+                    rows = [r for r in rows if {team_id(r,'home'),team_id(r,'away')} == {h,a}][:10]
+                    item['h2h'] = [context_result(r,h) for r in rows]
+                    item['h2h_summary'] = context_summary(item['h2h'])
+                    item['scope'] = 'Întâlniri directe disponibile prin API (maximum 10).'
+                    continue
+                except Exception as exc:
+                    item['h2h_notice'] = 'Istoricul H2H extins nu este disponibil; se încearcă istoricul competiției.'
+            try:
+                data,_ = await context_cached(today,'history',str(code),900,f'/competitions/{code}/matches',{
+                    'status':'FINISHED','dateFrom':(today-timedelta(days=HISTORY_DAYS)).isoformat(),
+                    'dateTo':today.isoformat()})
+                rows = context_history(data.get('matches',[]),cutoff)
+                if view == 'h2h':
+                    direct = [r for r in rows if {team_id(r,'home'),team_id(r,'away')} == {h,a}][:10]
+                    item['h2h'] = [context_result(r,h) for r in direct]
+                    item['h2h_summary'] = context_summary(item['h2h'])
+                    item['scope'] = f'Numai întâlniri din competiția curentă, ultimele {HISTORY_DAYS} zile.'
+                else:
+                    item['teams'] = [context_team(rows,h,pick['home_team']),context_team(rows,a,pick['away_team'])]
+                    item['scope'] = f'Ultimele maximum 10 meciuri în competiția curentă, din ultimele {HISTORY_DAYS} zile, înaintea meciului analizat.'
+            except Exception as exc:
+                item['error'] = context_error(exc)
+    out['updated_at'] = datetime.now(timezone.utc).isoformat()
+    return out
+
+
+@app.get('/api/injuries/today')
+async def daily_injuries():
+    today,start,end = day_bounds()
+    teams = todays_news_teams(start,end)
+    async with injury_lock:
+        now = datetime.now(timezone.utc)
+        for k,v in list(injury_cache.items()):
+            if k[0] != today or v[0] <= now:
+                injury_cache.pop(k,None)
+        missing = [name for name in teams if (today,name) not in injury_cache]
+        failures = set()
+        if missing:
+            sem = asyncio.Semaphore(6)
+            async with httpx.AsyncClient(timeout=12,follow_redirects=True,headers={
+                'User-Agent':'FootballIntelligenceAI/4.2 (RSS reader)','Accept-Language':'ro-RO,ro;q=0.9'}) as client:
+                async def fetch_one(name):
+                    async with sem:
+                        try:
+                            items = await fetch_team_headlines(client,name,datetime.now(timezone.utc),limit=6,injury_only=True)
+                            injury_cache[(today,name)] = (datetime.now(timezone.utc)+timedelta(seconds=NEWS_CACHE_SECONDS),items)
+                        except Exception as exc:
+                            failures.add(name)
+                            logger.warning('Injury RSS %s: %s',name,exc)
+                await asyncio.gather(*(fetch_one(name) for name in missing))
+        groups = [{'team':name,'matches':fixtures,'items':injury_cache.get((today,name),(None,[]))[1],
+                   'error':name in failures} for name,fixtures in teams.items()]
+    return {'local_date':today.isoformat(),'teams':groups,'updated_at':datetime.now(timezone.utc).isoformat(),
+            'source':'Google News RSS','note':'Articole relevante, nu listă de absențe confirmate.'}
+
