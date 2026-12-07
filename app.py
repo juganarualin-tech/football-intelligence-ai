@@ -1,5 +1,7 @@
 import os, json, math, sqlite3
 import asyncio, logging, random
+import re, unicodedata
+from urllib.parse import urlsplit
 from bisect import bisect_left
 from contextlib import asynccontextmanager, suppress
 from collections import deque, defaultdict
@@ -44,6 +46,12 @@ settle_lock = asyncio.Lock()
 api_lock = asyncio.Lock()
 api_calls = deque()
 last_settlement = None
+
+NEWS_CACHE_SECONDS = 900
+NEWS_MAX_AGE_DAYS = 7
+NEWS_MAX_PER_TEAM = 6
+news_cache = {}
+news_lock = asyncio.Lock()
 
 @asynccontextmanager
 async def lifespan(app):
@@ -387,6 +395,133 @@ async def news(team: str):
     return {"team":team,"items":[{"title":e.get("title"),"url":e.get("link"),
             "published":e.get("published")} for e in feed.entries[:10]],
             "note":"Titlurile sunt rezultate RSS; verifică sursa originală. Nu sunt confirmări automate de accidentări."}
+
+def news_team_names(team):
+    # Football-data often includes a legal suffix that headlines omit.
+    words = team.split()
+    suffixes = {"fc", "cf", "afc", "sc", "ac", "sad", "sfc", "f.c.", "c.f."}
+    short = words[:]
+    while len(short) > 1 and short[-1].casefold() in suffixes:
+        short.pop()
+    while len(short) > 1 and short[0].casefold() in {"fc", "cf", "afc", "sc", "ac"}:
+        short.pop(0)
+    return list(dict.fromkeys([team, " ".join(short)]))
+
+
+def news_normalize(text):
+    plain = unicodedata.normalize("NFKD", text.casefold())
+    plain = "".join(c for c in plain if not unicodedata.combining(c))
+    return " ".join(re.findall(r"[^\W_]+", plain, flags=re.UNICODE))
+
+
+def news_title_matches(title, aliases):
+    normalized = " " + news_normalize(title) + " "
+    return any(alias and (" " + alias + " ") in normalized
+               for alias in (news_normalize(name) for name in aliases))
+
+
+def todays_news_teams(today_start, today_end):
+    # Only current-model forecasts from today's matches, including settled picks.
+    # Multiple selections for a match must not create duplicate teams.
+    with db() as con:
+        rows = con.execute("""SELECT match_id, kickoff, home_team, away_team, competition,
+                   MAX(probability) AS max_probability FROM predictions
+            WHERE julianday(kickoff)>=julianday(?) AND julianday(kickoff)<julianday(?)
+              AND model_version=? AND probability>=? AND confidence IN ('MEDIUM','HIGH')
+              AND status IN ('PENDING','WON','LOST')
+            GROUP BY match_id,kickoff,home_team,away_team,competition
+            ORDER BY max_probability DESC, kickoff, match_id""",
+            (today_start.isoformat(), today_end.isoformat(), MODEL_VERSION, MIN_PROBABILITY)).fetchall()
+    teams = {}
+    for row in rows:
+        fixture = {"home_team": row["home_team"], "away_team": row["away_team"],
+                   "kickoff": row["kickoff"], "competition": row["competition"]}
+        for name in (row["home_team"], row["away_team"]):
+            if not name or not name.strip():
+                continue
+            teams.setdefault(name, []).append(fixture)
+    return teams
+
+
+async def fetch_team_headlines(client, team, now):
+    aliases = news_team_names(team)
+    quoted = ['"' + name.replace('"', '') + '"' for name in aliases]
+    phrase = quoted[0] if len(quoted) == 1 else '(' + ' OR '.join(quoted) + ')'
+    params = {"q": f"{phrase} football when:{NEWS_MAX_AGE_DAYS}d",
+              "hl": "en", "gl": "GB", "ceid": "GB:en"}
+    response = await client.get("https://news.google.com/rss/search", params=params)
+    response.raise_for_status()
+    feed = feedparser.parse(response.content)
+    if not feed.entries and (getattr(feed, "bozo", False) or not getattr(feed, "version", "")):
+        raise ValueError("Invalid RSS response")
+    cutoff = now - timedelta(days=NEWS_MAX_AGE_DAYS)
+    items, seen_urls, seen_titles = [], set(), set()
+    for entry in feed.entries:
+        title = str(entry.get("title") or "").strip()
+        link = str(entry.get("link") or "").strip()
+        source = str((entry.get("source") or {}).get("title") or "").strip()
+        # Google RSS appends the publisher to the headline. Do not match on publisher alone.
+        headline = title.removesuffix(" - " + source) if source else title
+        if not title or not news_title_matches(headline, aliases):
+            continue
+        try:
+            parsed_link = urlsplit(link)
+            if parsed_link.scheme != "https" or not parsed_link.hostname or parsed_link.username:
+                continue
+            parsed_time = entry.get("published_parsed")
+            if not parsed_time:
+                continue
+            published = datetime(*parsed_time[:6], tzinfo=timezone.utc)
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if not cutoff <= published <= now:
+            continue
+        key = news_normalize(headline)
+        if link in seen_urls or key in seen_titles:
+            continue
+        seen_urls.add(link)
+        seen_titles.add(key)
+        items.append({"title": headline, "url": link, "source": source or "Google News",
+                      "published": published.isoformat()})
+    items.sort(key=lambda item: item["published"], reverse=True)
+    return items[:NEWS_MAX_PER_TEAM]
+
+
+@app.get("/api/news/today")
+async def daily_news():
+    today, start, end = day_bounds()
+    teams = todays_news_teams(start, end)
+    if not teams:
+        return {"local_date": today.isoformat(), "teams": [], "source": "Google News RSS",
+                "updated_at": datetime.now(timezone.utc).isoformat()}
+    async with news_lock:
+        now = datetime.now(timezone.utc)
+        # Expire old data and reuse the per-team results across browser sessions.
+        for key in list(news_cache):
+            if news_cache[key][0] <= now:
+                del news_cache[key]
+        missing = [name for name in teams if (today, name) not in news_cache]
+        failures = set()
+        if missing:
+            sem = asyncio.Semaphore(6)
+            async with httpx.AsyncClient(timeout=12, follow_redirects=True,
+                    headers={"User-Agent": "FootballIntelligenceAI/4.2 (RSS reader)"}) as client:
+                async def fetch_one(name):
+                    async with sem:
+                        try:
+                            items = await fetch_team_headlines(client, name, datetime.now(timezone.utc))
+                            news_cache[(today, name)] = (datetime.now(timezone.utc) +
+                                timedelta(seconds=NEWS_CACHE_SECONDS), items)
+                        except Exception as exc:
+                            failures.add(name)
+                            logger.warning("News RSS %s: %s", name, exc)
+                await asyncio.gather(*(fetch_one(name) for name in missing))
+        groups = [{"team": name, "matches": fixtures,
+                   "items": news_cache.get((today, name), (None, []))[1],
+                   "error": name in failures} for name, fixtures in teams.items()]
+    return {"local_date": today.isoformat(), "teams": groups, "source": "Google News RSS",
+            "updated_at": datetime.now(timezone.utc).isoformat()}
+
 
 @app.get("/api/weather")
 async def weather(latitude: float, longitude: float, kickoff: Optional[str]=None):
