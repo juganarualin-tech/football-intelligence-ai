@@ -512,21 +512,18 @@ def romanian_news_title(headline):
     return (diacritics or ro_score >= 1) and not (en_score >= 2 and en_score > ro_score)
 
 
-async def fetch_team_headlines(client, team, now, limit=NEWS_MAX_PER_TEAM, injury_only=False,
-                               max_age_days=NEWS_MAX_AGE_DAYS, search_query=None):
+async def fetch_team_headlines(client, team, now, limit=NEWS_MAX_PER_TEAM):
     aliases = news_team_names(team)
     quoted = ['"' + name.replace('"', '') + '"' for name in aliases]
     phrase = quoted[0] if len(quoted) == 1 else '(' + ' OR '.join(quoted) + ')'
-    params = {"q": f"{phrase} fotbal when:{max_age_days}d",
+    params = {"q": f"{phrase} fotbal when:{NEWS_MAX_AGE_DAYS}d",
               "hl": "ro", "gl": "RO", "ceid": "RO:ro"}
-    if search_query is not None:
-        params["q"] = f"{search_query} when:{max_age_days}d"
     response = await client.get("https://news.google.com/rss/search", params=params)
     response.raise_for_status()
     feed = feedparser.parse(response.content)
     if not feed.entries and (getattr(feed, "bozo", False) or not getattr(feed, "version", "")):
         raise ValueError("Invalid RSS response")
-    cutoff = now - timedelta(days=max_age_days)
+    cutoff = now - timedelta(days=NEWS_MAX_AGE_DAYS)
     items, seen_urls, seen_titles = [], set(), set()
     for entry in feed.entries:
         title = str(entry.get("title") or "").strip()
@@ -552,8 +549,6 @@ async def fetch_team_headlines(client, team, now, limit=NEWS_MAX_PER_TEAM, injur
         except (ValueError, TypeError, OverflowError):
             continue
         if not cutoff <= published <= now:
-            continue
-        if injury_only and not injury_headline(headline):
             continue
         key = news_normalize(headline)
         if link in seen_urls or key in seen_titles:
@@ -1016,55 +1011,6 @@ def stats():
 # Context informativ, separat de modelul de pronosticuri 4.2.
 context_lock = asyncio.Lock()
 context_cache = {}
-injury_lock = asyncio.Lock()
-injury_cache = {}
-INJURY_MAX_AGE_DAYS = 14
-INJURY_PATTERN = re.compile(r'\b(?:accident\w*|suspend\w*|indisponibil\w*|absent\w*|incert\w*|leziun\w*|ruptur\w*|operat\w*|recuperar\w*|entors\w*|lipseste|lipsesc|forfait|medicale?|fractur\w*)\b|\b(?:rateaza (?:meciul|partida|duelul)|nu (?:va juca|poate juca|joaca|este disponibil))\b')
-
-
-def injury_headline(title):
-    return bool(INJURY_PATTERN.search(news_normalize(title)))
-
-
-async def fetch_injury_headlines(client, team, now):
-    # Căutări scurte, separate: Google News poate ignora expresiile OR complexe.
-    # Nu schimbăm fereastra de 7 zile a tabului Știri.
-    aliases = news_team_names(team)
-    short = min(aliases, key=len).replace('"', '')
-    phrase = f'"{short}"'
-    searches = [
-        f'{phrase} (accidentat OR accidentare OR accidentări OR indisponibil OR absențe)',
-        f'{phrase} (suspendat OR suspendare OR suspendări OR lipsește OR ratează OR incert)',
-        f'{phrase} fotbal',
-    ]
-    found = {}
-    errors = 0
-    successful = 0
-    for query in searches:
-        try:
-            items = await fetch_team_headlines(client, team, now, limit=30, injury_only=True,
-                                                max_age_days=INJURY_MAX_AGE_DAYS,
-                                                search_query=query)
-            successful += 1
-            for item in items:
-                key = news_normalize(item['title'])
-                if key not in found or item['published'] > found[key]['published']:
-                    found[key] = item
-        except (httpx.HTTPError, ValueError) as exc:
-            errors += 1
-            logger.warning('Injury RSS query %s: %s', team, exc)
-        if len(found) >= NEWS_MAX_PER_TEAM:
-            break
-    if not successful:
-        raise ValueError('Nicio căutare RSS nu a răspuns valid')
-    items = sorted(found.values(), key=lambda item: item['published'], reverse=True)
-    seen_urls = set()
-    unique = []
-    for item in items:
-        if item['url'] not in seen_urls:
-            seen_urls.add(item['url'])
-            unique.append(item)
-    return unique[:NEWS_MAX_PER_TEAM], bool(errors)
 
 
 async def context_cached(today, kind, key, ttl, path, params):
@@ -1212,241 +1158,3 @@ async def daily_context(view: str = 'form'):
                 item['error'] = context_error(exc)
     out['updated_at'] = datetime.now(timezone.utc).isoformat()
     return out
-
-
-@app.get('/api/injuries/articles')
-async def daily_injuries():
-    today,start,end = day_bounds()
-    teams = todays_news_teams(start,end)
-    async with injury_lock:
-        now = datetime.now(timezone.utc)
-        for k,v in list(injury_cache.items()):
-            if k[0] != today or v[0] <= now:
-                injury_cache.pop(k,None)
-        missing = [name for name in teams if (today,name) not in injury_cache]
-        failures = set()
-        if missing:
-            sem = asyncio.Semaphore(6)
-            async with httpx.AsyncClient(timeout=12,follow_redirects=True,headers={
-                'User-Agent':'FootballIntelligenceAI/4.2 (RSS reader)','Accept-Language':'ro-RO,ro;q=0.9'}) as client:
-                async def fetch_one(name):
-                    async with sem:
-                        try:
-                            items, partial = await fetch_injury_headlines(client, name, datetime.now(timezone.utc))
-                            ttl = NEWS_CACHE_SECONDS if items and not partial else 300
-                            injury_cache[(today,name)] = (datetime.now(timezone.utc)+timedelta(seconds=ttl),items,partial)
-                        except Exception as exc:
-                            failures.add(name)
-                            logger.warning('Injury RSS %s: %s',name,exc)
-                await asyncio.gather(*(fetch_one(name) for name in missing))
-        groups = [{'team':name,'matches':fixtures,'items':injury_cache.get((today,name),(None,[],False))[1],
-                   'partial':injury_cache.get((today,name),(None,[],False))[2],
-                   'error':name in failures} for name,fixtures in teams.items()]
-    return {'local_date':today.isoformat(),'teams':groups,'updated_at':datetime.now(timezone.utc).isoformat(),
-            'source':'Google News RSS','max_age_days':INJURY_MAX_AGE_DAYS,
-            'note':'Articole relevante, nu listă de absențe confirmate.'}
-
-
-# Date structurate de indisponibilitate, distincte de modelul de pronosticuri.
-AF_TOKEN = os.getenv('API_FOOTBALL_TOKEN', '').strip()
-AF_BASE = 'https://v3.football.api-sports.io'
-absence_lock = asyncio.Lock()
-absence_cache = {}
-AF_TTL = 3600
-
-# Aliasuri explicite, fără potrivire aproximativă de tip substring.
-AF_ALIASES = [
-    ('manchester united', 'man united', 'man utd'), ('manchester city', 'man city'),
-    ('wolverhampton wanderers', 'wolves', 'wolverhampton'),
-    ('tottenham hotspur', 'tottenham'), ('newcastle united', 'newcastle'),
-    ('brighton and hove albion', 'brighton hove albion', 'brighton'),
-    ('nottingham forest', 'nottingham'), ('west ham united', 'west ham'),
-    ('leicester city', 'leicester'), ('ipswich town', 'ipswich'),
-    ('internazionale milano', 'internazionale', 'inter milan', 'inter'),
-    ('milan', 'ac milan'), ('hellas verona', 'verona'),
-    ('borussia monchengladbach', 'borussia m gladbach', 'monchengladbach'),
-    ('bayern munchen', 'bayern munich', 'bayern'), ('bayer 04 leverkusen','bayer leverkusen'),
-    ('rb leipzig','rasenballsport leipzig'), ('eintracht frankfurt','frankfurt'),
-    ('paris saint germain','paris sg','psg'), ('olympique lyonnais','lyon'),
-    ('olympique de marseille','olympique marseille','marseille'),
-    ('athletic club','athletic bilbao'), ('atletico de madrid','atletico madrid'),
-    ('real madrid','real madrid cf'), ('deportivo alaves','alaves'),
-    ('real valladolid','valladolid'), ('rcd espanyol','espanyol'),
-    ('rc celta de vigo','celta vigo','celta'), ('real betis balompie','real betis','betis'),
-    ('sporting clube de portugal','sporting cp','sporting lisbon'),
-    ('sport lisboa e benfica','benfica'), ('psv eindhoven','psv'),
-    ('afc ajax','ajax'), ('feyenoord rotterdam','feyenoord'),
-]
-
-def af_team_key(name):
-    words = news_normalize(str(name or '')).split()
-    suffixes = {'fc','cf','afc','sc','ac','sad','sfc','ssc','as','us','rc','cd','ud','sv','vfb','vfl','tsg','fk','bk','sk','sl'}
-    while len(words) > 1 and words[0] in suffixes:
-        words.pop(0)
-    while len(words) > 1 and words[-1] in suffixes:
-        words.pop()
-    return ' '.join(words)
-
-
-def af_same_team(a, b):
-    a,b = af_team_key(a),af_team_key(b)
-    if not a or not b:
-        return False
-    if a == b:
-        return True
-    return any(a in group and b in group for group in AF_ALIASES)
-
-
-def af_find_fixture(pick, fixtures):
-    kickoff = utc(pick.get('kickoff'))
-    if not kickoff:
-        return None
-    candidates = {}
-    for row in fixtures:
-        f = row.get('fixture') or {}; teams = row.get('teams') or {}
-        home = teams.get('home') or {}; away = teams.get('away') or {}
-        stamp = utc(f.get('date'))
-        if (type(f.get('id')) is not int or type(home.get('id')) is not int or
-                type(away.get('id')) is not int or not stamp or
-                abs((stamp-kickoff).total_seconds()) > 900):
-            continue
-        if af_same_team(pick['home_team'],home.get('name')) and af_same_team(pick['away_team'],away.get('name')):
-            candidates[f['id']] = row
-    return next(iter(candidates.values())) if len(candidates) == 1 else None
-
-
-AF_REASONS = {
-    'injury':'Accidentare', 'muscle injury':'Accidentare musculară', 'hamstring injury':'Accidentare la ischiogambieri',
-    'hamstring':'Problemă la ischiogambieri', 'knee injury':'Accidentare la genunchi', 'ankle injury':'Accidentare la gleznă',
-    'foot injury':'Accidentare la picior', 'calf injury':'Accidentare la gambă', 'thigh injury':'Accidentare la coapsă',
-    'groin injury':'Accidentare inghinală', 'back injury':'Accidentare la spate', 'shoulder injury':'Accidentare la umăr',
-    'head injury':'Accidentare la cap', 'achilles tendon injury':'Accidentare la tendonul lui Ahile',
-    'acl injury':'Accidentare la ligamentul încrucișat anterior', 'cruciate ligament injury':'Accidentare la ligamentul încrucișat',
-    'suspension':'Suspendare', 'suspended':'Suspendare', 'yellow cards':'Cumul de cartonașe galbene',
-    'red card':'Cartonaș roșu', 'illness':'Boală', 'sickness':'Boală', 'flu':'Gripă', 'knock':'Lovitură',
-    'rest':'Odihnă', 'personal reasons':'Motive personale', 'international duty':'Convocare la echipa națională',
-    'unknown':'Motiv necunoscut', 'doubtful':'Disponibilitate incertă', 'lack of fitness':'Condiție fizică insuficientă',
-    'broken leg':'Fractură la picior', 'broken nose':'Fractură nazală', 'concussion':'Comoție cerebrală',
-}
-
-
-def af_players(rows, fixture_id, team_id):
-    found = {}
-    for row in rows:
-        if (row.get('fixture') or {}).get('id') != fixture_id or (row.get('team') or {}).get('id') != team_id:
-            continue
-        p = row.get('player') or {}
-        name = str(p.get('name') or '').strip()
-        if not name:
-            continue
-        raw_type = str(p.get('type') or '').strip()
-        reason = str(p.get('reason') or '').strip()
-        status = {'missing fixture':'missing','questionable':'questionable'}.get(raw_type.casefold(),'unknown')
-        key = str(p.get('id') or news_normalize(name))
-        entry = {'name':name,'status':status,'source_status':raw_type,
-                 'reason':AF_REASONS.get(reason.casefold(),reason or 'Motiv nespecificat'), 'original_reason':reason}
-        if key in found and found[key] != entry:
-            # Raportări contradictorii: nu alegem arbitrar certitudinea mai mare.
-            previous = found[key]
-            entry['status'] = 'conflict' if previous['status'] != status else status
-            if previous['original_reason'] != reason:
-                entry['reason'] = ' / '.join(dict.fromkeys([previous['reason'],entry['reason']]))
-        found[key] = entry
-    return sorted(found.values(),key=lambda p:({'missing':0,'questionable':1,'conflict':2,'unknown':3}[p['status']],p['name'].casefold()))
-
-
-async def af_get(client, endpoint, params):
-    response = await client.get(AF_BASE + endpoint, params=params)
-    if response.status_code in (401,403):
-        raise ValueError('Cheie API-Football invalidă sau acces nepermis.')
-    if response.status_code == 429:
-        raise ValueError('Limita API-Football a fost atinsă.')
-    response.raise_for_status()
-    data = response.json()
-    if not isinstance(data,dict):
-        raise ValueError('Răspuns API-Football invalid.')
-    errors = data.get('errors')
-    if errors:
-        raise ValueError('API-Football nu permite solicitarea (verifică cheia, limita și sezonul disponibil în plan).')
-    rows = data.get('response')
-    if not isinstance(rows,list) or any(not isinstance(row,dict) for row in rows):
-        raise ValueError('Răspuns API-Football incomplet.')
-    if (data.get('paging') or {}).get('total',1) > 1:
-        raise ValueError('Răspuns paginat incomplet; informațiile nu pot fi validate.')
-    return rows
-
-
-async def af_cached(client,today,endpoint,params):
-    key = (today,endpoint,tuple(sorted(params.items())))
-    now = datetime.now(timezone.utc)
-    cached = absence_cache.get(key)
-    if cached and cached[0] > now:
-        if cached[2]:
-            raise ValueError(cached[2])
-        return cached[1], cached[3]
-    try:
-        rows = await af_get(client,endpoint,params)
-    except Exception as exc:
-        message = str(exc) if isinstance(exc,ValueError) else 'API-Football nu a răspuns. Reîncearcă mai târziu.'
-        absence_cache[key] = (now+timedelta(minutes=10),[],message,now.isoformat())
-        raise ValueError(message) from None
-    stamp = datetime.now(timezone.utc)
-    absence_cache[key] = (stamp+timedelta(seconds=AF_TTL),rows,None,stamp.isoformat())
-    return rows, stamp.isoformat()
-
-
-@app.get('/api/injuries/today')
-async def daily_player_absences():
-    today,start,end = day_bounds()
-    picks = list(todays_standings_picks(start,end).values())
-    matches = [{**pick,'teams':[{'team':pick['home_team'],'players':[]},{'team':pick['away_team'],'players':[]}]} for pick in picks]
-    result = {'local_date':today.isoformat(),'matches':matches,'configured':bool(AF_TOKEN),
-              'source':'API-Football (API-Sports)','updated_at':datetime.now(timezone.utc).isoformat()}
-    if not matches:
-        return result
-    if not AF_TOKEN:
-        result['error'] = 'Configurează API_FOOTBALL_TOKEN în Render pentru lista nominală. Articolele de presă sunt disponibile separat.'
-        return result
-    async with absence_lock:
-        for k in list(absence_cache):
-            if k[0] != today:
-                absence_cache.pop(k,None)
-        async with httpx.AsyncClient(timeout=15,headers={'x-apisports-key':AF_TOKEN}) as client:
-            try:
-                fixtures,_ = await af_cached(client,today,'/fixtures',{'date':today.isoformat(),'timezone':'Europe/Bucharest'})
-            except ValueError as exc:
-                result['error'] = str(exc)
-                return result
-            mapped = {}
-            for m in matches:
-                fixture = af_find_fixture(m,fixtures)
-                if fixture is None:
-                    m['error'] = 'Meciul nu a putut fi identificat unic în API-Football (nume, oră sau acoperire diferite).'
-                    continue
-                mapped[m['match_id']] = fixture
-            ids = sorted({f['fixture']['id'] for f in mapped.values()})
-            by_id = {}
-            for i in range(0,len(ids),20):
-                batch = ids[i:i+20]
-                try:
-                    rows,stamp = await af_cached(client,today,'/injuries',{'ids':'-'.join(map(str,batch))})
-                    for fid in batch:
-                        by_id[fid] = (rows,stamp,None)
-                except ValueError as exc:
-                    for fid in batch:
-                        by_id[fid] = ([],None,str(exc))
-            for m in matches:
-                fixture = mapped.get(m['match_id'])
-                if not fixture:
-                    continue
-                fid = fixture['fixture']['id']
-                rows,stamp,error = by_id[fid]
-                if error:
-                    m['error'] = error
-                    continue
-                m['fetched_at'] = stamp
-                for side,team in zip(('home','away'),m['teams']):
-                    tid = fixture['teams'][side]['id']
-                    team['players'] = af_players(rows,fid,tid)
-                    team['checked'] = True
-    return result
