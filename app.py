@@ -20,12 +20,16 @@ from pydantic import BaseModel
 
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+APP_VERSION = "4.3.1"
 FD_TOKEN = os.getenv("FOOTBALL_DATA_TOKEN", "")
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
+AF_TOKEN = os.getenv("API_FOOTBALL_KEY", "")
+AF_BASE = "https://v3.football.api-sports.io"
 FD_BASE = "https://api.football-data.org/v4"
 logger = logging.getLogger("uvicorn.error")
 SETTLE_INTERVAL = 300
-MODEL_VERSION = "4.2.0"
+MODEL_VERSION = "4.3.0"
 LOCAL_TZ = ZoneInfo("Europe/Bucharest")
 MIN_PROBABILITY = 0.75  # Prag de selecție, nu garanție de reușită.
 MIN_TEAM_MATCHES = 10
@@ -72,20 +76,44 @@ standings_lock = asyncio.Lock()
 async def lifespan(app):
     init_db()
     tasks = [asyncio.create_task(automatic_settlement()),
-             asyncio.create_task(automatic_daily_refresh())] if FD_TOKEN else []
+             asyncio.create_task(automatic_daily_refresh())] if (FD_TOKEN or AF_TOKEN) else []
     try:
         yield
     finally:
+        if manual_refresh_task and not manual_refresh_task.done():
+            tasks.append(manual_refresh_task)
         for task in tasks:
             task.cancel()
         for task in tasks:
             with suppress(asyncio.CancelledError):
                 await task
 
-app = FastAPI(title="Football Intelligence AI", version=MODEL_VERSION, lifespan=lifespan)
+app = FastAPI(title="Football Intelligence AI", version=APP_VERSION, lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=APP_DIR / "static"), name="static")
 
+class PostgresConnection:
+    """Adapt the existing, static SQLite queries to PostgreSQL without changing callers."""
+    def __init__(self):
+        import psycopg
+        from psycopg.rows import dict_row
+        self.con = psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=10)
+    def __enter__(self):
+        self.con.__enter__()
+        return self
+    def __exit__(self, *args):
+        return self.con.__exit__(*args)
+    def execute(self, sql, params=()):
+        if sql == "BEGIN IMMEDIATE":
+            sql = "LOCK TABLE predictions IN SHARE ROW EXCLUSIVE MODE"
+        sql = sql.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY")
+        sql = sql.replace("julianday('now')", "CURRENT_TIMESTAMP")
+        sql = re.sub(r"julianday\((kickoff|source_updated|created_at|\?)\)", r"CAST(\1 AS timestamptz)", sql)
+        return self.con.execute(sql.replace("?", "%s"), params)
+
+
 def db():
+    if DATABASE_URL:
+        return PostgresConnection()
     con = sqlite3.connect(DB_PATH, timeout=15)
     con.row_factory = sqlite3.Row
     return con
@@ -117,7 +145,8 @@ def init_db():
             details TEXT
         )""")
         # Migrare nedistructivă: predicțiile vechi rămân în istoric.
-        cols = {r["name"] for r in con.execute("PRAGMA table_info(predictions)")}
+        cols = ({r["column_name"] for r in con.execute("SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='predictions'")}
+                if DATABASE_URL else {r["name"] for r in con.execute("PRAGMA table_info(predictions)")})
         if "model_version" not in cols:
             con.execute("ALTER TABLE predictions ADD COLUMN model_version TEXT NOT NULL DEFAULT 'legacy'")
         con.execute("CREATE INDEX IF NOT EXISTS idx_predictions_status_kickoff ON predictions(status,kickoff)")
@@ -138,7 +167,7 @@ async def reserve_api_call():
                 return
             await asyncio.sleep(max(0.1, 61 - (now - api_calls[0])))
 
-async def fd_get(path, params=None, extra_headers=None):
+async def original_fd_get(path, params=None, extra_headers=None):
     if not FD_TOKEN:
         raise HTTPException(503, "Lipsește FOOTBALL_DATA_TOKEN. Adaugă tokenul gratuit în variabilele de mediu.")
     await reserve_api_call()
@@ -151,6 +180,184 @@ async def fd_get(path, params=None, extra_headers=None):
         raise HTTPException(403, "Competiția sau informația nu este inclusă în planul API.")
     r.raise_for_status()
     return r.json()
+
+
+# API-Football: ID-uri proprii, păstrate separat de football-data.org în SQLite.
+# Lista este o selecție de competiții masculine importante, nu o promisiune de acces.
+AF_NATIONAL = {1, 4, 5, 6, 7, 9, 10, 22, 29, 30, 31, 32, 33, 34, 36, 37, 38}
+AF_LEAGUES = {39, 40, 140, 135, 78, 61, 94, 88, 144, 203, 179, 283, 218, 197, 207, 106, 119, 113, 103, 172, 235, 71, 128, 253, 262, 307, 98, 292, 169, 188, 180, 203, 345}
+# ID-uri suplimentare de cupe importante, verificate prin denumire la furnizor.
+AF_FD_CODES = {2:'CL', 3:'EL', 848:'ECL', 39:'PL', 40:'ELC', 140:'PD', 135:'SA', 78:'BL1', 61:'FL1', 94:'PPL', 88:'DED', 71:'BSA', 1:'WC', 4:'EC', 45:'FAC', 48:'FLC', 143:'CDR', 81:'DFB', 137:'CIT', 66:'CDF', 5:'UNL'}
+AF_COUNTRY_CUPS = {'england','spain','germany','italy','france','portugal','netherlands','belgium','turkey','scotland','romania','austria','switzerland','greece','brazil','argentina','usa','mexico'}
+AF_CUP_NAMES = {'fa cup','league cup','efl cup','carabao cup','community shield','copa del rey','super cup','supercopa','dfb pokal','dfb-pokal','coppa italia','supercoppa','coupe de france','trophée des champions','taca de portugal','taça de portugal','taça da liga','taca da liga','knvb beker','cup','cupa româniei','cupa romaniei','copa do brasil','copa argentina','scottish cup','supercupa','supercopa de españa','supercoppa italiana','supertaça','supertaça cândido de oliveira'}
+AF_WORLD_NAMES = ('champions league','europa league','conference league','nations league','world cup','euro championship','european championship','copa america','copa américa','africa cup of nations','african cup of nations','asian cup','gold cup','libertadores','sudamericana','recopa','uefa super cup','intercontinental cup','finalissima','friendlies','afc champions league','caf champions league','concacaf champions')
+af_lock = asyncio.Lock()
+af_calls = deque()
+af_cache = {}
+fd_schedule_cache = {}
+fd_history_cache = {}
+
+def af_is_national(league):
+    n = str(league.get('name') or '').casefold()
+    return (league.get('id') in AF_NATIONAL or any(x in n for x in ('world cup','nations league','euro championship','european championship','copa america','copa américa','africa cup of nations','african cup of nations','asian cup','gold cup','friendlies','finalissima'))) and not any(x in n for x in ('club','intercontinental','women','u17','u19','u20','u21','u23','u-17','u-19','u-20','u-21','u-23'))
+
+def af_selected(league):
+    n = str(league.get('name') or '').casefold()
+    country = str(league.get('country') or '').casefold()
+    if any(x in n for x in ('women','femin',' u17',' u19',' u20',' u21',' u23','u-17','u-19','u-20','u-21','u-23','youth','reserve','junior')):
+        return False
+    if league.get('id') in AF_LEAGUES or af_is_national(league):
+        return True
+    if country in ('world','europe','south america','africa','asia','north america'):
+        return any(x in n for x in AF_WORLD_NAMES)
+    return country in AF_COUNTRY_CUPS and (n in AF_CUP_NAMES or any(x in n for x in ('super cup','supercup','national cup','cupa rom','copa del rey','copa do brasil','copa argentina','coupe de france','coppa italia','pokal','beker','taça de portugal','taca de portugal','supercoppa','supercopa','taca da liga','taça da liga','scottish league cup','beker van belgie','croky cup','turkish cup','turkiye kupasi','türkiye kupası')))
+
+async def af_get(path, params, ttl=900):
+    if not AF_TOKEN:
+        raise HTTPException(503, 'Configurează API_FOOTBALL_KEY pentru această competiție.')
+    key = (path, tuple(sorted((k,str(v)) for k,v in params.items())))
+    async with af_lock:
+        clock = asyncio.get_running_loop().time
+        now = clock()
+        for k, (expiry, _) in list(af_cache.items()):
+            if expiry <= now: af_cache.pop(k, None)
+        if key in af_cache: return af_cache[key][1]
+        while af_calls and clock()-af_calls[0]>=61: af_calls.popleft()
+        if len(af_calls)>=10:
+            await asyncio.sleep(max(0.1,61-(clock()-af_calls[0])))
+            while af_calls and clock()-af_calls[0]>=61: af_calls.popleft()
+        af_calls.append(clock())
+        async with httpx.AsyncClient(timeout=25) as client:
+            r=await client.get(AF_BASE+path,params=params,headers={'x-apisports-key':AF_TOKEN})
+        if r.status_code==429: raise HTTPException(429,'Limita API-Football a fost atinsă.')
+        if r.status_code in (401,403): raise HTTPException(403,'Cheia sau abonamentul API-Football nu permite accesul.')
+        r.raise_for_status()
+        data=r.json()
+        if data.get('errors'):
+            # Nu expunem cheia sau răspunsuri brute furnizorului.
+            raise HTTPException(403,'API-Football: cerere respinsă (sezon, abonament sau limită API).')
+        if (data.get('paging') or {}).get('total',1)>1:
+            raise HTTPException(502,'API-Football: răspuns paginat incomplet; datele nu sunt utilizate.')
+        rows=data.get('response')
+        if not isinstance(rows,list): raise HTTPException(502,'API-Football: răspuns invalid.')
+        af_cache[key]=(clock()+ttl,rows)
+        return rows
+
+def af_match(raw):
+    f=raw.get('fixture') or {}; league=raw.get('league') or {}; teams=raw.get('teams') or {}; status=f.get('status') or {}
+    mid=f.get('id'); lid=league.get('id'); season=league.get('season')
+    if not all(type(v) is int and v>0 for v in (mid,lid,season)): return None
+    short=status.get('short'); state={'NS':'TIMED','1H':'IN_PLAY','2H':'IN_PLAY','ET':'IN_PLAY','P':'IN_PLAY','HT':'PAUSED','BT':'PAUSED','LIVE':'IN_PLAY','FT':'FINISHED','AET':'FINISHED','PEN':'FINISHED','PST':'POSTPONED','CANC':'CANCELLED','SUSP':'SUSPENDED','INT':'SUSPENDED','ABD':'SUSPENDED','AWD':'AWARDED','WO':'AWARDED','TBD':'TBD'}.get(short,short)
+    def team(side):
+        t=teams.get(side) or {}; tid=t.get('id')
+        return {'id':-tid if type(tid) is int and tid>0 else None,'name':t.get('name')}
+    score=raw.get('score') or {}; goals=raw.get('goals') or {}
+    return {'id':-mid,'utcDate':f.get('date'),'status':state,'minute':status.get('elapsed'),
+            'homeTeam':team('home'),'awayTeam':team('away'),'venue':(f.get('venue') or {}).get('name'),
+            'competition':{'id':-lid,'code':f'AF_{lid}_{season}','name':league.get('name'),'area':{'name':league.get('country')},'national':af_is_national(league)},
+            'score':{'duration':{'AET':'EXTRA_TIME','PEN':'PENALTY_SHOOTOUT'}.get(short,'REGULAR'),
+                     'regularTime':score.get('fulltime') or {},'fullTime':goals if state!='FINISHED' or short in ('AET','PEN') else score.get('fulltime') or goals}}
+
+def af_rows(rows):
+    return [m for r in rows if (m:=af_match(r)) is not None]
+
+def af_code(code):
+    _, league, season = str(code).split('_')
+    return int(league),int(season)
+
+async def fd_get(path, params=None, extra_headers=None):
+    # Interfață comună pentru funcțiile existente de istoric, clasament și live.
+    params=params or {}
+    if path=='/matches' and 'ids' in params:
+        ids=[int(x) for x in str(params['ids']).split(',')]; rows=[]; errors=[]
+        for positive in (True,False):
+            group=[i for i in ids if (i>0)==positive]
+            if not group: continue
+            try:
+                if positive:
+                    rows.extend((await original_fd_get(path,{'ids':','.join(map(str,group))})).get('matches',[]))
+                else:
+                    for i in range(0,len(group),20):
+                        rows.extend(af_rows(await af_get('/fixtures',{'ids':'-'.join(str(-x) for x in group[i:i+20]),'timezone':'UTC'},ttl=300)))
+            except Exception as exc:
+                errors.append(exc)
+        if errors and not rows: raise errors[0]
+        return {'matches':rows}
+    match=re.fullmatch(r'/matches/(-\d+)/head2head',path)
+    if match:
+        mid=int(match.group(1)); rows=(await fd_get('/matches',{'ids':str(mid)}))['matches']
+        if not rows: raise HTTPException(404,'Meci indisponibil.')
+        m=rows[0]; h,a=team_id(m,'home'),team_id(m,'away')
+        if not h or not a: raise HTTPException(404,'Echipe indisponibile.')
+        return {'matches':af_rows(await af_get('/fixtures/headtohead',{'h2h':f'{-h}-{-a}','last':20},ttl=3600))}
+    match=re.fullmatch(r'/competitions/(AF_\d+_\d+)/(matches|standings)',path)
+    if match:
+        lid,season=af_code(match.group(1)); kind=match.group(2)
+        if kind=='matches':
+            q={'league':lid,'season':season,'timezone':'UTC'}
+            if params.get('dateFrom'): q['from']=params['dateFrom']
+            if params.get('dateTo'): q['to']=params['dateTo']
+            return {'matches':af_rows(await af_get('/fixtures',q,ttl=1800))}
+        raw=await af_get('/standings',{'league':lid,'season':season},ttl=1800)
+        tables=[]
+        for block in raw:
+            for group in (block.get('league') or {}).get('standings') or []:
+                table=[]
+                for r in group:
+                    t=r.get('team') or {}; all_=r.get('all') or {}; goals=all_.get('goals') or {}
+                    if not t.get('id'): continue
+                    table.append({'team':{'id':-t['id'],'name':t.get('name')},'position':r.get('rank'),'playedGames':all_.get('played'),'won':all_.get('win'),'draw':all_.get('draw'),'lost':all_.get('lose'),'goalsFor':goals.get('for'),'goalsAgainst':goals.get('against'),'goalDifference':r.get('goalsDiff'),'points':r.get('points')})
+                tables.append({'type':'TOTAL','group':group[0].get('group') if group else None,'table':table})
+        return {'standings':tables}
+    return await original_fd_get(path,params,extra_headers)
+
+async def combined_schedule(today,start,end):
+    rows=[]; notices=[]; sources=[]
+    if FD_TOKEN:
+        try:
+            cached=fd_schedule_cache.get(today)
+            if cached and cached[0]>datetime.now(timezone.utc):
+                data=cached[1]
+            else:
+                data=await original_fd_get('/matches',day_api_params(start,end))
+                for k, (expiry, _) in list(fd_schedule_cache.items()):
+                    if expiry <= datetime.now(timezone.utc): fd_schedule_cache.pop(k, None)
+                if len(fd_schedule_cache) >= 32: fd_schedule_cache.pop(next(iter(fd_schedule_cache)))
+                fd_schedule_cache[today]=(datetime.now(timezone.utc)+timedelta(minutes=3),data)
+            rows=[m for m in data.get('matches',[]) if in_day(m.get('utcDate'),start,end)]
+            sources.append('football-data.org')
+        except Exception as exc:
+            notices.append('football-data.org: date indisponibile'); logger.warning('FD schedule: %s',type(exc).__name__)
+    if AF_TOKEN:
+        try:
+            raw=await af_get('/fixtures',{'date':today.isoformat(),'timezone':'Europe/Bucharest'},ttl=300)
+            fd_codes={(m.get('competition') or {}).get('code') for m in rows}
+            if FD_TOKEN and 'football-data.org' not in sources:
+                fd_codes.update({'CL','PL','ELC','PD','SA','BL1','FL1','PPL','DED','BSA','WC','EC'})
+            # Preferăm furnizorul original în competițiile deja furnizate în acea zi.
+            extra=[r for r in raw if af_selected(r.get('league') or {}) and AF_FD_CODES.get((r.get('league') or {}).get('id')) not in fd_codes]
+            rows.extend(m for m in af_rows(extra) if in_day(m.get('utcDate'),start,end))
+            sources.append('API-Football')
+        except Exception as exc:
+            notices.append('API-Football: date indisponibile (verifică cheia, sezonul și limita)'); logger.warning('AF schedule: %s',type(exc).__name__)
+    if not sources: raise HTTPException(503,'Nicio sursă de meciuri disponibilă. Verifică tokenurile și abonamentele.')
+    return {'matches':list({m['id']:m for m in rows if m.get('id') is not None}.values()),'sources':sources,'notices':notices}
+
+async def team_history(tid,today,national=False):
+    days=730 if national else 365
+    key=(tid,today,days); now=datetime.now(timezone.utc)
+    for k,(expiry,_) in list(fd_history_cache.items()):
+        if expiry<=now: fd_history_cache.pop(k,None)
+    if key in fd_history_cache: return fd_history_cache[key][1]
+    if tid<0:
+        rows=af_rows(await af_get('/fixtures',{'team':-tid,'last':40 if national else 25,'timezone':'UTC'},ttl=3600))
+        # ID-urile de echipă aparțin unui singur furnizor; niciodată nu amestecăm namespace-urile.
+        rows=[m for m in rows if bool((m.get('competition') or {}).get('national'))==national]
+    else:
+        rows=(await original_fd_get(f'/teams/{tid}/matches',{'status':'FINISHED','dateFrom':(today-timedelta(days=days)).isoformat(),'dateTo':today.isoformat(),'limit':40 if national else 25})).get('matches',[])
+    fd_history_cache[key]=(now+timedelta(hours=1),rows)
+    return rows
+
 
 def utc(value):
     try:
@@ -193,7 +400,7 @@ def regulation_score(match):
     return None
 
 
-def historical_games(matches, cutoff):
+def historical_games(matches, cutoff, history_days=HISTORY_DAYS, half_life=HALF_LIFE_DAYS):
     games = []
     seen = set()
     for m in matches:
@@ -205,10 +412,10 @@ def historical_games(matches, cutoff):
                 or not h or not a or h == a or not score or mid is None or mid in seen):
             continue
         age = (cutoff - t).total_seconds() / 86400
-        if age > HISTORY_DAYS:
+        if age > history_days:
             continue
         seen.add(mid)
-        games.append((t, h, a, *score, 2 ** (-age / HALF_LIFE_DAYS)))
+        games.append((t, h, a, *score, 2 ** (-age / half_life)))
     return sorted(games)
 
 
@@ -307,7 +514,7 @@ def team_form(games, tid):
     return rows, "".join(form) or "n/d"
 
 
-def choose_picks(match, games, fit, weather_note="Meteo: indisponibilă"):
+def choose_picks(match, games, fit, weather_note="Meteo: indisponibilă", mixed=False, national=False):
     if not fit: return []
     h,a = team_id(match,"home"), team_id(match,"away")
     rates,rho,teams = fit
@@ -316,6 +523,14 @@ def choose_picks(match, games, fit, weather_note="Meteo: indisponibilă"):
     away_rows,aform = team_form(games,a)
     if min(len(home_rows),len(away_rows)) < MIN_TEAM_MATCHES: return []
     lh,la = rates(h,a)
+    if mixed:
+        # Eșantioane din competiții diferite: regularizare suplimentară; nu pretindem
+        # o estimare validată a diferențelor de forță dintre campionate.
+        lh,la = .75*lh+.25*1.35, .75*la+.25*1.10
+    if national:
+        # Terenul neutru nu este identificat fiabil: eliminăm avantajul generic acasă.
+        factor = math.sqrt(1.4/1.1)
+        lh,la = lh/factor,la*factor
     scores = score_distribution(lh,la,rho)
     probs = probabilities(scores)
     scenario = simulate(scores, match["id"])
@@ -331,10 +546,10 @@ def choose_picks(match, games, fit, weather_note="Meteo: indisponibilă"):
     formations = [(match.get(side+"Team") or {}).get("formation") for side in ("home","away")]
     if any(formations): lineup_note += " (" + "/".join(str(x or "n/d") for x in formations) + ")"
     rationale = (f"Poisson regularizat + Dixon–Coles (rho={rho:.2f}); goluri estimate {lh:.2f}–{la:.2f}; "
-                 f"{len(games)} rezultate în competiție; eșantioane echipe {len(home_rows)}/{len(away_rows)}; "
+                 f"{len(games)} rezultate ({'competiții multiple, model experimental' if mixed else 'competiția curentă'}); eșantioane echipe {len(home_rows)}/{len(away_rows)}; "
                  f"forma ultimelor 5 (vechi→nou) {hform}/{aform}; "
                  f"10.000 simulări, scor modal simulat {scenario[0]}–{scenario[1]}. "
-                 f"Context (fără ajustare nevalidată): repaus în competiție {rest[0]}/{rest[1]} zile; "
+                 f"Context (fără ajustare nevalidată): repaus în istoricul disponibil {rest[0]}/{rest[1]} zile; "
                  f"H2H {h2h}; {lineup_note}; {weather_note}. Accidentări, suspendări și xG reale: neintegrate.")
     picks=[]
     for market, selections in markets:
@@ -342,7 +557,7 @@ def choose_picks(match, games, fit, weather_note="Meteo: indisponibilă"):
         prob=probs[selection]
         if prob < MIN_PROBABILITY: continue
         # Confidence is data coverage, never a guarantee or validated calibration.
-        confidence="HIGH" if min(len(home_rows),len(away_rows))>=20 else "MEDIUM"
+        confidence="HIGH" if not mixed and not national and min(len(home_rows),len(away_rows))>=20 else "MEDIUM"
         picks.append(dict(market=market,selection=selection,probability=round(prob,4),
                           confidence=confidence,rationale=rationale))
     return sorted(picks,key=lambda p:p["probability"],reverse=True)[:MAX_PICKS]
@@ -378,9 +593,9 @@ def home():
 
 @app.get("/api/health")
 def health():
-    return {"ok":True,"version":MODEL_VERSION,"football_data_configured":bool(FD_TOKEN),
+    return {"ok":True,"version":APP_VERSION,"model_version":MODEL_VERSION,"football_data_configured":bool(FD_TOKEN), "api_football_configured":bool(AF_TOKEN),
             "last_settlement":last_settlement,"settle_interval_seconds":SETTLE_INTERVAL,
-            "db": "sqlite", "now":datetime.now(timezone.utc).isoformat(),
+            "db": "postgresql" if DATABASE_URL else "sqlite", "storage_note": "PostgreSQL configurat" if DATABASE_URL else "SQLite: pe Render Free istoricul se poate pierde.", "now":datetime.now(timezone.utc).isoformat(),
             "local_date":day_bounds()[0].isoformat(), "refresh_in_progress":refresh_lock.locked(),
             "min_probability":MIN_PROBABILITY,"min_team_matches":MIN_TEAM_MATCHES}
 
@@ -388,15 +603,14 @@ def health():
 async def matches(date_from: Optional[str]=None, date_to: Optional[str]=None):
     today, start, end = day_bounds()
     if date_from or date_to:
-        params = {"dateFrom": date_from or today.isoformat(),
-                  "dateTo": date_to or (today + timedelta(days=1)).isoformat()}
-        data = await fd_get("/matches", params)
-        rows = data.get("matches", [])
-    else:
-        data = await fd_get("/matches", day_api_params(start, end))
-        rows = [m for m in data.get("matches", []) if in_day(m.get("utcDate"), start, end)]
-    return {"matches":rows, "count":len(rows), "local_date":today.isoformat(),
-            "source":"football-data.org", "updated_at":datetime.now(timezone.utc).isoformat()}
+        # Păstrăm compatibilitatea endpointului istoric existent.
+        if FD_TOKEN:
+            data=await original_fd_get('/matches',{'dateFrom':date_from or today.isoformat(),'dateTo':date_to or (today+timedelta(days=1)).isoformat()})
+            return {'matches':data.get('matches',[]),'count':len(data.get('matches',[])),'source':'football-data.org','local_date':today.isoformat()}
+        raise HTTPException(400,'Intervalele personalizate necesită football-data.org.')
+    data=await combined_schedule(today,start,end)
+    return {**data,'count':len(data['matches']),'local_date':today.isoformat(),'source':' + '.join(data['sources']),'updated_at':datetime.now(timezone.utc).isoformat()}
+
 
 @app.get("/api/news")
 async def news(team: str):
@@ -405,7 +619,7 @@ async def news(team: str):
         raise HTTPException(400, "Numele echipei nu este valid.")
     try:
         async with httpx.AsyncClient(timeout=12, follow_redirects=True,
-                headers={"User-Agent": "FootballIntelligenceAI/4.2 (RSS reader)",
+                headers={"User-Agent": "FootballIntelligenceAI/4.3 (RSS reader)",
                          "Accept-Language": "ro-RO,ro;q=0.9"}) as client:
             items = await fetch_team_headlines(client, team.strip(), datetime.now(timezone.utc), limit=10)
     except (httpx.HTTPError, ValueError):
@@ -579,7 +793,7 @@ async def daily_news():
         if missing:
             sem = asyncio.Semaphore(6)
             async with httpx.AsyncClient(timeout=12, follow_redirects=True,
-                    headers={"User-Agent": "FootballIntelligenceAI/4.2 (RSS reader)",
+                    headers={"User-Agent": "FootballIntelligenceAI/4.3 (RSS reader)",
                              "Accept-Language": "ro-RO,ro;q=0.9"}) as client:
                 async def fetch_one(name):
                     async with sem:
@@ -653,7 +867,7 @@ def standings_tables(data, target_ids):
 async def daily_standings():
     today, start, end = day_bounds()
     picks = todays_standings_picks(start, end)
-    result = {"local_date": today.isoformat(), "source": "football-data.org",
+    result = {"local_date": today.isoformat(), "source": "football-data.org / API-Football",
               "competitions": [], "unresolved_matches": [], "match_count": len(picks)}
     if not picks:
         return {**result, "updated_at": datetime.now(timezone.utc).isoformat()}
@@ -699,7 +913,7 @@ async def daily_standings():
                 key = (today, cid)
                 cached = standings_cache.get(key)
                 if not cached or cached[0] <= datetime.now(timezone.utc):
-                    data = await fd_get(f"/competitions/{cid}/standings")
+                    data = await fd_get(f"/competitions/{group['code'] if cid < 0 else cid}/standings")
                     fetched = datetime.now(timezone.utc)
                     cached = (fetched + timedelta(seconds=STANDINGS_CACHE_SECONDS), data, fetched)
                     standings_cache[key] = cached
@@ -760,53 +974,62 @@ def save_forecast(match, picks):
 
 @app.post("/api/refresh")
 async def refresh(x_admin_token: Optional[str]=Header(default=None)):
-    if not FD_TOKEN:
-        raise HTTPException(503,"Configurează FOOTBALL_DATA_TOKEN.")
+    if not (FD_TOKEN or AF_TOKEN):
+        raise HTTPException(503,"Configurează FOOTBALL_DATA_TOKEN sau API_FOOTBALL_KEY.")
     if refresh_lock.locked():
         raise HTTPException(409,"O actualizare este deja în curs.")
     async with refresh_lock:
         now=datetime.now(timezone.utc)
-        today, day_start, day_end = day_bounds(now)
-        params = day_api_params(day_start, day_end)
-        # Unfold lineups doar dacă abonamentul le oferă; nu inventăm date lipsă.
-        try:
-            data=await fd_get("/matches",params,{"X-Unfold-Lineups":"true"})
-        except HTTPException as e:
-            if e.status_code!=403: raise
-            data=await fd_get("/matches",params)
-        fixtures=[m for m in data.get("matches",[]) if m.get("status") in ("TIMED","SCHEDULED")
-                  and in_day(m.get("utcDate"), day_start, day_end) and utc(m["utcDate"])>now]
+        today, day_start, day_end=day_bounds(now)
+        data=await combined_schedule(today,day_start,day_end)
+        fixtures=[m for m in data['matches'] if m.get('status') in ('TIMED','SCHEDULED') and utc(m.get('utcDate')) and utc(m['utcDate'])>now]
         groups=defaultdict(list)
         for m in fixtures:
-            code=(m.get("competition") or {}).get("code")
+            comp=m.get('competition') or {}; code=comp.get('code') or comp.get('id')
             if code: groups[code].append(m)
-        updated=0; errors=[]; below_threshold=0
-        skipped = len(fixtures) - sum(map(len, groups.values()))
+        updated=0; errors=list(data['notices']); below_threshold=0; mixed_matches=0
+        skipped=len(fixtures)-sum(map(len,groups.values()))
         for code, matches in groups.items():
+            history=[]; history_failed=False
             try:
-                history=await fd_get(f"/competitions/{code}/matches",{
-                    "status":"FINISHED","dateFrom":(today-timedelta(days=HISTORY_DAYS)).isoformat(),
-                    "dateTo":today.isoformat()})
-                games=historical_games(history.get("matches",[]),now)
-                fit=fit_strengths(games)
-            except Exception as e:
-                logger.warning("History %s: %s",code,e)
-                errors.append(code); skipped+=len(matches); continue
+                hist=await fd_get(f'/competitions/{code}/matches',{'status':'FINISHED','dateFrom':(today-timedelta(days=HISTORY_DAYS)).isoformat(),'dateTo':today.isoformat()})
+                history=hist.get('matches',[])
+            except Exception as exc:
+                history_failed=True; logger.warning('History %s: %s',code,type(exc).__name__)
+            games=historical_games(history,now); fit=fit_strengths(games)
             for m in matches:
-                if not fit or any(len(team_form(games,team_id(m,side))[0]) < MIN_TEAM_MATCHES
-                                  for side in ("home","away")):
-                    skipped += 1
-                    # Date obținute cu succes, dar insuficiente: arhivăm selecțiile pre-meci.
-                    save_forecast(m, [])
+                h,a=team_id(m,'home'),team_id(m,'away')
+                comp=m.get('competition') or {}; n=str(comp.get('name') or '').casefold()
+                national=bool(comp.get('national')) or str(code) in {'WC','EC','UNL','CA'} or any(x in n for x in ('nations league','european championship','world cup qualification','world cup qualifiers','copa america','africa cup of nations'))
+                if 'club' in n: national=False
+                selected_games,selected_fit=games,fit; mixed=False
+                if not h or not a:
+                    skipped+=1; continue
+                if national or not fit or any(len(team_form(games,t)[0])<MIN_TEAM_MATCHES for t in (h,a)):
+                    try:
+                        hh=await team_history(h,today,national); aa=await team_history(a,today,national)
+                        selected_games=historical_games(history+hh+aa,now,730 if national else 365,180 if national else 100)
+                        selected_fit=fit_strengths(selected_games); mixed=True
+                    except Exception as exc:
+                        # Istoricul vechi nu este șters la o eroare temporară de furnizor.
+                        if not fit or any(len(team_form(games,t)[0])<MIN_TEAM_MATCHES for t in (h,a)):
+                            skipped+=1
+                            msg=str(code)+': istoric echipe indisponibil'
+                            if msg not in errors: errors.append(msg)
+                            continue
+                if not selected_fit or any(len(team_form(selected_games,t)[0])<MIN_TEAM_MATCHES for t in (h,a)):
+                    skipped+=1
+                    if not history_failed: save_forecast(m,[])
                     continue
                 weather_note=await weather_for_match(m)
-                picks=choose_picks(m,games,fit,weather_note)
-                if not picks:
-                    below_threshold += 1
+                picks=choose_picks(m,selected_games,selected_fit,weather_note,mixed=mixed,national=national)
+                if mixed: mixed_matches+=1
+                if not picks: below_threshold+=1
                 updated+=save_forecast(m,picks)
         stamp=datetime.now(timezone.utc).isoformat()
         details={"fixtures":len(fixtures),"new_predictions":updated,"skipped_matches":skipped,
                  "competition_errors":errors,"below_threshold_matches":below_threshold,
+                 "mixed_history_matches":mixed_matches,"sources":data["sources"],
                  "min_probability":MIN_PROBABILITY,"min_team_matches":MIN_TEAM_MATCHES,
                  "model":MODEL_VERSION,"local_date":today.isoformat()}
         with db() as con:
@@ -814,6 +1037,44 @@ async def refresh(x_admin_token: Optional[str]=Header(default=None)):
                         (stamp,"PARTIAL" if skipped or errors else "OK",json.dumps(details)))
         return {"ok":True,**details,"updated_at":stamp,
                 "note":"Maxim 3 selecții pre-meci, prag 75%, minim 10 meciuri per echipă. Procente experimentale, monitorizate după rezultate."}
+
+
+manual_refresh_task = None
+manual_refresh_result = None
+
+async def run_manual_refresh():
+    global manual_refresh_result
+    try:
+        manual_refresh_result = await refresh(x_admin_token=None)
+    except HTTPException as exc:
+        manual_refresh_result = {'ok':False,'error':str(exc.detail)}
+    except Exception:
+        logger.exception('Manual refresh failed')
+        manual_refresh_result = {'ok':False,'error':'Actualizare nereușită. Verifică logurile Render.'}
+
+@app.post('/api/refresh/start')
+async def start_manual_refresh():
+    global manual_refresh_task, manual_refresh_result
+    if not (FD_TOKEN or AF_TOKEN):
+        raise HTTPException(503,'Configurează cel puțin un furnizor de date.')
+    if refresh_lock.locked() or (manual_refresh_task and not manual_refresh_task.done()):
+        return {'running':True}
+    manual_refresh_result=None
+    manual_refresh_task=asyncio.create_task(run_manual_refresh())
+    return {'running':True}
+
+@app.get('/api/refresh/status')
+def manual_refresh_status():
+    running=refresh_lock.locked() or bool(manual_refresh_task and not manual_refresh_task.done())
+    if running: return {'running':True}
+    # Dacă a rulat actualizarea automată, arătăm ultimul rezultat din ziua curentă.
+    if manual_refresh_result is not None: return {'running':False,'result':manual_refresh_result}
+    with db() as con:
+        row=con.execute("SELECT details FROM refresh_log ORDER BY id DESC LIMIT 1").fetchone()
+    result=json.loads(row['details']) if row else None
+    if result and result.get('local_date')==day_bounds()[0].isoformat() and result.get('model')==MODEL_VERSION:
+        return {'running':False,'result':{'ok':True,**result}}
+    return {'running':False,'result':None}
 
 @app.get("/api/predictions")
 def predictions(status: Optional[str]=None):
@@ -854,6 +1115,65 @@ def prediction_won(market, selection, hg, ag):
         return (hg > 0 and ag > 0) == (selection == "BTTS Yes")
     return None
 
+def settle_from_results(matches):
+    """Only evaluate genuinely pre-match saved selections against regulation scores."""
+    changed = 0
+    with db() as con:
+        for m in matches:
+            if m.get("status") != "FINISHED" or not (score := regulation_score(m)):
+                continue
+            hg, ag = score
+            rows = con.execute("""SELECT id,market,selection FROM predictions
+                WHERE match_id=? AND status='PENDING'
+                AND julianday(source_updated)<julianday(kickoff)
+                AND julianday(created_at)<julianday(kickoff)""", (m.get("id"),)).fetchall()
+            for row in rows:
+                won = prediction_won(row["market"], row["selection"], hg, ag)
+                if won is not None:
+                    changed += con.execute("""UPDATE predictions SET status=?,actual_result=?
+                        WHERE id=? AND status='PENDING'""", ("WON" if won else "LOST", f"{hg}-{ag}",row["id"])).rowcount
+    return changed
+
+
+@app.get("/api/history/results")
+async def history_results(day: Optional[date]=None):
+    today = day_bounds()[0]
+    selected = day or today-timedelta(days=1)
+    if selected >= today or selected < today-timedelta(days=365):
+        raise HTTPException(400, "Alege o zi anterioară, din ultimele 365 de zile.")
+    _, start, end = day_bounds(datetime.combine(selected, datetime.min.time(), tzinfo=LOCAL_TZ))
+    notices=[]; sources=[]; matches=[]
+    try:
+        data=await combined_schedule(selected,start,end)
+        matches=data["matches"]; sources=data["sources"]; notices=data["notices"]
+    except Exception:
+        notices.append("Sursele de rezultate nu sunt disponibile; se afișează numai datele salvate.")
+    settle_from_results(matches)
+    with db() as con:
+        predictions=[dict(r) for r in con.execute("""SELECT * FROM predictions
+            WHERE julianday(kickoff)>=julianday(?) AND julianday(kickoff)<julianday(?)
+            AND julianday(source_updated)<julianday(kickoff)
+            AND julianday(created_at)<julianday(kickoff)
+            ORDER BY kickoff,match_id,probability DESC""", (start.isoformat(),end.isoformat()))]
+    grouped=defaultdict(list)
+    for p in predictions: grouped[p["match_id"]].append(p)
+    results=[]; seen=set()
+    for m in matches:
+        mid=m["id"]; seen.add(mid)
+        score=m.get("score") or {}; full=score.get("fullTime") or {}
+        final=(full.get("home"),full.get("away"))
+        final_text=f"{final[0]}-{final[1]}" if m.get("status")=="FINISHED" and all(type(x) is int and x>=0 for x in final) else None
+        reg=regulation_score(m) if m.get("status")=="FINISHED" else None
+        results.append({"match_id":mid,"kickoff":m.get("utcDate"),"home_team":(m.get("homeTeam") or {}).get("name"),"away_team":(m.get("awayTeam") or {}).get("name"),"competition":(m.get("competition") or {}).get("name"),"status":m.get("status"),"final_score":final_text,"regulation_score":f"{reg[0]}-{reg[1]}" if reg else None,"duration":score.get("duration"),"predictions":grouped.get(mid,[]),"source":"API-Football" if mid<0 else "football-data.org"})
+    # Preserve saved forecasts even if a provider is down or returns a different set of fixtures.
+    for mid, picks in grouped.items():
+        if mid in seen: continue
+        p=picks[0]; saved=next((x["actual_result"] for x in picks if x["actual_result"]),None)
+        results.append({**{k:p[k] for k in ("match_id","kickoff","home_team","away_team","competition")},"status":"FINISHED" if saved else "UNKNOWN","final_score":None,"regulation_score":saved,"predictions":picks,"source":"Istoric salvat"})
+    results.sort(key=lambda x:(x.get("kickoff") or "",x["match_id"]))
+    return {"day":selected.isoformat(),"matches":results,"sources":sources,"notices":notices,"storage":"postgresql" if DATABASE_URL else "sqlite","updated_at":datetime.now(timezone.utc).isoformat()}
+
+
 async def settle_pending():
     global last_settlement
     async with settle_lock:
@@ -884,26 +1204,7 @@ async def settle_pending():
                 seen.add(match_id)
                 if m.get("status") != "FINISHED":
                     continue
-                score = m.get("score") or {}
-                # For extra time or penalties, prefer the 90-minute score.
-                if score.get("duration") in ("EXTRA_TIME", "PENALTY_SHOOTOUT"):
-                    final = score.get("regularTime") or {}
-                else:
-                    final = score.get("fullTime") or {}
-                hg, ag = final.get("home"), final.get("away")
-                if hg is None or ag is None:
-                    continue
-                with db() as con:
-                    rows = con.execute("""SELECT id,market,selection FROM predictions
-                        WHERE match_id=? AND status='PENDING'""", (match_id,)).fetchall()
-                    for row in rows:
-                        won = prediction_won(row["market"], row["selection"], hg, ag)
-                        if won is None:
-                            continue
-                        cur = con.execute("""UPDATE predictions SET status=?,actual_result=?
-                            WHERE id=? AND status='PENDING'""",
-                            ("WON" if won else "LOST", f"{hg}-{ag}", row["id"]))
-                        changed += cur.rowcount
+                changed += settle_from_results([m])
             if set(batch) - seen:
                 errors += 1
                 logger.warning("Settlement: API omitted match IDs: %s", sorted(set(batch)-seen))
@@ -915,8 +1216,8 @@ async def settle_pending():
 async def settle(x_admin_token: Optional[str]=Header(default=None)):
     if ADMIN_TOKEN and not compare_digest((x_admin_token or "").encode(), ADMIN_TOKEN.encode()):
         raise HTTPException(403, "Token de administrare invalid.")
-    if not FD_TOKEN:
-        raise HTTPException(503, "Configurează FOOTBALL_DATA_TOKEN.")
+    if not (FD_TOKEN or AF_TOKEN):
+        raise HTTPException(503, "Configurează o sursă de date.")
     return await settle_pending()
 
 async def automatic_settlement():
@@ -1008,7 +1309,7 @@ def stats():
             "warning":"Rata istorică nu garantează rezultate viitoare; selecțiile duplicate pe același meci nu sunt independente."}
 
 
-# Context informativ, separat de modelul de pronosticuri 4.2.
+# Context informativ, separat de modelul de pronosticuri 4.3.
 context_lock = asyncio.Lock()
 context_cache = {}
 
@@ -1099,7 +1400,7 @@ async def daily_context(view: str = 'form'):
         raise HTTPException(400, 'Tip de analiză necunoscut.')
     today, start, end = day_bounds()
     picks = todays_standings_picks(start, end)
-    out = {'local_date': today.isoformat(), 'matches': [], 'source':'football-data.org',
+    out = {'local_date': today.isoformat(), 'matches': [], 'source':'football-data.org / API-Football',
            'history_days': HISTORY_DAYS}
     async with context_lock:
         fixtures, errors = {}, {}
@@ -1152,8 +1453,15 @@ async def daily_context(view: str = 'form'):
                     item['scope'] = f'Maximum 5 întâlniri din competiția curentă, ultimele {HISTORY_DAYS} zile.'
                 else:
                     limit = 5 if view == 'form' else 10
+                    if any(sum(t in (team_id(r,'home'),team_id(r,'away')) for r in rows)<limit for t in (h,a)):
+                        try:
+                            national=bool(comp.get('national')) or str(code) in {'WC','EC','UNL','CA'}
+                            rows=context_history(rows+await team_history(h,today,national)+await team_history(a,today,national),cutoff)
+                            item['scope']=f'Ultimele maximum {limit} meciuri disponibile, inclusiv alte competiții.'
+                        except Exception:
+                            pass
                     item['teams'] = [context_team(rows,h,pick['home_team'],limit),context_team(rows,a,pick['away_team'],limit)]
-                    item['scope'] = f'Ultimele maximum {limit} meciuri în competiția curentă, din ultimele {HISTORY_DAYS} zile, înaintea meciului analizat.'
+                    item.setdefault('scope', f'Ultimele maximum {limit} meciuri în competiția curentă, din ultimele {HISTORY_DAYS} zile, înaintea meciului analizat.')
             except Exception as exc:
                 item['error'] = context_error(exc)
     out['updated_at'] = datetime.now(timezone.utc).isoformat()
