@@ -1,3 +1,7 @@
+# Actualizare 5.1.0 — model selectiv 4.4.0
+
+**Înainte de deploy, consultă [ACTUALIZARE.md](ACTUALIZARE.md) pentru protejarea istoricului, regulile noi și testare.** Documentația MVP de mai jos descrie versiunea inițială și nu reflectă toate funcțiile actuale.
+
 # FOOTBALL INTELLIGENCE AI 3.0 — MVP
 
 Aplicație web instalabilă (PWA) cu backend FastAPI, interfață mobilă și istoric SQLite.

@@ -22,7 +22,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "5.0.0"
+APP_VERSION = "5.1.0"
 FD_TOKEN = os.getenv("FOOTBALL_DATA_TOKEN", "")
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
 AF_TOKEN = os.getenv("API_FOOTBALL_KEY", "")
@@ -30,12 +30,16 @@ AF_BASE = "https://v3.football.api-sports.io"
 FD_BASE = "https://api.football-data.org/v4"
 logger = logging.getLogger("uvicorn.error")
 SETTLE_INTERVAL = 300
-MODEL_VERSION = "4.3.0"
+MODEL_VERSION = "4.4.0"
 LOCAL_TZ = ZoneInfo("Europe/Bucharest")
-MIN_PROBABILITY = 0.75  # Prag de selecție, nu garanție de reușită.
-MIN_TEAM_MATCHES = 10
+MIN_PROBABILITY = 0.85  # Estimare nominală, nu garanție.
+MIN_STRESS_PROBABILITY = 0.80
+MIN_COMPETITION_MATCHES = 100
+MIN_VENUE_MATCHES = 6
+MAX_RECENCY_DAYS = 30
+MIN_TEAM_MATCHES = 14
 MIN_CALIBRATION_MATCHES = 100  # Prag orientativ de volum; nu dovedește calibrarea.
-MAX_PICKS = 3
+MAX_PICKS = 1
 HISTORY_DAYS = 150
 HALF_LIFE_DAYS = 55
 refresh_lock = asyncio.Lock()
@@ -308,7 +312,7 @@ def af_match(raw):
     score=raw.get('score') or {}; goals=raw.get('goals') or {}
     return {'id':-mid,'utcDate':f.get('date'),'status':state,'minute':status.get('elapsed'),
             'homeTeam':team('home'),'awayTeam':team('away'),'venue':(f.get('venue') or {}).get('name'),
-            'competition':{'id':-lid,'code':f'AF_{lid}_{season}','name':league.get('name'),'area':{'name':league.get('country')},'national':af_is_national(league)},
+            'competition':{'id':-lid,'code':f'AF_{lid}_{season}','name':league.get('name'),'area':{'name':league.get('country')},'national':af_is_national(league),'type':league.get('type') or ('League' if lid in AF_LEAGUES else None)},
             'score':{'duration':{'AET':'EXTRA_TIME','PEN':'PENALTY_SHOOTOUT'}.get(short,'REGULAR'),
                      'regularTime':score.get('fulltime') or {},'fullTime':goals if state!='FINISHED' or short in ('AET','PEN') else score.get('fulltime') or goals}}
 
@@ -568,53 +572,63 @@ def team_form(games, tid):
     return rows, "".join(form) or "n/d"
 
 
-def choose_picks(match, games, fit, weather_note="Meteo: indisponibilă", mixed=False, national=False):
-    if not fit: return []
-    h,a = team_id(match,"home"), team_id(match,"away")
-    rates,rho,teams = fit
-    if h not in teams or a not in teams: return []
-    home_rows,hform = team_form(games,h)
-    away_rows,aform = team_form(games,a)
-    if min(len(home_rows),len(away_rows)) < MIN_TEAM_MATCHES: return []
-    lh,la = rates(h,a)
-    if mixed:
-        # Eșantioane din competiții diferite: regularizare suplimentară; nu pretindem
-        # o estimare validată a diferențelor de forță dintre campionate.
-        lh,la = .75*lh+.25*1.35, .75*la+.25*1.10
-    if national:
-        # Terenul neutru nu este identificat fiabil: eliminăm avantajul generic acasă.
-        factor = math.sqrt(1.4/1.1)
-        lh,la = lh/factor,la*factor
-    scores = score_distribution(lh,la,rho)
-    probs = probabilities(scores)
-    scenario = simulate(scores, match["id"])
-    markets = [("1X2",("1","X","2")),("Double chance",("1X","X2","12")),
+def choose_picks(match, games, fit, weather_note="Meteo: indisponibilă", mixed=False, national=False, recent_fit=None):
+    # Selectivitate, nu promisiune de acuratețe. Fără cote sau ajustări inventate.
+    comp = match.get("competition") or {}
+    if mixed or national or match.get("neutralVenue") is True or str(comp.get("type", "")).casefold() not in ("league", "league competition"):
+        return []
+    if not fit or len(games) < MIN_COMPETITION_MATCHES:
+        return []
+    h, a = team_id(match, "home"), team_id(match, "away")
+    rates, rho, teams = fit
+    if h not in teams or a not in teams:
+        return []
+    home_rows, hform = team_form(games, h)
+    away_rows, aform = team_form(games, a)
+    if min(len(home_rows), len(away_rows)) < MIN_TEAM_MATCHES:
+        return []
+    if min(sum(g[1] == h for g in home_rows), sum(g[2] == a for g in away_rows)) < MIN_VENUE_MATCHES:
+        return []
+    kickoff = utc(match.get("utcDate"))
+    if not kickoff:
+        return []
+    rest = [(kickoff-r[-1][0]).total_seconds()/86400 for r in (home_rows, away_rows)]
+    if min(rest) < 2 or max(rest) > MAX_RECENCY_DAYS:
+        return []
+    # A doua fereastră temporală este un test de sensibilitate, nu un model independent.
+    if not recent_fit or h not in recent_fit[2] or a not in recent_fit[2]:
+        return []
+    recent_games = [g for g in games if (kickoff-g[0]).total_seconds()/86400 <= 90]
+    if min(len(team_form(recent_games,t)[0]) for t in (h,a)) < 8:
+        return []
+    lh, la = rates(h,a)
+    rl, ra = recent_fit[0](h,a)
+    probs = probabilities(score_distribution(lh,la,rho))
+    recent_probs = probabilities(score_distribution(rl,ra,recent_fit[1]))
+    # Variații deliberate ale ratelor de goluri: ±15%, inclusiv scenarii adverse.
+    # Minimul scenariilor NU este un interval statistic de încredere.
+    scenarios = [probabilities(score_distribution(lh*x,la*y,rho))
+                 for x in (.85,1.,1.15) for y in (.85,1.,1.15)]
+    markets = [("1X2",("1","2")),("Double chance",("1X","X2","12")),
                ("Over/Under",("Over 1.5","Over 2.5","Under 2.5")),
                ("BTTS",("BTTS Yes","BTTS No"))]
-    kickoff = utc(match.get("utcDate"))
-    rest = [round((kickoff-r[-1][0]).total_seconds()/86400,1) for r in (home_rows,away_rows)]
-    h2h = sum({g[1],g[2]}=={h,a} for g in games)
-    lineups = [(match.get(side+"Team") or {}).get("lineup") for side in ("home","away")]
-    lineup_note = ("Formații furnizate: " + "/".join(str(len(x) if isinstance(x,list) else 0) for x in lineups)
-                   if any(isinstance(x,list) and x for x in lineups) else "Formații indisponibile")
-    formations = [(match.get(side+"Team") or {}).get("formation") for side in ("home","away")]
-    if any(formations): lineup_note += " (" + "/".join(str(x or "n/d") for x in formations) + ")"
-    rationale = (f"Poisson regularizat + Dixon–Coles (rho={rho:.2f}); goluri estimate {lh:.2f}–{la:.2f}; "
-                 f"{len(games)} rezultate ({'competiții multiple, model experimental' if mixed else 'competiția curentă'}); eșantioane echipe {len(home_rows)}/{len(away_rows)}; "
-                 f"forma ultimelor 5 (vechi→nou) {hform}/{aform}; "
-                 f"10.000 simulări, scor modal simulat {scenario[0]}–{scenario[1]}. "
-                 f"Context (fără ajustare nevalidată): repaus în istoricul disponibil {rest[0]}/{rest[1]} zile; "
-                 f"H2H {h2h}; {lineup_note}; {weather_note}. Accidentări, suspendări și xG: consultă Analiză avansată; nu sunt factori ai modelului 4.3.")
-    picks=[]
+    candidates = []
     for market, selections in markets:
-        selection=max(selections,key=probs.get)
-        prob=probs[selection]
-        if prob < MIN_PROBABILITY: continue
-        # Confidence is data coverage, never a guarantee or validated calibration.
-        confidence="HIGH" if not mixed and not national and min(len(home_rows),len(away_rows))>=20 else "MEDIUM"
-        picks.append(dict(market=market,selection=selection,probability=round(prob,4),
-                          confidence=confidence,rationale=rationale))
-    return sorted(picks,key=lambda p:p["probability"],reverse=True)[:MAX_PICKS]
+        for selection in selections:
+            nominal = probs[selection]
+            worst = min(recent_probs[selection], *(p[selection] for p in scenarios))
+            if nominal < MIN_PROBABILITY or worst < MIN_STRESS_PROBABILITY:
+                continue
+            rationale = (f"Model 4.4.0 selectiv: Poisson + Dixon–Coles; estimare nominală {nominal:.1%}; "
+                         f"fereastră recentă {recent_probs[selection]:.1%}; minim în scenariile testate {worst:.1%} "
+                         f"(nu limită statistică). Goluri estimate {lh:.2f}–{la:.2f}; "
+                         f"{len(games)} rezultate din competiție; echipe {len(home_rows)}/{len(away_rows)}; "
+                         f"formă {hform}/{aform}; repaus {rest[0]:.1f}/{rest[1]:.1f} zile. "
+                         f"{weather_note}. Loturi, accidentări și xG nu sunt ajustări validate; probabilități experimentale.")
+            candidates.append((worst, nominal, dict(market=market,selection=selection,
+                               probability=round(nominal,4),confidence="HIGH",rationale=rationale)))
+    candidates.sort(key=lambda x:(x[0],x[1]),reverse=True)
+    return [x[2] for x in candidates[:MAX_PICKS]]
 
 
 async def weather_for_match(match):
@@ -651,7 +665,7 @@ def health():
             "last_settlement":last_settlement,"settle_interval_seconds":SETTLE_INTERVAL,
             "db": "postgresql" if DATABASE_URL else "sqlite", "storage_note": "PostgreSQL configurat" if DATABASE_URL else "SQLite: pe Render Free istoricul se poate pierde.", "now":datetime.now(timezone.utc).isoformat(),
             "local_date":day_bounds()[0].isoformat(), "refresh_in_progress":refresh_lock.locked(),
-            "min_probability":MIN_PROBABILITY,"min_team_matches":MIN_TEAM_MATCHES}
+            "min_probability":MIN_PROBABILITY,"min_stress_probability":MIN_STRESS_PROBABILITY,"min_team_matches":MIN_TEAM_MATCHES}
 
 @app.get("/api/matches")
 async def matches(date_from: Optional[str]=None, date_to: Optional[str]=None):
@@ -712,7 +726,7 @@ def todays_news_teams(today_start, today_end):
         rows = con.execute("""SELECT match_id, kickoff, home_team, away_team, competition,
                    MAX(probability) AS max_probability FROM predictions
             WHERE julianday(kickoff)>=julianday(?) AND julianday(kickoff)<julianday(?)
-              AND model_version=? AND probability>=? AND confidence IN ('MEDIUM','HIGH')
+              AND (model_version<>? OR (probability>=? AND confidence='HIGH'))
               AND status IN ('PENDING','WON','LOST')
             GROUP BY match_id,kickoff,home_team,away_team,competition
             ORDER BY max_probability DESC, kickoff, match_id""",
@@ -872,7 +886,7 @@ def todays_standings_picks(start, end):
         rows = con.execute("""SELECT match_id, kickoff, home_team, away_team, competition,
                    MAX(probability) AS max_probability FROM predictions
             WHERE julianday(kickoff)>=julianday(?) AND julianday(kickoff)<julianday(?)
-              AND model_version=? AND probability>=? AND confidence IN ('MEDIUM','HIGH')
+              AND (model_version<>? OR (probability>=? AND confidence='HIGH'))
               AND status IN ('PENDING','WON','LOST')
             GROUP BY match_id,kickoff,home_team,away_team,competition
             ORDER BY max_probability DESC,kickoff,match_id""",
@@ -999,23 +1013,17 @@ async def weather(latitude: float, longitude: float, kickoff: Optional[str]=None
             "attribution":"Weather data by Open-Meteo (CC BY 4.0)."}
 
 def save_forecast(match, picks):
-    # Păstrăm fiecare versiune anterioară; doar ultima selecție pre-meci este evaluată.
-    # Nu modificăm rezultate încheiate sau predicții ale meciurilor deja începute.
+    # Odată publicat, pronosticul nu se retrage și nu se rescrie.
     now = datetime.now(timezone.utc)
     kickoff = utc(match.get("utcDate"))
-    if not kickoff or kickoff <= now or match.get("status") not in ("SCHEDULED","TIMED"):
+    if not picks or not kickoff or kickoff <= now or match.get("status") not in ("SCHEDULED","TIMED"):
         return 0
     with db() as con:
         con.execute("BEGIN IMMEDIATE")
-        old = con.execute("SELECT * FROM predictions WHERE match_id=?",(match["id"],)).fetchall()
-        if any(r["status"]!="PENDING" or not utc(r["kickoff"]) or utc(r["kickoff"])<=now for r in old):
+        if con.execute("SELECT id FROM predictions WHERE match_id=?",(match["id"],)).fetchone():
             return 0
         stamp = now.isoformat()
-        for row in old:
-            con.execute("INSERT INTO prediction_revisions(match_id,archived_at,snapshot) VALUES(?,?,?)",
-                        (match["id"],stamp,json.dumps(dict(row),ensure_ascii=False)))
-        con.execute("DELETE FROM predictions WHERE match_id=? AND status='PENDING'",(match["id"],))
-        for pick in picks:
+        for pick in picks[:MAX_PICKS]:
             con.execute("""INSERT INTO predictions
                 (match_id,kickoff,home_team,away_team,competition,market,selection,
                  probability,confidence,rationale,source_updated,created_at,model_version)
@@ -1023,7 +1031,7 @@ def save_forecast(match, picks):
                 (match["id"],match["utcDate"],match["homeTeam"]["name"],match["awayTeam"]["name"],
                  (match.get("competition") or {}).get("name"),pick["market"],pick["selection"],
                  pick["probability"],pick["confidence"],pick["rationale"],stamp,stamp,MODEL_VERSION))
-    return len(picks)
+    return min(len(picks), MAX_PICKS)
 
 
 @app.post("/api/refresh")
@@ -1051,6 +1059,7 @@ async def refresh(x_admin_token: Optional[str]=Header(default=None)):
             except Exception as exc:
                 history_failed=True; logger.warning('History %s: %s',code,type(exc).__name__)
             games=historical_games(history,now); fit=fit_strengths(games)
+            recent_fit=fit_strengths(historical_games(history,now,90,35))
             for m in matches:
                 h,a=team_id(m,'home'),team_id(m,'away')
                 comp=m.get('competition') or {}; n=str(comp.get('name') or '').casefold()
@@ -1080,7 +1089,7 @@ async def refresh(x_admin_token: Optional[str]=Header(default=None)):
                     if not history_failed: save_forecast(m,[])
                     continue
                 weather_note=await weather_for_match(m)
-                picks=choose_picks(m,selected_games,selected_fit,weather_note,mixed=mixed,national=national)
+                picks=choose_picks(m,selected_games,selected_fit,weather_note,mixed=mixed,national=national,recent_fit=recent_fit)
                 if mixed: mixed_matches+=1
                 if not picks: below_threshold+=1
                 updated+=save_forecast(m,picks)
@@ -1088,13 +1097,13 @@ async def refresh(x_admin_token: Optional[str]=Header(default=None)):
         details={"fixtures":len(fixtures),"new_predictions":updated,"skipped_matches":skipped,
                  "competition_errors":errors,"below_threshold_matches":below_threshold,
                  "mixed_history_matches":mixed_matches,"sources":data["sources"],
-                 "min_probability":MIN_PROBABILITY,"min_team_matches":MIN_TEAM_MATCHES,
+                 "min_probability":MIN_PROBABILITY,"min_stress_probability":MIN_STRESS_PROBABILITY,"min_team_matches":MIN_TEAM_MATCHES,
                  "model":MODEL_VERSION,"local_date":today.isoformat()}
         with db() as con:
             con.execute("INSERT INTO refresh_log(refreshed_at,status,details) VALUES(?,?,?)",
                         (stamp,"PARTIAL" if skipped or errors else "OK",json.dumps(details)))
         return {"ok":True,**details,"updated_at":stamp,
-                "note":"Maxim 3 selecții pre-meci, prag 75%, minim 10 meciuri per echipă. Procente experimentale, monitorizate după rezultate."}
+                "note":"Maximum o selecție nouă per meci; 85% nominal, 80% în scenariile testate, minimum 14 meciuri per echipă. Pronosticurile publicate rămân neschimbate."}
 
 
 manual_refresh_task = None
@@ -1142,19 +1151,19 @@ def predictions(status: Optional[str]=None):
         if status == "PENDING":
             rows=con.execute("""SELECT * FROM predictions WHERE status='PENDING'
                 AND julianday(kickoff)>=julianday(?) AND julianday(kickoff)<julianday(?)
-                AND model_version=? AND probability>=? AND confidence IN ('MEDIUM','HIGH')
+                AND (model_version<>? OR (probability>=? AND confidence='HIGH'))
                 ORDER BY probability DESC,kickoff DESC,id""",bounds).fetchall()
         elif status:
             rows=con.execute("SELECT * FROM predictions WHERE status=? ORDER BY probability DESC,kickoff DESC,id",(status,)).fetchall()
         else:
             rows=con.execute("""SELECT * FROM predictions WHERE status!='PENDING'
                 OR (julianday(kickoff)>=julianday(?) AND julianday(kickoff)<julianday(?)
-                    AND model_version=? AND probability>=? AND confidence IN ('MEDIUM','HIGH'))
+                    AND (model_version<>? OR (probability>=? AND confidence='HIGH')))
                 ORDER BY probability DESC,kickoff DESC,id LIMIT 300""",bounds).fetchall()
     result=[]; counts=defaultdict(int)
     for row in rows:
         if row["status"]=="PENDING":
-            if counts[row["match_id"]]>=MAX_PICKS: continue
+            if row["model_version"]==MODEL_VERSION and counts[row["match_id"]]>=MAX_PICKS: continue
             counts[row["match_id"]]+=1
         result.append(dict(row))
     return {"predictions":result, "local_date":today.isoformat()}
@@ -1362,6 +1371,7 @@ def stats():
                       for name,rs in sorted(leagues.items())]
     return {"settled":total,"won":won,"lost":lost,"pending":pending,
             "by_competition":by_competition,"calibration":calibration_summary(current),
+            "by_model":[{"model_version":v, **evaluation_summary([r for r in rows if r["model_version"]==v])} for v in sorted({r["model_version"] for r in rows})],
             "brier_score":round(brier,4) if brier is not None else None,
             "hit_rate":round(won/total,4) if total else None,
             "warning":"Rata istorică nu garantează rezultate viitoare; selecțiile duplicate pe același meci nu sunt independente."}
