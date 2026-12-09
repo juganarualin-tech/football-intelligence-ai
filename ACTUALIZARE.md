@@ -1,4 +1,4 @@
-# Actualizare 6.1.0 — PitchAPI Free
+# Actualizare 6.1.1 — Asociere PitchAPI Free
 
 1. Înainte de deploy: exportă istoricul public din Arhivă completă și fă backup real PostgreSQL. Păstrează DATABASE_URL și FOOTBALL_DATA_TOKEN neschimbate.
 2. Obține o cheie Free de pe https://pitchapi.dev/free-football-api. În Render > Environment adaugă PITCHAPI_KEY (valoarea secretă). Nu publica cheia în repository.
@@ -6,10 +6,13 @@
 4. Commit și deploy, apoi Ctrl+F5. Verifică /api/health (pitchapi_configured indică doar prezența cheii). Deschide Centru PitchAPI, Meciuri după dată sau Competiții, apoi un meci și o secțiune de date.
 5. API-Football este dezactivat implicit, chiar dacă cheia veche există. ENABLE_API_FOOTBALL=1 îl reactivează doar după rezolvarea suspendării; nu este necesar pentru PitchAPI.
 
+## Actualizare de la 6.1.0
+Înlocuiește app.py, pitch.py și static/index.html. Nu este necesară nicio nouă cheie sau schimbare a DATABASE_URL. Tabelul pitch_team_links se creează automat.
+
 ## Limitări
 - Centrul nou permite explorarea separată a competițiilor și a secțiunilor documentate de date. Afișează câmpurile furnizorului într-un arbore extensibil, nu grafice dedicate pentru fiecare indicator. Live se actualizează manual. Nu există flux SSE, webhooks, exporturi bulk sau acces MCP plătit.
 - Cache persistent în baza existentă; maxim local 3000 cereri/zi, 45/minut per proces; snapshot cache 30 secunde. Furnizorul poate impune alte limite. Nu sunt necesare abonamente noi.
-- În analiza existentă, asocierea se face strict pe nume normalizate ale ambelor echipe și ora UTC (±15 minute), fără asociere dacă există ambiguitate. Mediile pe ultimele 5 meciuri se calculează numai din rezultate încheiate înainte de start, din sezonul curent al aceleiași competiții, cu numărul de observații disponibil. Datele nepublicate rămân indisponibile.
+- În analiza existentă, asocierea verifică ambele echipe, aliasurile explicite, competiția și ora UTC. Toleranță de 15 minute fără competiție confirmată, maximum 120 minute cu competiție confirmată. Se verifică și ziua UTC adiacentă când intervalul traversează miezul nopții. Catalogul furnizează țara competiției dacă lipsește. Corespondențele de echipe identificate unic, prin numele ambelor echipe și competiție confirmată, la maximum 15 minute diferență, sunt memorate într-un tabel separat. Nu se asociază meciuri ambigue. Mediile pe ultimele 5 meciuri se calculează numai din rezultate încheiate înainte de start, din sezonul curent al aceleiași competiții, cu numărul de observații disponibil. Datele nepublicate rămân indisponibile.
 - Modelul 4.4.0, identificatorii și tabelele istorice rămân neschimbate. PitchAPI nu alimentează încă generarea sau evaluarea automată a pronosticurilor. Pronosticurile vechi provenite exclusiv din API-Football pot rămâne în așteptare dacă sursa rămâne suspendată. Nu se inventează rezultate și nu se schimbă ID-urile istorice.
 - Accidentările și suspendările viitoare nu sunt garantate; datele avansate depind de acoperirea reală. Nu confunda o formație estimată cu una confirmată.
 - Verificări locale: Python și JavaScript, teste SQLite cu date simulate. Cheia reală PitchAPI și PostgreSQL live nu sunt disponibile pentru test. Modulul feedparser lipsește din mediul de test și este substituit numai în testare; requirements.txt îl păstrează pentru deploy.

@@ -41,3 +41,6 @@ Calibrarea este descriptivă; nu se ajustează probabilitățile automat. xG, lo
 
 ## 6.1.0 — Centru PitchAPI
 Configurați `PITCHAPI_KEY` în Environment. Vezi ACTUALIZARE.md pentru instalare și limitări. Acces numai la rute de citire; nu se activează funcții plătite. API-Football este dezactivat implicit. Modelul de pronosticuri continuă să folosească sursele existente; datele PitchAPI sunt context separat.
+
+## 6.1.1 — Asociere între furnizori
+Aliasuri explicite (inclusiv PSV Eindhoven și Atlético Madrid), verificarea competiției și țării prin catalog, ore UTC și ziua adiacentă, diagnostic explicit și corespondențe persistente ale echipelor. Toleranță extinsă numai cu competiție confirmată. Fără schimbări ale modelului sau istoricului.

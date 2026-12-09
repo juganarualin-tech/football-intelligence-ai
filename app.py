@@ -23,7 +23,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.1.0"
+APP_VERSION = "6.1.1"
 PUBLIC_REFRESH_INTERVAL = 3600
 FD_TOKEN = os.getenv("FOOTBALL_DATA_TOKEN", "")
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
@@ -164,6 +164,7 @@ def init_db():
         con.execute("CREATE TABLE IF NOT EXISTS api_usage (usage_key TEXT PRIMARY KEY, requests INTEGER NOT NULL)")
         con.execute("CREATE TABLE IF NOT EXISTS public_refresh_limit (id INTEGER PRIMARY KEY, next_allowed BIGINT NOT NULL)")
         con.execute("CREATE TABLE IF NOT EXISTS match_analysis (match_id BIGINT PRIMARY KEY, updated_at TEXT NOT NULL, payload TEXT NOT NULL)")
+        con.execute("CREATE TABLE IF NOT EXISTS pitch_team_links (fd_team_id BIGINT PRIMARY KEY, pitch_team_id TEXT NOT NULL UNIQUE)")
         con.execute("CREATE TABLE IF NOT EXISTS match_analysis_extra (match_id BIGINT PRIMARY KEY, updated_at TEXT NOT NULL, payload TEXT NOT NULL)")
 
 # Cache permanent și cotă API independentă de restartul Render.
@@ -1903,7 +1904,7 @@ def admin_backup(x_admin_token:Optional[str]=Header(default=None)):
     with db() as con:
         if DATABASE_URL: con.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
         else: con.execute('BEGIN')
-        tables={name:[dict(r) for r in con.execute('SELECT * FROM '+name)] for name in ('predictions','prediction_revisions','refresh_log','match_analysis','match_analysis_extra','api_usage')}
+        tables={name:[dict(r) for r in con.execute('SELECT * FROM '+name)] for name in ('predictions','prediction_revisions','refresh_log','match_analysis','match_analysis_extra','api_usage','pitch_team_links')}
     return JSONResponse({'format':'football-backup-v1','created_at':datetime.now(timezone.utc).isoformat(),'tables':tables},headers={'Content-Disposition':'attachment; filename="football-backup.json"','Cache-Control':'no-store'})
 
 

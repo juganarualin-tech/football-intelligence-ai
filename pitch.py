@@ -1,5 +1,5 @@
 """Read-only PitchAPI Free adapter. No paid routes, no writes to predictions."""
-import asyncio, hashlib, os, re, time
+import asyncio, hashlib, os, re, time, unicodedata
 from collections import defaultdict, deque
 from datetime import datetime, timezone, timedelta
 import httpx
@@ -76,15 +76,151 @@ def rows(data,key):
 
 async def fixtures(day): return rows(await get('/date/'+day.isoformat(),{'status':'all'},300),'matches')
 
-async def find_match(m):
+# Explicit aliases only: never match by arbitrary substring or fuzzy similarity.
+TEAM_ALIASES = (
+    ('PSV', 'PSV Eindhoven', 'Philips Sport Vereniging'),
+    ('Atlético Madrid', 'Atlético de Madrid', 'Club Atlético de Madrid', 'Atletico Madrid'),
+    ('Bayern München', 'Bayern Munich', 'FC Bayern München'),
+    ('Inter', 'Internazionale', 'FC Internazionale Milano', 'Inter Milan'),
+    ('Milan', 'AC Milan'), ('Paris Saint-Germain', 'Paris SG', 'PSG'),
+    ('Sporting CP', 'Sporting Clube de Portugal', 'Sporting Lisbon'),
+    ('Ajax', 'AFC Ajax', 'Ajax Amsterdam'), ('Benfica', 'SL Benfica', 'Sport Lisboa e Benfica'),
+    ('Braga', 'SC Braga', 'Sporting Clube de Braga'), ('Porto', 'FC Porto'),
+    ('Bayer Leverkusen', 'Bayer 04 Leverkusen'), ('Borussia Dortmund', 'BVB 09 Borussia Dortmund'),
+    ('RB Leipzig', 'RasenBallsport Leipzig'), ('Marseille', 'Olympique de Marseille'),
+    ('Lyon', 'Olympique Lyonnais'), ('Brest', 'Stade Brestois 29'),
+    ('Lille', 'Lille OSC', 'LOSC Lille'), ('Monaco', 'AS Monaco'),
+    ('Roma', 'AS Roma'), ('Napoli', 'SSC Napoli'), ('Lazio', 'SS Lazio'),
+    ('Juventus', 'Juventus FC'), ('Atalanta', 'Atalanta BC'),
+    ('Athletic Club', 'Athletic Bilbao'), ('Real Betis', 'Real Betis Balompié'),
+    ('Girona', 'Girona FC'), ('Sevilla', 'Sevilla FC'),
+    ('Newcastle United', 'Newcastle United FC'), ('Tottenham Hotspur', 'Tottenham Hotspur FC'),
+    ('FC København', 'FC Copenhagen', 'FC Kobenhavn'), ('Salzburg', 'Red Bull Salzburg', 'FC Salzburg'),
+    ('FK Crvena Zvezda', 'Red Star Belgrade', 'Crvena Zvezda'),
+    ('Union St.Gilloise', 'Union Saint-Gilloise', 'Royale Union Saint-Gilloise'),
+    ('Shakhtar Donetsk', 'FC Shakhtar Donetsk'), ('Dynamo Kyiv', 'Dynamo Kiev'),
+    ('Sparta Prague', 'Sparta Praha'), ('Slavia Prague', 'Slavia Praha'),
+    ('Viktoria Plzeň', 'Viktoria Pilsen'), ('Bodø/Glimt', 'Bodo Glimt'),
+    ('FCSB', 'Fotbal Club FCSB'), ('CFR Cluj', 'CFR 1907 Cluj', 'FC CFR 1907 Cluj'),
+)
+
+def words(value):
+    value=str(value or '').casefold().replace('ø','o').replace('ł','l').replace('đ','d').replace('ß','ss')
+    value=''.join(c for c in unicodedata.normalize('NFKD',value) if not unicodedata.combining(c))
+    return ' '.join(re.findall(r'[a-z0-9]+',value))
+
+def team_name(value):
+    return ' '.join(w for w in words(value).split() if w not in {'fc','cf','afc','sc','ac','club','fk','sk','as','ssc','calcio'})
+
+ALIASES={team_name(n):team_name(group[0]) for group in TEAM_ALIASES for n in group}
+
+def team_key(value):
+    n=team_name(value); return ALIASES.get(n,n)
+
+# Country disambiguates competitions with identical names in different nations.
+COMP_CODES={
+    'CL':('international',('champions league','uefa champions league')),
+    'EL':('international',('europa league','uefa europa league')),
+    'ECL':('international',('conference league','uefa conference league','uefa europa conference league')),
+    'WC':('international',('world cup','fifa world cup')),
+    'PL':('england',('premier league',)), 'ELC':('england',('championship',)),
+    'PD':('spain',('laliga','la liga','primera division')),
+    'SA':('italy',('serie a',)), 'BL1':('germany',('bundesliga',)),
+    'FL1':('france',('ligue 1',)), 'PPL':('portugal',('liga portugal','primeira liga')),
+    'DED':('netherlands',('eredivisie',)), 'BSA':('brazil',('serie a','campeonato brasileiro serie a')),
+}
+
+COUNTRIES={'eng':'england','gb eng':'england','gbeng':'england','en':'england','esp':'spain','es':'spain','ita':'italy','it':'italy','deu':'germany','ger':'germany','de':'germany','fra':'france','fr':'france','prt':'portugal','por':'portugal','pt':'portugal','nld':'netherlands','ned':'netherlands','nl':'netherlands','bra':'brazil','br':'brazil','rou':'romania','ro':'romania','rus':'russia','ru':'russia','world':'international','europe':'international','int':'international','intl':'international','ww':'international','xx':'international'}
+def country_name(value):
+    n=words(value); return COUNTRIES.get(n,n)
+
+def competition_match(m,r):
+    """True for verified competition, False for a contradiction, None for missing metadata."""
+    c=m.get('competition') or {}; league=r.get('league') or {}
+    if not isinstance(league,dict): return None
+    n=words(league.get('name')); country=country_name(league.get('country') or league.get('country_code'))
+    expected=COMP_CODES.get(c.get('code'))
+    if not expected:
+        name=words(c.get('name')); area=words((c.get('area') or m.get('area') or {}).get('name'))
+        if not name or not n: return None
+        if name!=n: return False
+        if area and country: return area==country
+        return None
+    area,names=expected
+    if n and n not in names: return False
+    if country and country!=area: return False
+    if n in names and (country==area or area=='international'): return True
+    return None
+
+def mapped_teams(m):
+    ids=[(m.get(side+'Team') or {}).get('id') for side in ('home','away')]
+    result={}
+    with api_module().db() as c:
+        for side,tid in zip(('home','away'),ids):
+            if type(tid) is int and tid>0:
+                row=c.execute('SELECT pitch_team_id FROM pitch_team_links WHERE fd_team_id=?',(tid,)).fetchone()
+                if row: result[side]=row['pitch_team_id']
+    return result
+
+def remember_teams(m,r):
+    # Learn only from uniquely identified fixtures with independently matched names.
+    with api_module().db() as c:
+        for side in ('home','away'):
+            left=m.get(side+'Team') or {}; right=r.get(side+'_team') or {}
+            tid=left.get('id'); pid=right.get('id')
+            if type(tid) is int and tid>0 and isinstance(pid,str) and re.fullmatch(r't_[A-Za-z0-9_-]{1,80}',pid):
+                c.execute('INSERT INTO pitch_team_links(fd_team_id,pitch_team_id) VALUES(?,?) ON CONFLICT DO NOTHING',(tid,pid))
+
+def name_matches(left,right):
+    target=team_key(right.get('name'))
+    if not target: return False
+    # Full name first. Short name is accepted only with a verified competition.
+    return bool(team_key(left.get('name'))==target)
+
+async def find_match(m,report=None):
     a=api_module(); stamp=a.utc(m.get('utcDate'))
-    if stamp is None: return None
-    found=[]
-    for r in await fixtures(stamp.date()):
-        t=a.utc(r.get('time_utc'))
-        if not t or abs((t-stamp).total_seconds())>900: continue
-        if all(a.canonical_team((m.get(s+'Team') or {}).get('name')) and a.canonical_team((m.get(s+'Team') or {}).get('name'))==a.canonical_team((r.get(s+'_team') or {}).get('name')) for s in ('home','away')): found.append(r)
-    return found[0] if len(found)==1 else None
+    report=report if report is not None else {}
+    if stamp is None: report['reason']='Ora meciului lipsește sau nu are fus orar.'; return None
+    mapped=mapped_teams(m); candidates={}; examined=0; relevant=0; catalogue=None
+    days=sorted({(stamp+timedelta(hours=h)).date() for h in (-2,0,2)})
+    for day in days:
+        for r in await fixtures(day):
+            if not isinstance(r,dict): continue
+            t=a.utc(r.get('time_utc')); mid=r.get('id')
+            if not t or not isinstance(mid,str) or not re.fullmatch(r'm_[A-Za-z0-9_-]{1,80}',mid): continue
+            delta=abs((t-stamp).total_seconds()); examined+=1
+            if delta>7200: continue
+            comp=competition_match(m,r)
+            # Match listings only contain a LeagueRef; country lives in the catalogue.
+            league=r.get('league') or {}; source_comp=m.get('competition') or {}
+            if comp is None and league.get('id') and league.get('name') and (source_comp.get('code') or source_comp.get('name')):
+                if catalogue is None:
+                    catalogue={x.get('id'):x for x in rows(await get('/leagues',ttl=86400),'leagues') if isinstance(x,dict)}
+                extra=catalogue.get(league['id']) or {}
+                comp=competition_match(m,{**r,'league':{**league,**extra}})
+                if comp is None: continue  # no country confirmation for a known competition
+
+            if comp is False or delta>(7200 if comp is True else 900): continue
+            relevant+=1; independently=True; valid=True
+            for side in ('home','away'):
+                left=m.get(side+'Team') or {}; right=r.get(side+'_team') or {}
+                exact=name_matches(left,right)
+                short=comp is True and bool(team_key(left.get('shortName'))) and team_key(left.get('shortName'))==team_key(right.get('name'))
+                saved=mapped.get(side); rid=right.get('id')
+                if saved and rid and saved!=rid: valid=False; break
+                if not (exact or short or (comp is True and saved and saved==rid)): valid=False; break
+                independently=independently and exact
+            if valid: candidates[mid]=(r,comp,independently,delta)
+    report.update(examined=examined,eligible=relevant,candidates=len(candidates))
+    if len(candidates)!=1:
+        report['reason']=('Mai multe meciuri corespund; asocierea a fost refuzată.' if candidates else
+            'PitchAPI nu a returnat meciuri în intervalul verificat.' if not relevant else
+            'Nicio pereche de echipe nu a putut fi confirmată în competiția și intervalul verificat.')
+        return None
+    r,comp,independent,delta=next(iter(candidates.values()))
+    if comp is True and independent and delta<=900: remember_teams(m,r)
+    report.update(reason='Asociere unică prin echipe, oră UTC și competiție' if comp is True else 'Asociere unică strictă prin echipe și oră UTC', difference_minutes=round(delta/60,1))
+    return r
 
 TRANSLATIONS={'expectedgoals':'xG','totalshots':'Șuturi','shotsontarget':'Șuturi pe poartă','cornerkicks':'Cornere','corners':'Cornere','yellowcards':'Cartonașe galbene','redcards':'Cartonașe roșii','fouls':'Faulturi','ballpossession':'Posesie','possession':'Posesie'}
 def norm(s): return re.sub('[^a-z0-9]','',str(s).lower())
@@ -135,9 +271,13 @@ async def recent(match):
 
 async def enrich(m,out):
     out['quota']=quota(); out['notices'].append('Sursă suplimentară: PitchAPI. Date de context, nu factori validați ai modelului.')
-    try: match=await find_match(m)
+    report={}
+    try: match=await find_match(m,report)
     except HTTPException as e: out['notices'].append(str(e.detail)); return out
-    if not match: out['notices'].append('Nu există o asociere unică PitchAPI prin echipe și oră. Folosește centrul PitchAPI.'); return out
+    out['pitch_association']=report
+    if not match:
+        out['notices'].append(report.get('reason','Asociere PitchAPI indisponibilă.')+' Folosește centrul PitchAPI.'); return out
+    out['notices'].append(report['reason']+' · diferență de oră '+str(report['difference_minutes'])+' min.')
     mid=match['id']; out['pitch_id']=mid
     for part in ('summary','lineups','stats'):
         try:
