@@ -44,3 +44,7 @@ Configurați `PITCHAPI_KEY` în Environment. Vezi ACTUALIZARE.md pentru instalar
 
 ## 6.1.1 — Asociere între furnizori
 Aliasuri explicite (inclusiv PSV Eindhoven și Atlético Madrid), verificarea competiției și țării prin catalog, ore UTC și ziua adiacentă, diagnostic explicit și corespondențe persistente ale echipelor. Toleranță extinsă numai cu competiție confirmată. Fără schimbări ale modelului sau istoricului.
+
+### Versiunea 6.1.2
+
+Filtru Automat pentru pronosticuri și bilet zilnic experimental cu maximum două selecții eligibile din modelul 4.4.0; publicare înainte de start, fără rescrieri și fără bilete retroactive. Istoricul biletelor și rezultatele sunt separate de pronosticurile originale și incluse în export. În zilele fără selecții eligibile nu se publică bilet. Estimările nominale nu garantează rezultate. Vezi ACTUALIZARE.md.

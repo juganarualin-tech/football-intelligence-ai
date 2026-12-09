@@ -18,3 +18,13 @@
 - Verificări locale: Python și JavaScript, teste SQLite cu date simulate. Cheia reală PitchAPI și PostgreSQL live nu sunt disponibile pentru test. Modulul feedparser lipsește din mediul de test și este substituit numai în testare; requirements.txt îl păstrează pentru deploy.
 
 Documentație: https://pitchapi.dev/docs ; https://pitchapi.dev/openapi.json ; https://pitchapi.dev/terms ; https://pitchapi.dev/free-football-api
+
+## 6.1.2 — Biletul zilei și afișare automată
+
+Înlocuiește `app.py` și `static/index.html`. Păstrează `pitch.py` din 6.1.1 și aceeași `DATABASE_URL`; fă backup înainte de deploy. Migrarea creează doar tabelul nou `daily_tickets`, fără să șteargă sau rescrie pronosticuri. 
+
+- Filtrul Automat afișează modelul 4.4.0 dacă există selecții, altfel estimările anterioare etichetate cu versiunea originală. Filtrul Toate estimările rămâne disponibil. Meciurile evaluate astăzi rămân vizibile.
+- Biletul zilei: până la două selecții distincte din modelul 4.4.0, în ordinea probabilității nominale, dintre pronosticurile publicate înainte de start, cu prag de 85% și încredere HIGH. Nu se folosește un model vechi ca rezervă. Biletul se fixează la prima publicare eligibilă, fără modificare ulterioară sau creare retroactivă. Dacă nu există selecții eligibile, nu se publică bilet. Probabilitățile sunt necalibrate și nu sunt garanții; combinarea selecțiilor crește riscul.
+- Rezultatul biletului urmează evaluarea existentă la 90 de minute: toate corecte = câștigat, cel puțin una greșită = pierdut, altfel în așteptare. Rezultatele indisponibile sau meciurile amânate rămân neevaluate până când sursa permite evaluarea; nu se simulează regulile unei case de pariuri.
+- Istoricul biletelor începe la activarea funcției. Exportul public JSON și backupul administrativ includ biletele. Nicio cerere suplimentară la furnizorii de date nu este necesară pentru această funcție.
+- Teste locale SQLite cu date sintetice; PostgreSQL și API-urile live nu sunt verificate.

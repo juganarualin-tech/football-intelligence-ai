@@ -23,7 +23,8 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.1.1"
+APP_VERSION = "6.1.2"
+DAILY_TICKET_MAX = 2
 PUBLIC_REFRESH_INTERVAL = 3600
 FD_TOKEN = os.getenv("FOOTBALL_DATA_TOKEN", "")
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
@@ -166,6 +167,7 @@ def init_db():
         con.execute("CREATE TABLE IF NOT EXISTS match_analysis (match_id BIGINT PRIMARY KEY, updated_at TEXT NOT NULL, payload TEXT NOT NULL)")
         con.execute("CREATE TABLE IF NOT EXISTS pitch_team_links (fd_team_id BIGINT PRIMARY KEY, pitch_team_id TEXT NOT NULL UNIQUE)")
         con.execute("CREATE TABLE IF NOT EXISTS match_analysis_extra (match_id BIGINT PRIMARY KEY, updated_at TEXT NOT NULL, payload TEXT NOT NULL)")
+        con.execute("CREATE TABLE IF NOT EXISTS daily_tickets (local_date TEXT PRIMARY KEY, created_at TEXT NOT NULL, selections TEXT NOT NULL)")
 
 # Cache permanent și cotă API independentă de restartul Render.
 AF_DAILY_LIMIT = 95
@@ -1137,6 +1139,10 @@ async def refresh(x_admin_token=None):
         with db() as con:
             con.execute("INSERT INTO refresh_log(refreshed_at,status,details) VALUES(?,?,?)",
                         (stamp,"PARTIAL" if skipped or errors else "OK",json.dumps(details)))
+        try:
+            publish_daily_ticket()
+        except Exception:
+            logger.exception("Daily ticket publication failed")
         return {"ok":True,**details,"updated_at":stamp,
                 "note":"Maximum o selecție nouă per meci; 85% nominal, 80% în scenariile testate, minimum 14 meciuri per echipă. Pronosticurile publicate rămân neschimbate."}
 
@@ -1207,7 +1213,12 @@ def predictions(status: Optional[str]=None):
     today, start, end = day_bounds()
     bounds = (start.isoformat(), end.isoformat(), MODEL_VERSION, MIN_PROBABILITY)
     with db() as con:
-        if status == "PENDING":
+        if status == "TODAY":
+            rows=con.execute("""SELECT * FROM predictions WHERE
+                julianday(kickoff)>=julianday(?) AND julianday(kickoff)<julianday(?)
+                AND (model_version<>? OR (probability>=? AND confidence='HIGH'))
+                ORDER BY probability DESC,kickoff DESC,id""",bounds).fetchall()
+        elif status == "PENDING":
             rows=con.execute("""SELECT * FROM predictions WHERE status='PENDING'
                 AND julianday(kickoff)>=julianday(?) AND julianday(kickoff)<julianday(?)
                 AND (model_version<>? OR (probability>=? AND confidence='HIGH'))
@@ -1225,7 +1236,7 @@ def predictions(status: Optional[str]=None):
             if row["model_version"]==MODEL_VERSION and counts[row["match_id"]]>=MAX_PICKS: continue
             counts[row["match_id"]]+=1
         result.append(dict(row))
-    if status == "PENDING" and result:
+    if status in ("PENDING", "TODAY") and result:
         mids=list({p['match_id'] for p in result})
         snapshots={}
         with db() as con:
@@ -1240,6 +1251,72 @@ def predictions(status: Optional[str]=None):
                         except (ValueError,TypeError): pass
         for p in result: p['analysis_context']=snapshots.get(p['match_id'])
     return {"predictions":result, "local_date":today.isoformat()}
+
+def publish_daily_ticket(now=None):
+    """Publish at most one immutable pre-match shortlist per Romanian day.
+    Only forecasts already published by the current selective model qualify.
+    No retrospective tickets, no changes to predictions, no external API calls.
+    """
+    with db() as con:
+        con.execute("BEGIN IMMEDIATE")
+        fixed_now=now
+        now = now or datetime.now(timezone.utc)
+        day, start, end = day_bounds(now)
+        if con.execute("SELECT local_date FROM daily_tickets WHERE local_date=?", (day.isoformat(),)).fetchone():
+            return False
+        rows = con.execute("""SELECT * FROM predictions WHERE status='PENDING'
+            AND model_version=? AND confidence='HIGH' AND probability>=? AND probability<=1
+            AND julianday(kickoff)>=julianday(?) AND julianday(kickoff)<julianday(?)
+            AND julianday(kickoff)>julianday(?)
+            AND julianday(created_at)<=julianday(?) AND julianday(source_updated)<=julianday(?)
+            AND julianday(created_at)<julianday(kickoff) AND julianday(source_updated)<julianday(kickoff)
+            ORDER BY probability DESC, julianday(kickoff), id""",
+            (MODEL_VERSION, MIN_PROBABILITY, start.isoformat(), end.isoformat(), now.isoformat(), now.isoformat(), now.isoformat())).fetchall()
+        selections=[]; used=set()
+        for row in rows:
+            if row['match_id'] in used or prediction_won(row['market'], row['selection'], 0, 0) is None:
+                continue
+            used.add(row['match_id'])
+            selections.append({k:row[k] for k in ('id','match_id','kickoff','home_team','away_team','competition','market','selection','probability','model_version')})
+            if len(selections)>=DAILY_TICKET_MAX: break
+        if not selections: return False
+        # Publication time is recorded before kickoff; never recreate a previously issued ticket.
+        stamp=fixed_now or datetime.now(timezone.utc)
+        if day_bounds(stamp)[0]!=day or any(utc(p["kickoff"])<=stamp for p in selections): return False
+        return con.execute("INSERT INTO daily_tickets(local_date,created_at,selections) VALUES(?,?,?) ON CONFLICT(local_date) DO NOTHING",
+            (day.isoformat(),stamp.isoformat(),json.dumps(selections,ensure_ascii=False))).rowcount == 1
+
+
+def ticket_views(con, rows):
+    # Batch status lookup: avoid two database round trips per historical ticket.
+    tickets=[{'local_date':r['local_date'],'created_at':r['created_at'],'selections':json.loads(r['selections'])} for r in rows]
+    ids=list({p['id'] for t in tickets for p in t['selections']})
+    results={}
+    for i in range(0,len(ids),200):
+        batch=ids[i:i+200]
+        results.update({r['id']:r for r in con.execute('SELECT id,status,actual_result FROM predictions WHERE id IN ('+','.join('?' for _ in batch)+')',batch)})
+    for t in tickets:
+        for p in t['selections']:
+            actual=results.get(p['id'])
+            p['status']=actual['status'] if actual and actual['status'] in ('WON','LOST','PENDING') else 'PENDING'
+            p['actual_result']=actual['actual_result'] if actual else None
+        statuses=[p['status'] for p in t['selections']]
+        t['status']='LOST' if 'LOST' in statuses else 'WON' if statuses and all(x=='WON' for x in statuses) else 'PENDING'
+    return tickets
+
+
+@app.get('/api/tickets')
+def daily_tickets(offset:int=0, limit:int=30):
+    offset=max(0,offset); limit=max(1,min(90,limit))
+    today=day_bounds()[0].isoformat()
+    with db() as con:
+        # Read-only endpoint. Outcome follows the original, verified 90-minute settlement.
+        tickets=ticket_views(con,con.execute('SELECT * FROM daily_tickets WHERE local_date<=? ORDER BY local_date DESC',(today,)).fetchall())
+        current=next((t for t in tickets if t['local_date']==today),None)
+        rows=[t for t in tickets if t['local_date']<today]
+    summary={k:sum(r['status']==k for r in rows+([current] if current else [])) for k in ('WON','LOST','PENDING')}
+    return {'local_date':today,'today':current,'history':rows[offset:offset+limit], 'total':len(rows),'offset':offset,'limit':limit,'summary':summary}
+
 
 def prediction_won(market, selection, hg, ag):
     actual = "1" if hg > ag else ("X" if hg == ag else "2")
@@ -1390,6 +1467,8 @@ async def automatic_daily_refresh():
             if not refresh_lock.locked() and not refreshed_today(today):
                 result = await refresh(x_admin_token=None)
                 logger.info("Daily refresh: %s", result)
+            if not refresh_lock.locked():
+                publish_daily_ticket()
         except Exception:
             logger.exception("Daily refresh failed")
         await asyncio.sleep(60 if not refresh_lock.locked() else 300)
@@ -1895,7 +1974,8 @@ def export_archive():
     # Public data only, same predictions as the public archive. No credentials or cache.
     with db() as con:
         rows=[dict(r) for r in con.execute('SELECT * FROM predictions ORDER BY id')]
-    return JSONResponse({'format':'football-predictions-v1','exported_at':datetime.now(timezone.utc).isoformat(),'predictions':rows},headers={'Content-Disposition':'attachment; filename="istoric-pronosticuri.json"','Cache-Control':'no-store'})
+        tickets=ticket_views(con,con.execute('SELECT * FROM daily_tickets ORDER BY local_date').fetchall())
+    return JSONResponse({'format':'football-predictions-v1','exported_at':datetime.now(timezone.utc).isoformat(),'predictions':rows,'daily_tickets':tickets},headers={'Content-Disposition':'attachment; filename="istoric-pronosticuri.json"','Cache-Control':'no-store'})
 
 @app.get('/api/admin/backup')
 def admin_backup(x_admin_token:Optional[str]=Header(default=None)):
@@ -1904,7 +1984,7 @@ def admin_backup(x_admin_token:Optional[str]=Header(default=None)):
     with db() as con:
         if DATABASE_URL: con.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
         else: con.execute('BEGIN')
-        tables={name:[dict(r) for r in con.execute('SELECT * FROM '+name)] for name in ('predictions','prediction_revisions','refresh_log','match_analysis','match_analysis_extra','api_usage','pitch_team_links')}
+        tables={name:[dict(r) for r in con.execute('SELECT * FROM '+name)] for name in ('predictions','prediction_revisions','refresh_log','match_analysis','match_analysis_extra','api_usage','pitch_team_links','daily_tickets')}
     return JSONResponse({'format':'football-backup-v1','created_at':datetime.now(timezone.utc).isoformat(),'tables':tables},headers={'Content-Disposition':'attachment; filename="football-backup.json"','Cache-Control':'no-store'})
 
 
