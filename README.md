@@ -1,4 +1,4 @@
-# Football Intelligence AI 6.0.0
+# Football Intelligence AI 6.0.1
 
 Aplicație FastAPI pentru analiza fotbalului, rezultate și istoric transparent. Interfață în română, responsive, instalabilă PWA. Modelul de probabilitate rămâne 4.4.0: Poisson regularizat + Dixon–Coles, două ferestre și test de sensibilitate. Nu există o rată de reușită garantată.
 
@@ -11,7 +11,7 @@ Rulare locală: Python 3.10+, `pip install -r requirements.txt`, apoi `uvicorn a
 - `FOOTBALL_DATA_TOKEN`: token football-data.org.
 - `API_FOOTBALL_KEY`: token API-Football, opțional; acoperirea și cota depind de abonament.
 - `DATABASE_URL`: conexiunea PostgreSQL existentă. Dacă lipsește, SQLite local (`DB_PATH`).
-- `ADMIN_TOKEN`: parolă aleatorie lungă, necesară actualizării manuale și exportului administrativ. Nu este necesară pentru vizitatori sau refresh automat.
+- `ADMIN_TOKEN`: parolă aleatorie lungă, opțională pentru vizitatori, necesară doar pentru endpointurile administrative protejate. Actualizarea din site este publică, cu o recalculare la cel mult o oră pentru toți vizitatorii; între timp se reîncarcă datele salvate.
 - `VENUE_COORDS_JSON`: coordonate verificate, opționale.
 
 ## Funcții

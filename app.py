@@ -22,7 +22,8 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.0.0"
+APP_VERSION = "6.0.1"
+PUBLIC_REFRESH_INTERVAL = 3600
 FD_TOKEN = os.getenv("FOOTBALL_DATA_TOKEN", "")
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
 AF_TOKEN = os.getenv("API_FOOTBALL_KEY", "")
@@ -160,6 +161,7 @@ def init_db():
             archived_at TEXT NOT NULL, snapshot TEXT NOT NULL)""")
         con.execute("CREATE TABLE IF NOT EXISTS provider_cache (cache_key TEXT PRIMARY KEY, payload TEXT NOT NULL, expires_at TEXT NOT NULL)")
         con.execute("CREATE TABLE IF NOT EXISTS api_usage (usage_key TEXT PRIMARY KEY, requests INTEGER NOT NULL)")
+        con.execute("CREATE TABLE IF NOT EXISTS public_refresh_limit (id INTEGER PRIMARY KEY, next_allowed BIGINT NOT NULL)")
         con.execute("CREATE TABLE IF NOT EXISTS match_analysis (match_id BIGINT PRIMARY KEY, updated_at TEXT NOT NULL, payload TEXT NOT NULL)")
 
 # Cache permanent și cotă API independentă de restartul Render.
@@ -1135,14 +1137,28 @@ async def run_manual_refresh():
         logger.exception('Manual refresh failed')
         manual_refresh_result = {'ok':False,'error':'Actualizare nereușită. Verifică logurile Render.'}
 
+def claim_public_refresh(now=None):
+    # Limită globală persistentă, inclusiv după restart; rezervare atomică.
+    now = int(datetime.now(timezone.utc).timestamp()) if now is None else int(now)
+    with db() as con:
+        cur = con.execute("""INSERT INTO public_refresh_limit(id,next_allowed) VALUES(1,?)
+            ON CONFLICT(id) DO UPDATE SET next_allowed=excluded.next_allowed
+            WHERE public_refresh_limit.next_allowed<=?""", (now+PUBLIC_REFRESH_INTERVAL, now))
+        if cur.rowcount == 1:
+            return 0
+        row = con.execute("SELECT next_allowed FROM public_refresh_limit WHERE id=1").fetchone()
+        return max(1, row['next_allowed']-now)
+
 @app.post('/api/refresh/start')
-async def start_manual_refresh(x_admin_token: Optional[str]=Header(default=None)):
+async def start_manual_refresh():
     global manual_refresh_task, manual_refresh_result
-    require_admin(x_admin_token)
     if not (FD_TOKEN or AF_TOKEN):
         raise HTTPException(503,'Configurează cel puțin un furnizor de date.')
     if refresh_lock.locked() or (manual_refresh_task and not manual_refresh_task.done()):
         return {'running':True}
+    retry_after=claim_public_refresh()
+    if retry_after:
+        return {'running':False,'cached':True,'retry_after':retry_after}
     manual_refresh_result=None
     manual_refresh_task=asyncio.create_task(run_manual_refresh())
     return {'running':True}

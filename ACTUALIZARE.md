@@ -1,8 +1,8 @@
-# Actualizare la 6.0.0 (model 4.4.0 păstrat)
+# Actualizare la 6.0.1 (model 4.4.0 păstrat)
 
 ## 1. OBLIGATORIU: protejează istoricul înainte de deploy
 
-Arhiva nu conține baza live. Nu schimbă tabela predictions și nu șterge datele existente. Păstrarea datelor depinde de folosirea aceleiași baze persistente.
+Arhiva nu conține baza live. Nu schimbă tabela predictions; adaugă doar tabela public_refresh_limit și nu șterge datele existente. Păstrarea datelor depinde de folosirea aceleiași baze persistente.
 
 1. Deschide https://pronosticuri-alin.onrender.com/api/health și verifică `db`. Notează valorile din `/api/stats`.
 2. PostgreSQL: verifică data expirării bazei și fă un backup complet, cu `pg_dump --format=custom --file=football.backup` folosind conexiunea externă a bazei configurată prin variabilele PostgreSQL (`PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`, `PGPASSWORD`). Verifică `pg_restore --list football.backup` și, ideal, restaurează într-o bază de test. Păstrează DATABASE_URL existent. Nu publica backupul sau parolele.
@@ -13,13 +13,13 @@ Arhiva nu conține baza live. Nu schimbă tabela predictions și nu șterge date
 
 - Înlocuiește app.py și întreg conținutul static/ cu fișierele noi, inclusiv manifest.json, sw.js, offline.html și cele două pictograme PNG. Adaugă README.md, ACTUALIZARE.md și .gitignore. tests/ este opțional pentru funcționarea site-ului.
 - Nu schimba requirements.txt, comanda de start sau conexiunea la baza de date. Nu încărca fișiere .env sau backupuri.
-- Render > Environment: păstrează tokenurile existente. Adaugă ADMIN_TOKEN dacă nu există, cu o valoare lungă aleatorie (de exemplu `python -c "import secrets; print(secrets.token_urlsafe(32))"`). Salvează numai în Render. Modificările Environment pot declanșa deploy, deci fă backup înainte!
-- După commit urmărește Deploys; dacă auto-deploy nu pornește, Manual Deploy > Deploy latest commit. Verifică `/api/health`: `version` = 6.0.0, `model_version` = 4.4.0. Compară statistica și istoricul; pot exista noi evaluări legitime între verificări.
-- Butonul Actualizează solicită ADMIN_TOKEN. Vizitatorii pot folosi aplicația fără token. Refresh-ul și evaluarea automată continuă când serviciul rulează; Render Free poate dormi și nu garantează funcționare 24/7.
+- Render > Environment: păstrează tokenurile existente. Opțional, pentru administrarea prin API, adaugă ADMIN_TOKEN dacă nu există, cu o valoare lungă aleatorie (de exemplu `python -c "import secrets; print(secrets.token_urlsafe(32))"`). Salvează numai în Render. Modificările Environment pot declanșa deploy, deci fă backup înainte!
+- După commit urmărește Deploys; dacă auto-deploy nu pornește, Manual Deploy > Deploy latest commit. Verifică `/api/health`: `version` = 6.0.1, `model_version` = 4.4.0. Compară statistica și istoricul; pot exista noi evaluări legitime între verificări.
+- Butonul Actualizează nu mai solicită token. Recalcularea publică este limitată global la o dată pe oră, persistent în baza de date; între timp se reîncarcă datele salvate. Refresh-ul și evaluarea automată continuă când serviciul rulează; Render Free poate dormi și nu garantează funcționare 24/7.
 
 ## 3. După actualizare
 
-Arhivă completă > Descarcă istoricul JSON include toate pronosticurile salvate, inclusiv pierderile și selecțiile în așteptare. Backup administrator include tabelele predictions, prediction_revisions, refresh_log, match_analysis, api_usage, nu cache-ul furnizorului. Este un export logic, nu un pg_dump și nu include o funcție de restaurare automată. Salvează-l periodic local; păstrează și backupul complet al bazei.
+Arhivă completă > Descarcă istoricul JSON include toate pronosticurile salvate, inclusiv pierderile și selecțiile în așteptare. Endpointul protejat GET /api/admin/backup (antet X-Admin-Token, nu mai apare în interfața publică) include tabelele predictions, prediction_revisions, refresh_log, match_analysis, api_usage, nu cache-ul furnizorului. Este un export logic, nu un pg_dump și nu include o funcție de restaurare automată. Salvează-l periodic local; păstrează și backupul complet al bazei.
 
 În Istoric și Rezultate găsești rapoartele noi. În Testare model selectează campionatul și sezonul. ELO și modelul 4.4.0 sunt evaluate separat. Testarea este cronologică, la nivel de zi, pe un singur sezon, cu perioada de încălzire inclusă în acoperire; rezultatul nu poate garanta performanța viitoare. Nu se modifică baza istorică. Cache-ul economisește cereri.
 
@@ -29,4 +29,4 @@ Nu am schimbat formula modelului 4.4.0 pentru a evita ajustarea nevalidată și 
 
 ## 5. Validare locală
 
-6 teste unitare pe SQLite/date sintetice, inclusiv păstrarea istoricului, export, autorizare și excluderea datelor din aceeași zi în backtest. Verificare sintaxă Python, JavaScript și service worker. În mediul de test, feedparser nu era instalat (a fost substituit numai în procesul de test, nu în proiect); PostgreSQL, datele reale și browserul nu au fost verificate. requirements.txt este nemodificat.
+8 teste unitare pe SQLite/date sintetice, inclusiv păstrarea istoricului, export, autorizare și excluderea datelor din aceeași zi în backtest. Verificare sintaxă Python, JavaScript și service worker. În mediul de test, feedparser nu era instalat (a fost substituit numai în procesul de test, nu în proiect); PostgreSQL, datele reale și browserul nu au fost verificate. requirements.txt este nemodificat.
