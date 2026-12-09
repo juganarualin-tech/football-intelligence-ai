@@ -1,28 +1,32 @@
-# Actualizare 5.1.0 / model selectiv 4.4.0
+# Actualizare la 6.0.0 (model 4.4.0 păstrat)
 
-## Înainte de deploy: protejează istoricul
+## 1. OBLIGATORIU: protejează istoricul înainte de deploy
 
-Arhiva GitHub nu include baza de date a site-ului live. Actualizarea nu șterge și nu rescrie rândurile existente din `predictions`, `prediction_revisions` sau `refresh_log`. Predicțiile publicate anterior, inclusiv cele în așteptare, sunt păstrate și evaluate la fel ca înainte. Acest lucru presupune că aplicația continuă să utilizeze aceeași bază de date.
+Arhiva nu conține baza live. Nu schimbă tabela predictions și nu șterge datele existente. Păstrarea datelor depinde de folosirea aceleiași baze persistente.
 
-1. Verifică `https://pronosticuri-alin.onrender.com/api/health`, câmpul `db`.
-2. Dacă este `postgresql`, fă o copie de siguranță a bazei înainte de deploy (de exemplu `pg_dump` folosind URL-ul extern al bazei, în mediul tău local). Nu publica URL-ul sau parola. Păstrează exact aceeași variabilă `DATABASE_URL` pe Render și verifică dacă baza nu expiră.
-3. Dacă este `sqlite`, NU face deploy până nu ai o copie a bazei live și un plan de migrare. Render Free nu păstrează fișierele locale la restart sau deploy. Nu seta un `DATABASE_URL` nou, gol, presupunând că istoricul se va copia automat. Accesul shell poate lipsi pe planul Free. Dacă nu poți accesa fișierul, exportă întâi istoricul disponibil și verifică posibilitățile de recuperare. Un export al API-ului de istoric nu echivalează cu o copie completă a bazei.
-4. Notează numerele de pronosticuri evaluate, câștigate, pierdute și în așteptare din `/api/stats`, pentru verificare după deploy.
+1. Deschide https://pronosticuri-alin.onrender.com/api/health și verifică `db`. Notează valorile din `/api/stats`.
+2. PostgreSQL: verifică data expirării bazei și fă un backup complet, cu `pg_dump --format=custom --file=football.backup` folosind conexiunea externă a bazei configurată prin variabilele PostgreSQL (`PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`, `PGPASSWORD`). Verifică `pg_restore --list football.backup` și, ideal, restaurează într-o bază de test. Păstrează DATABASE_URL existent. Nu publica backupul sau parolele.
+3. SQLite: NU face deploy până nu ai o copie a fișierului bazei live sau o migrare verificată. Render Free nu persistă fișierele locale. Exporturile API din versiunea veche pot fi parțiale; nu sunt echivalente cu un backup. Nu crea o bază nouă goală presupunând că istoricul se va copia.
+4. Render Free Postgres expiră după 30 zile; verifică planul real și condițiile. Vezi https://render.com/docs/free. Nu presupune că orice bază PostgreSQL este permanentă. O bază externă gratuită poate avea limite proprii și trebuie migrată explicit.
 
-## Instalare
+## 2. Instalare pe GitHub / Render
 
-În repository-ul GitHub existent înlocuiește `app.py` și `static/index.html`. Poți adăuga și `ACTUALIZARE.md` și `tests/test_selective.py`. Nu modifica variabilele de mediu, numele serviciului, comanda de start sau conexiunea la baza de date. Nu încărca fișiere `.env` sau copii ale bazei în repository-ul public.
+- Înlocuiește app.py și întreg conținutul static/ cu fișierele noi, inclusiv manifest.json, sw.js, offline.html și cele două pictograme PNG. Adaugă README.md, ACTUALIZARE.md și .gitignore. tests/ este opțional pentru funcționarea site-ului.
+- Nu schimba requirements.txt, comanda de start sau conexiunea la baza de date. Nu încărca fișiere .env sau backupuri.
+- Render > Environment: păstrează tokenurile existente. Adaugă ADMIN_TOKEN dacă nu există, cu o valoare lungă aleatorie (de exemplu `python -c "import secrets; print(secrets.token_urlsafe(32))"`). Salvează numai în Render. Modificările Environment pot declanșa deploy, deci fă backup înainte!
+- După commit urmărește Deploys; dacă auto-deploy nu pornește, Manual Deploy > Deploy latest commit. Verifică `/api/health`: `version` = 6.0.0, `model_version` = 4.4.0. Compară statistica și istoricul; pot exista noi evaluări legitime între verificări.
+- Butonul Actualizează solicită ADMIN_TOKEN. Vizitatorii pot folosi aplicația fără token. Refresh-ul și evaluarea automată continuă când serviciul rulează; Render Free poate dormi și nu garantează funcționare 24/7.
 
-Pe Render urmărește deploy-ul (sau Manual Deploy > Deploy latest commit dacă auto-deploy este dezactivat). Verifică `/api/health`: `version` trebuie să fie `5.1.0`, `model_version` trebuie să fie `4.4.0`. Compară statisticile și istoricul înainte/după. Pot exista noi evaluări legitime între verificări. Actualizarea automată rulează pentru versiunea nouă; butonul Actualizează permite o reîmprospătare manuală.
+## 3. După actualizare
 
-## Reguli noi
+Arhivă completă > Descarcă istoricul JSON include toate pronosticurile salvate, inclusiv pierderile și selecțiile în așteptare. Backup administrator include tabelele predictions, prediction_revisions, refresh_log, match_analysis, api_usage, nu cache-ul furnizorului. Este un export logic, nu un pg_dump și nu include o funcție de restaurare automată. Salvează-l periodic local; păstrează și backupul complet al bazei.
 
-- Minimum 85% estimare nominală și minimum 80% în fereastra recentă și toate cele 9 scenarii de variație a ratelor de goluri (±15%). Acestea sunt praguri euristice, nu o calibrare statistică sau o garanție.
-- Minimum 100 rezultate ale competiției, 14 per echipă, 6 pe terenul relevant, 8 per echipă în fereastra recentă. Ultimul meci din istoricul disponibil trebuie să fie cu 2–30 zile înaintea startului.
-- Numai ligi cu istoric din aceeași competiție; cupele, naționalele și istoricul mixt nu produc selecții noi. Cel mult o selecție nouă per meci. Pot fi zile fără pronosticuri.
-- Selecțiile deja publicate rămân nemodificate, inclusiv cele cu versiuni vechi. Statistici per versiune și totale. Vechile selecții din aceeași zi rămân vizibile cu versiunea originală.
-- Interfața elimină afișajul comparativ 6.0 care nu avea endpointuri implementate în arhiva primită. Restul secțiunilor funcționale sunt păstrate.
+În Istoric și Rezultate găsești rapoartele noi. În Testare model selectează campionatul și sezonul. ELO și modelul 4.4.0 sunt evaluate separat. Testarea este cronologică, la nivel de zi, pe un singur sezon, cu perioada de încălzire inclusă în acoperire; rezultatul nu poate garanta performanța viitoare. Nu se modifică baza istorică. Cache-ul economisește cereri.
 
-## Verificare și limitări
+## 4. Limite și ce rămâne de făcut
 
-`python -m unittest discover -s tests -v` după instalarea `requirements.txt`. Testele folosesc o bază SQLite temporară și date sintetice; verifică selectivitatea, păstrarea unei predicții 4.3.0 la actualizare, evaluarea unică și statisticile pe versiuni. Nu demonstrează o rată reală de reușită. Nu s-au rulat apeluri live la furnizorii de fotbal sau teste PostgreSQL în mediul de lucru. Probabilitățile trebuie validate prospectiv, iar rata de reușită nu este echivalentă cu profitabilitatea.
+Nu am schimbat formula modelului 4.4.0 pentru a evita ajustarea nevalidată și confundarea versiunilor. Nu s-au testat rezultate reale în mediul local. Analiza loturilor, xG/xGA și accidentările există doar unde sursele oferă informații. API-Football Free are cotă limitată și acoperire variabilă; nu sunt necesare abonamente noi pentru cod. Nu sunt incluse conturi sincronizate, push, backup automat extern, domeniu propriu, traducere integrală, simulare profit, recalibrare automată sau garantarea funcționării permanente. Domeniul actual rămâne același.
+
+## 5. Validare locală
+
+6 teste unitare pe SQLite/date sintetice, inclusiv păstrarea istoricului, export, autorizare și excluderea datelor din aceeași zi în backtest. Verificare sintaxă Python, JavaScript și service worker. În mediul de test, feedparser nu era instalat (a fost substituit numai în procesul de test, nu în proiect); PostgreSQL, datele reale și browserul nu au fost verificate. requirements.txt este nemodificat.

@@ -1,77 +1,32 @@
-# Actualizare 5.1.0 — model selectiv 4.4.0
+# Football Intelligence AI 6.0.0
 
-**Înainte de deploy, consultă [ACTUALIZARE.md](ACTUALIZARE.md) pentru protejarea istoricului, regulile noi și testare.** Documentația MVP de mai jos descrie versiunea inițială și nu reflectă toate funcțiile actuale.
+Aplicație FastAPI pentru analiza fotbalului, rezultate și istoric transparent. Interfață în română, responsive, instalabilă PWA. Modelul de probabilitate rămâne 4.4.0: Poisson regularizat + Dixon–Coles, două ferestre și test de sensibilitate. Nu există o rată de reușită garantată.
 
-# FOOTBALL INTELLIGENCE AI 3.0 — MVP
+## Instalare și actualizare
 
-Aplicație web instalabilă (PWA) cu backend FastAPI, interfață mobilă și istoric SQLite.
+Citește mai întâi [ACTUALIZARE.md](ACTUALIZARE.md). **Nu schimba baza de date și nu face deploy înaintea unei copii de siguranță verificate.**
 
-## Ce funcționează în acest MVP
+Rulare locală: Python 3.10+, `pip install -r requirements.txt`, apoi `uvicorn app:app --host 0.0.0.0 --port 8000`. Configurează variabilele de mediu din shell sau Render, nu în repository.
 
-- Programul meciurilor pentru următoarele 7 zile via football-data.org v4.
-- Predicții experimentale 1X2, double chance, total goluri și BTTS, bazate pe un model Poisson simplificat din clasamentul competiției.
-- Flux de știri RSS Google News pentru căutarea numelui unei echipe.
-- Endpoint meteo Open-Meteo pentru coordonate de stadion furnizate de client.
-- Salvarea pronosticurilor în SQLite și decontarea lor după scorul final.
-- Statistici istorice câștig/pierdere.
-- Refresh zilnic prin GitHub Actions (după configurarea secretelor).
+- `FOOTBALL_DATA_TOKEN`: token football-data.org.
+- `API_FOOTBALL_KEY`: token API-Football, opțional; acoperirea și cota depind de abonament.
+- `DATABASE_URL`: conexiunea PostgreSQL existentă. Dacă lipsește, SQLite local (`DB_PATH`).
+- `ADMIN_TOKEN`: parolă aleatorie lungă, necesară actualizării manuale și exportului administrativ. Nu este necesară pentru vizitatori sau refresh automat.
+- `VENUE_COORDS_JSON`: coordonate verificate, opționale.
 
-## Limitări care nu trebuie ascunse
+## Funcții
 
-- football-data.org are acoperire diferită pe competiții și planuri; tokenul gratuit nu înseamnă toate ligile lumii.
-- Formațiile, accidentările și suspendările nu sunt garantate în planul gratuit și nu sunt fabricate de aplicație. În MVP, acestea nu intră în model.
-- Cornerele nu sunt estimate: nu există încă o sursă gratuită fiabilă conectată pentru această piață.
-- Open-Meteo oferă prognoză după coordonate, dar MVP-ul nu are încă o bază completă de coordonate pentru toate stadioanele.
-- Modelul de probabilitate este un baseline demonstrativ, nu un model validat. Nu folosi procentele ca recomandare de pariere.
-- SQLite este potrivit pentru testare. Pentru găzduire persistentă, configurează un volum persistent sau migrează la PostgreSQL.
+- Pronosticuri selective, cu maximum o selecție nouă per meci, fără rescrierea celor publicate.
+- Program, știri RSS, clasamente, formă, H2H, context ELO, xG/xGA, loturi și accidentări când sursele le furnizează. Datele lipsă rămân indisponibile.
+- Arhivă integrală paginată cu căutare, export JSON, backup administrativ logic.
+- Rapoarte 7/30/90/365 zile, pe tip, campionat, model și probabilitate; evoluție lunară și scor Brier.
+- Test retrospectiv cronologic ELO și model 4.4.0 pe arhiva CSV Football-Data.co.uk, fără date din aceeași zi sau din viitor. Respectă drepturile de utilizare ale furnizorului înainte de publicare/comercializare.
+- Temă luminoasă/întunecată, favorite locale, filtre, PWA cu pagină offline (nu se afișează rezultate vechi offline).
 
-## Rulare locală
+## Teste
 
-Necesită Python 3.10+.
+`python -m unittest discover -s tests -v`. Testele folosesc o bază SQLite temporară și date sintetice; nu accesează baza live. PostgreSQL, RSS live, furnizorii și instalarea PWA trebuie verificate în mediul de găzduire.
 
-```bash
-python -m venv .venv
-# Windows: .venv\Scripts\activate
-source .venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env
-```
+## Limite
 
-Setează variabilele din `.env` în mediul shell (sau folosește python-dotenv dacă îl adaugi) și pornește:
-
-```bash
-export FOOTBALL_DATA_TOKEN="tokenul_tău"
-export ADMIN_TOKEN="un-secret-lung"
-uvicorn app:app --reload
-```
-
-Deschide http://127.0.0.1:8000
-
-## API endpoints
-
-- `GET /api/health`
-- `GET /api/matches?date_from=YYYY-MM-DD&date_to=YYYY-MM-DD`
-- `GET /api/news?team=Arsenal`
-- `GET /api/weather?latitude=51.5&longitude=-0.12`
-- `POST /api/refresh` — header `x-admin-token`
-- `GET /api/predictions`
-- `POST /api/settle` — header `x-admin-token`
-- `GET /api/stats`
-
-## Actualizare automată zilnică
-
-1. Publică aplicația pe un hosting care rulează ASGI (Render, Railway sau VPS).
-2. Configurează `FOOTBALL_DATA_TOKEN`, `ADMIN_TOKEN` și `DB_PATH`.
-3. În GitHub, adaugă repository secrets `APP_URL` (ex. `https://domeniul-tau`) și `ADMIN_TOKEN`.
-4. Activează GitHub Actions. Workflow-ul rulează zilnic la 05:15 UTC și poate fi pornit manual.
-5. Pentru istoricul persistent, configurează un disk persistent la hosting sau folosește PostgreSQL.
-
-## Surse și licențe
-
-- football-data.org: https://www.football-data.org/ și https://www.football-data.org/documentation/api
-- Open-Meteo: https://open-meteo.com/ — respectă cerințele de atribuire și condițiile de utilizare; endpointul gratuit este destinat utilizării non-comerciale.
-- Google News RSS: https://news.google.com/ — feed de descoperire a știrilor; verifică articolul original și drepturile de utilizare înainte de redistribuire.
-
-## Înainte de producție
-
-Adaugă: coordonate și ID-uri pentru stadioane, sursă licențiată de accidentări/formații, date de cornere, backtesting pe sezoane, calibrare probabilități, rate limiting, autentificare, monitorizare și migrare PostgreSQL.
+Calibrarea este descriptivă; nu se ajustează probabilitățile automat. xG, loturile și accidentările rămân context până la validare istorică. Nu există cote la momentul publicării, deci nu se estimează profitul. Nu sunt implementate conturi, notificări push, traducere engleză integrală sau backup automat extern. Render Free poate intra în repaus și stocarea locală este efemeră. Nu publica secretele, baza de date sau backupul administrativ pe GitHub.

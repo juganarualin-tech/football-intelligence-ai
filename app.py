@@ -15,14 +15,14 @@ from typing import Optional
 import httpx
 import feedparser
 from fastapi import FastAPI, HTTPException, Header
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "5.1.0"
+APP_VERSION = "6.0.0"
 FD_TOKEN = os.getenv("FOOTBALL_DATA_TOKEN", "")
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
 AF_TOKEN = os.getenv("API_FOOTBALL_KEY", "")
@@ -659,6 +659,14 @@ async def weather_for_match(match):
 def home():
     return FileResponse(APP_DIR / "static" / "index.html")
 
+@app.get("/sw.js", include_in_schema=False)
+def service_worker():
+    return FileResponse(APP_DIR / "static" / "sw.js", media_type="application/javascript", headers={"Cache-Control":"no-cache"})
+
+@app.get("/robots.txt", include_in_schema=False)
+def robots():
+    return Response("User-agent: *\nAllow: /\nDisallow: /api/\n", media_type="text/plain")
+
 @app.get("/api/health")
 def health():
     return {"ok":True,"version":APP_VERSION,"model_version":MODEL_VERSION,"football_data_configured":bool(FD_TOKEN), "api_football_configured":bool(AF_TOKEN),
@@ -1034,8 +1042,7 @@ def save_forecast(match, picks):
     return min(len(picks), MAX_PICKS)
 
 
-@app.post("/api/refresh")
-async def refresh(x_admin_token: Optional[str]=Header(default=None)):
+async def refresh(x_admin_token=None):
     if not (FD_TOKEN or AF_TOKEN):
         raise HTTPException(503,"Configurează FOOTBALL_DATA_TOKEN sau API_FOOTBALL_KEY.")
     if refresh_lock.locked():
@@ -1106,6 +1113,15 @@ async def refresh(x_admin_token: Optional[str]=Header(default=None)):
                 "note":"Maximum o selecție nouă per meci; 85% nominal, 80% în scenariile testate, minimum 14 meciuri per echipă. Pronosticurile publicate rămân neschimbate."}
 
 
+def require_admin(token):
+    if not ADMIN_TOKEN or not compare_digest((token or "").encode(), ADMIN_TOKEN.encode()):
+        raise HTTPException(403, "Configurează ADMIN_TOKEN pe server și introdu tokenul de administrator.")
+
+@app.post("/api/refresh")
+async def refresh_endpoint(x_admin_token: Optional[str]=Header(default=None)):
+    require_admin(x_admin_token)
+    return await refresh()
+
 manual_refresh_task = None
 manual_refresh_result = None
 
@@ -1120,8 +1136,9 @@ async def run_manual_refresh():
         manual_refresh_result = {'ok':False,'error':'Actualizare nereușită. Verifică logurile Render.'}
 
 @app.post('/api/refresh/start')
-async def start_manual_refresh():
+async def start_manual_refresh(x_admin_token: Optional[str]=Header(default=None)):
     global manual_refresh_task, manual_refresh_result
+    require_admin(x_admin_token)
     if not (FD_TOKEN or AF_TOKEN):
         raise HTTPException(503,'Configurează cel puțin un furnizor de date.')
     if refresh_lock.locked() or (manual_refresh_task and not manual_refresh_task.done()):
@@ -1166,6 +1183,16 @@ def predictions(status: Optional[str]=None):
             if row["model_version"]==MODEL_VERSION and counts[row["match_id"]]>=MAX_PICKS: continue
             counts[row["match_id"]]+=1
         result.append(dict(row))
+    if status == "PENDING" and result:
+        mids=list({p['match_id'] for p in result})
+        snapshots={}
+        with db() as con:
+            for i in range(0,len(mids),200):
+                batch=mids[i:i+200]
+                for r in con.execute('SELECT match_id,payload FROM match_analysis WHERE match_id IN ('+','.join('?' for _ in batch)+')',batch):
+                    try: snapshots[r['match_id']]=json.loads(r['payload'])
+                    except (ValueError,TypeError): pass
+        for p in result: p['analysis_context']=snapshots.get(p['match_id'])
     return {"predictions":result, "local_date":today.isoformat()}
 
 def prediction_won(market, selection, hg, ag):
@@ -1281,8 +1308,7 @@ async def settle_pending():
 
 @app.post("/api/settle")
 async def settle(x_admin_token: Optional[str]=Header(default=None)):
-    if ADMIN_TOKEN and not compare_digest((x_admin_token or "").encode(), ADMIN_TOKEN.encode()):
-        raise HTTPException(403, "Token de administrare invalid.")
+    require_admin(x_admin_token)
     if not (FD_TOKEN or AF_TOKEN):
         raise HTTPException(503, "Configurează o sursă de date.")
     return await settle_pending()
@@ -1359,9 +1385,9 @@ def stats():
         brier=con.execute("""SELECT AVG((probability - CASE WHEN status='WON' THEN 1.0 ELSE 0.0 END)*
             (probability - CASE WHEN status='WON' THEN 1.0 ELSE 0.0 END)) AS score
             FROM predictions WHERE status IN ('WON','LOST')""").fetchone()["score"]
-        rows = [dict(r) for r in con.execute("""SELECT match_id,competition,status,probability,model_version
+        rows = [dict(r) for r in con.execute("""SELECT match_id,competition,status,probability,model_version,kickoff,market,selection,actual_result
             FROM predictions WHERE status IN ('WON','LOST') AND probability BETWEEN 0 AND 1
-            AND julianday(source_updated) < julianday(kickoff)""")]
+            AND julianday(source_updated) < julianday(kickoff) AND julianday(created_at) < julianday(kickoff)""")]
     leagues = defaultdict(list)
     for row in rows:
         leagues[row["competition"] or "Competiție nespecificată"].append(row)
@@ -1371,6 +1397,7 @@ def stats():
                       for name,rs in sorted(leagues.items())]
     return {"settled":total,"won":won,"lost":lost,"pending":pending,
             "by_competition":by_competition,"calibration":calibration_summary(current),
+            "detail": performance_detail(rows),
             "by_model":[{"model_version":v, **evaluation_summary([r for r in rows if r["model_version"]==v])} for v in sorted({r["model_version"] for r in rows})],
             "brier_score":round(brier,4) if brier is not None else None,
             "hit_rate":round(won/total,4) if total else None,
@@ -1548,8 +1575,9 @@ def elo_ratings(games, national=False):
 
 def analysis_summary(m,games,mixed,national,now):
     h,a=team_id(m,'home'),team_id(m,'away'); ratings,counts=elo_ratings(games,national)
-    def split(tid,side=None):
+    def split(tid,side=None,limit=None):
         rows=[g for g in games if (tid in g[1:3] if side is None else g[side]==tid)]
+        if limit: rows=rows[-limit:]
         values=[(g[3],g[4]) if g[1]==tid else (g[4],g[3]) for g in rows]
         n=len(rows)
         return {'n':n,'wins':sum(f>a for f,a in values),'draws':sum(f==a for f,a in values),'losses':sum(f<a for f,a in values),
@@ -1559,17 +1587,19 @@ def analysis_summary(m,games,mixed,national,now):
         rows=[g for g in games if tid in g[1:3]]; kickoff=utc(m.get('utcDate'))
         teams.append({'name':(m.get(side+'Team') or {}).get('name'),'elo':round(ratings[tid]) if counts[tid]>=10 else None,'n':counts[tid],
                       'home':split(tid,1),'away':split(tid,2),'all':split(tid),
+                      'windows':{str(n):split(tid,limit=n) for n in (5,10,20)},'form':team_form(games,tid)[1],
                       'rest_days':round((kickoff-rows[-1][0]).total_seconds()/86400,1) if rows and kickoff else None,
                       'games_14d':sum(0<=(now-g[0]).total_seconds()<14*86400 for g in rows)})
     return {'teams':teams,'sample':len(games),'mixed':mixed,'national':national,'as_of':now.isoformat(),
-            'note':'ELO local orientativ: 1500 inițial, K=20, avantaj acasă 60 (0 pentru naționale). Nu este clasament global și nu modifică probabilitățile.'}
+            'h2h_count':sum({g[1],g[2]}=={h,a} for g in games),'note':'ELO local orientativ: 1500 inițial, K=20, avantaj acasă 60 (0 pentru naționale). Nu este clasament global și nu modifică probabilitățile.'}
 
 def save_analysis(m,games,mixed,national,now):
     if not games or utc(m.get('utcDate'))<=now: return
     data=analysis_summary(m,games,mixed,national,now)
     with db() as con:
         con.execute("""INSERT INTO match_analysis(match_id,updated_at,payload) VALUES(?,?,?)
-            ON CONFLICT(match_id) DO UPDATE SET updated_at=excluded.updated_at,payload=excluded.payload""",
+            ON CONFLICT(match_id) DO UPDATE SET updated_at=excluded.updated_at,payload=excluded.payload
+            WHERE NOT EXISTS (SELECT 1 FROM predictions WHERE predictions.match_id=excluded.match_id)""",
             (m['id'],now.isoformat(),json.dumps(data,ensure_ascii=False)))
 
 def stored_analysis(mid):
@@ -1692,7 +1722,7 @@ archive_lock=asyncio.Lock()
 @app.get('/api/analysis/archive/{league}/{season}')
 async def analysis_archive(league: str,season: str):
     if league not in ARCHIVE_LEAGUES or season not in ARCHIVE_SEASONS: raise HTTPException(400,'Campionat sau sezon neacceptat.')
-    key=cache_key('archive_v1',{'league':league,'season':season})
+    key=cache_key('archive_v2',{'league':league,'season':season})
     async with archive_lock:
         cached=cache_read(key)
         if cached is not None: return cached
@@ -1700,8 +1730,92 @@ async def analysis_archive(league: str,season: str):
             async with httpx.AsyncClient(timeout=20,follow_redirects=False) as client:
                 r=await client.get(f'https://www.football-data.co.uk/mmz4281/{season}/{league}.csv'); r.raise_for_status()
             if len(r.content)>5_000_000: raise ValueError('CSV too large')
-            result=archive_eval(r.content.decode('utf-8-sig',errors='replace'))
+            text=r.content.decode('utf-8-sig',errors='replace')
+            result=await asyncio.to_thread(archive_eval,text)
+            result['selective']=await asyncio.to_thread(selective_backtest,text)
             if not result['matches']: raise ValueError('No rows')
         except Exception: raise HTTPException(502,'Arhiva CSV nu este disponibilă sau formatul nu este recunoscut.')
-        result.update({'league':ARCHIVE_LEAGUES[league],'season':season,'source':'football-data.co.uk','note':'Test cronologic ELO al scorului rezultatului 1 / 0,5 / 0; MSE mai mic este mai bun. Nu este test de calibrare a probabilităților 4.3.0.'})
+        result.update({'league':ARCHIVE_LEAGUES[league],'season':season,'source':'football-data.co.uk','note':'Test cronologic ELO al scorului rezultatului 1 / 0,5 / 0; MSE mai mic este mai bun. ELO este separat de testul retrospectiv al modelului 4.4.0.'})
         cache_write(key,result,30*86400); return result
+
+
+# Statistici numai din selecțiile efectiv publicate înaintea startului.
+def performance_detail(rows, now=None):
+    now = now or datetime.now(timezone.utc)
+    today = now.astimezone(LOCAL_TZ).date()
+    dated = [(utc(r.get("kickoff")), r) for r in rows]
+    dated = [(t.astimezone(LOCAL_TZ).date(),r) for t,r in dated if t and t<=now]
+    periods = []
+    for days in (7,30,90,365):
+        rs = [r for d,r in dated if today-timedelta(days=days-1)<=d<=today]
+        periods.append({"days":days,**evaluation_summary(rs)})
+    def grouped(key):
+        groups=defaultdict(list)
+        for r in rows: groups[key(r)].append(r)
+        return [{"label":k,**evaluation_summary(v)} for k,v in sorted(groups.items())]
+    months=defaultdict(list)
+    for d,r in dated: months[d.strftime("%Y-%m")].append(r)
+    return {"periods":periods,"by_market":grouped(lambda r:r.get("market") or "Necunoscut"),
+            "by_selection":grouped(lambda r:(r.get("market") or "")+" / "+(r.get("selection") or "")),
+            "monthly":[{"label":k,**evaluation_summary(v)} for k,v in sorted(months.items())[-24:]],
+            "note":"Perioade după data locală a meciului. Nu sunt estimări ale profitului; lipsesc cotele istorice de la publicare."}
+
+@app.get('/api/archive/saved')
+def saved_archive(offset:int=0, limit:int=100, status:Optional[str]=None, q:str=""):
+    if offset<0 or not 1<=limit<=200 or status not in (None,'WON','LOST','PENDING'):
+        raise HTTPException(400,'Filtru sau paginare invalidă.')
+    if len(q)>100: raise HTTPException(400,'Căutare prea lungă.')
+    conditions=[]; params=()
+    if status: conditions.append('status=?'); params+=(status,)
+    if q.strip():
+        conditions.append("(LOWER(home_team) LIKE LOWER(?) OR LOWER(away_team) LIKE LOWER(?) OR LOWER(COALESCE(competition,'')) LIKE LOWER(?))")
+        term='%'+q.strip()+'%'; params+=(term,term,term)
+    where=' WHERE '+' AND '.join(conditions) if conditions else ''
+    with db() as con:
+        count=con.execute('SELECT COUNT(*) n FROM predictions'+where,params).fetchone()['n']
+        rows=[dict(r) for r in con.execute('SELECT * FROM predictions'+where+' ORDER BY kickoff DESC,id DESC LIMIT ? OFFSET ?',params+(limit,offset))]
+    return {'total':count,'offset':offset,'limit':limit,'predictions':rows}
+
+@app.get('/api/archive/export')
+def export_archive():
+    # Public data only, same predictions as the public archive. No credentials or cache.
+    with db() as con:
+        rows=[dict(r) for r in con.execute('SELECT * FROM predictions ORDER BY id')]
+    return JSONResponse({'format':'football-predictions-v1','exported_at':datetime.now(timezone.utc).isoformat(),'predictions':rows},headers={'Content-Disposition':'attachment; filename="istoric-pronosticuri.json"','Cache-Control':'no-store'})
+
+@app.get('/api/admin/backup')
+def admin_backup(x_admin_token:Optional[str]=Header(default=None)):
+    require_admin(x_admin_token)
+    # One transaction. PostgreSQL uses a consistent repeatable-read snapshot.
+    with db() as con:
+        if DATABASE_URL: con.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+        else: con.execute('BEGIN')
+        tables={name:[dict(r) for r in con.execute('SELECT * FROM '+name)] for name in ('predictions','prediction_revisions','refresh_log','match_analysis','api_usage')}
+    return JSONResponse({'format':'football-backup-v1','created_at':datetime.now(timezone.utc).isoformat(),'tables':tables},headers={'Content-Disposition':'attachment; filename="football-backup.json"','Cache-Control':'no-store'})
+
+
+def selective_backtest(text):
+    # Dates only in CSV: never train on same-day matches. No changes to live DB.
+    from itertools import groupby
+    matches=[]; unique=set()
+    for row in csv.DictReader(io.StringIO(text)):
+        try:
+            d=datetime.strptime(row['Date'],'%d/%m/%Y').replace(tzinfo=timezone.utc)
+            h,a=row['HomeTeam'].strip(),row['AwayTeam'].strip(); hg,ag=int(row['FTHG']),int(row['FTAG'])
+            if not h or not a or h==a or min(hg,ag)<0 or (d,h,a) in unique: continue
+            unique.add((d,h,a)); matches.append({'id':len(matches)+1,'utcDate':d.isoformat(),'status':'FINISHED','homeTeam':{'id':h,'name':h},'awayTeam':{'id':a,'name':a},'competition':{'type':'LEAGUE'},'score':{'duration':'REGULAR','fullTime':{'home':hg,'away':ag}}})
+        except (KeyError,ValueError,TypeError,AttributeError): continue
+    matches.sort(key=lambda m:m['utcDate']); previous=[]; evaluated=[]
+    for stamp,group in groupby(matches,key=lambda m:m['utcDate']):
+        group=list(group); cutoff=utc(stamp)
+        games=historical_games(previous,cutoff); recent=historical_games(previous,cutoff,90,35)
+        if len(games)>=MIN_COMPETITION_MATCHES:
+            fit=fit_strengths(games); rf=fit_strengths(recent)
+            for m in group:
+                for pick in choose_picks(m,games,fit,recent_fit=rf):
+                    won=prediction_won(pick['market'],pick['selection'],*regulation_score(m))
+                    if won is not None: evaluated.append({**pick,'match_id':m['id'],'status':'WON' if won else 'LOST'})
+        previous.extend(group)
+    return {**evaluation_summary(evaluated),'fixtures':len(matches),'not_selected':len(matches)-len(evaluated),
+            'coverage':round(len(evaluated)/len(matches),4) if matches else None,'calibration':calibration_summary(evaluated),
+            'note':'Test cronologic 4.4.0, numai date din zilele anterioare; un singur sezon, fără loturi sau informații de la ora publicării. Fără selecții în perioada de încălzire. Nu dovedește performanța viitoare.'}
