@@ -38,3 +38,6 @@ Rulare locală: Python 3.10+, `pip install -r requirements.txt`, apoi `uvicorn a
 ## Limite
 
 Calibrarea este descriptivă; nu se ajustează probabilitățile automat. xG, loturile și accidentările rămân context până la validare istorică. Nu există cote la momentul publicării, deci nu se estimează profitul. Nu sunt implementate conturi, notificări push, traducere engleză integrală sau backup automat extern. Render Free poate intra în repaus și stocarea locală este efemeră. Nu publica secretele, baza de date sau backupul administrativ pe GitHub.
+
+## 6.1.0 — Centru PitchAPI
+Configurați `PITCHAPI_KEY` în Environment. Vezi ACTUALIZARE.md pentru instalare și limitări. Acces numai la rute de citire; nu se activează funcții plătite. API-Football este dezactivat implicit. Modelul de pronosticuri continuă să folosească sursele existente; datele PitchAPI sunt context separat.

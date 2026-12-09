@@ -14,6 +14,7 @@ from typing import Optional
 
 import httpx
 import feedparser
+import pitch
 from fastapi import FastAPI, HTTPException, Header
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -22,11 +23,11 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.0.2"
+APP_VERSION = "6.1.0"
 PUBLIC_REFRESH_INTERVAL = 3600
 FD_TOKEN = os.getenv("FOOTBALL_DATA_TOKEN", "")
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
-AF_TOKEN = os.getenv("API_FOOTBALL_KEY", "")
+AF_TOKEN = os.getenv("API_FOOTBALL_KEY", "") if os.getenv("ENABLE_API_FOOTBALL", "0") == "1" else ""
 AF_BASE = "https://v3.football.api-sports.io"
 FD_BASE = "https://api.football-data.org/v4"
 logger = logging.getLogger("uvicorn.error")
@@ -688,7 +689,7 @@ def robots():
 
 @app.get("/api/health")
 def health():
-    return {"ok":True,"version":APP_VERSION,"model_version":MODEL_VERSION,"football_data_configured":bool(FD_TOKEN), "api_football_configured":bool(AF_TOKEN),
+    return {"ok":True,"version":APP_VERSION,"model_version":MODEL_VERSION,"football_data_configured":bool(FD_TOKEN), "api_football_configured":bool(AF_TOKEN), "pitchapi_configured":bool(pitch.KEY),
             "last_settlement":last_settlement,"settle_interval_seconds":SETTLE_INTERVAL,
             "db": "postgresql" if DATABASE_URL else "sqlite", "storage_note": "PostgreSQL configurat" if DATABASE_URL else "SQLite: pe Render Free istoricul se poate pierde.", "now":datetime.now(timezone.utc).isoformat(),
             "local_date":day_bounds()[0].isoformat(), "refresh_in_progress":refresh_lock.locked(),
@@ -1740,7 +1741,7 @@ def safe_stats(rows):
     return out
 
 @app.get('/api/analysis/quota')
-def analysis_quota(): return quota_status()
+def analysis_quota(): return pitch.quota() if pitch.KEY else quota_status()
 
 @app.get('/api/analysis/{mid}')
 async def advanced_analysis(mid: int):
@@ -1750,6 +1751,8 @@ async def advanced_analysis(mid: int):
     context,context_notices=await complete_match_analysis(m)
     out={'match':m,'analysis':context,'weather':await weather_for_match(m),'notices':context_notices, 'quota':quota_status()}
     if not out['analysis']: out['notices'].append('Rating ELO disponibil după actualizarea analizei, când există istoric suficient.')
+    if pitch.KEY:
+        return await pitch.enrich(m,out)
     if not AF_TOKEN:
         out['notices'].append('API-Football neconfigurat.'); return out
     try:
@@ -1929,3 +1932,40 @@ def selective_backtest(text):
     return {**evaluation_summary(evaluated),'fixtures':len(matches),'not_selected':len(matches)-len(evaluated),
             'coverage':round(len(evaluated)/len(matches),4) if matches else None,'calibration':calibration_summary(evaluated),
             'note':'Test cronologic 4.4.0, numai date din zilele anterioare; un singur sezon, fără loturi sau informații de la ora publicării. Fără selecții în perioada de încălzire. Nu dovedește performanța viitoare.'}
+
+
+@app.get('/api/pitch/quota')
+def pitch_quota(): return pitch.quota()
+
+@app.get('/api/pitch/date/{day}')
+async def pitch_day(day: date):
+    today=datetime.now(timezone.utc).date()
+    if not today-timedelta(days=730)<=day<=today+timedelta(days=365): raise HTTPException(400,'Dată în afara intervalului de explorare.')
+    return {'matches':await pitch.fixtures(day)}
+
+@app.get('/api/pitch/leagues')
+async def pitch_leagues(): return await pitch.get('/leagues',ttl=86400)
+
+@app.get('/api/pitch/league/{lid}')
+async def pitch_league(lid:str,season:Optional[str]=None):
+    pitch.valid_id(lid,'l'); params={'status':'all'}
+    if season:
+        if not re.fullmatch(r'20[0-9]{2}(/20[0-9]{2})?',season): raise HTTPException(400,'Sezon invalid.')
+        year=datetime.now(timezone.utc).year
+        if int(season[:4])<year-2 or int(season[:4])>year+1: raise HTTPException(400,'Sezon în afara intervalului gratuit.')
+        params['season']=season
+    return await pitch.get('/leagues/'+lid+'/matches',params,1800)
+
+@app.get('/api/pitch/match/{mid}/{part}')
+async def pitch_match(mid:str,part:str): return await pitch.section(mid,part)
+
+@app.get('/api/pitch/profile/{kind}/{pid}')
+async def pitch_profile(kind:str,pid:str):
+    if kind not in ('teams','players','leagues'): raise HTTPException(400,'Tip necunoscut.')
+    pitch.valid_id(pid,{'teams':'t','players':'p','leagues':'l'}[kind]); return await pitch.get('/'+kind+'/'+pid,ttl=86400)
+
+@app.get('/api/pitch/item/{mid}/{kind}/{pid}')
+async def pitch_item(mid:str,kind:str,pid:str):
+    pitch.valid_id(mid,'m'); routes={'shot':('s','shots/',''),'player':('p','players/',''),'player_halves':('p','players/','/halves'),'player_shots':('p','players/','/shots'),'player_advanced':('p','advanced/players/','')}
+    if kind not in routes: raise HTTPException(400,'Tip necunoscut.')
+    prefix,before,after=routes[kind]; pitch.valid_id(pid,prefix); return await pitch.get('/matches/'+mid+'/'+before+pid+after)
