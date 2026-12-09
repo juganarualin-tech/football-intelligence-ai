@@ -22,7 +22,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.0.1"
+APP_VERSION = "6.0.2"
 PUBLIC_REFRESH_INTERVAL = 3600
 FD_TOKEN = os.getenv("FOOTBALL_DATA_TOKEN", "")
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
@@ -163,6 +163,7 @@ def init_db():
         con.execute("CREATE TABLE IF NOT EXISTS api_usage (usage_key TEXT PRIMARY KEY, requests INTEGER NOT NULL)")
         con.execute("CREATE TABLE IF NOT EXISTS public_refresh_limit (id INTEGER PRIMARY KEY, next_allowed BIGINT NOT NULL)")
         con.execute("CREATE TABLE IF NOT EXISTS match_analysis (match_id BIGINT PRIMARY KEY, updated_at TEXT NOT NULL, payload TEXT NOT NULL)")
+        con.execute("CREATE TABLE IF NOT EXISTS match_analysis_extra (match_id BIGINT PRIMARY KEY, updated_at TEXT NOT NULL, payload TEXT NOT NULL)")
 
 # Cache permanent și cotă API independentă de restartul Render.
 AF_DAILY_LIMIT = 95
@@ -414,7 +415,19 @@ async def team_history(tid,today,national=False):
         # ID-urile de echipă aparțin unui singur furnizor; niciodată nu amestecăm namespace-urile.
         rows=[m for m in rows if bool((m.get('competition') or {}).get('national'))==national]
     else:
-        rows=(await original_fd_get(f'/teams/{tid}/matches',{'status':'FINISHED','dateFrom':(today-timedelta(days=days)).isoformat(),'dateTo':today.isoformat(),'limit':40 if national else 25})).get('matches',[])
+        path=f'/teams/{tid}/matches'
+        params={'status':'FINISHED','dateFrom':(today-timedelta(days=days)).isoformat(),'dateTo':today.isoformat(),'limit':40 if national else 25}
+        disk_key=cache_key('fd:team:'+hashlib.sha256(FD_TOKEN.encode()).hexdigest()+path,params)
+        rows=cache_read(disk_key)
+        if rows is None:
+            try:
+                rows=(await original_fd_get(path,params)).get('matches',[])
+            except (HTTPException,httpx.HTTPStatusError) as exc:
+                status=exc.status_code if isinstance(exc,HTTPException) else exc.response.status_code
+                if status not in (400,403): raise
+                # Unele planuri refuză intervalul explicit. Datele sunt filtrate local înainte de calcul.
+                rows=(await original_fd_get(path,{'status':'FINISHED','limit':40 if national else 25})).get('matches',[])
+            cache_write(disk_key,rows,3600)
     fd_history_cache[key]=(now+timedelta(hours=1),rows)
     return rows
 
@@ -574,35 +587,38 @@ def team_form(games, tid):
     return rows, "".join(form) or "n/d"
 
 
-def choose_picks(match, games, fit, weather_note="Meteo: indisponibilă", mixed=False, national=False, recent_fit=None):
+def choose_picks(match, games, fit, weather_note="Meteo: indisponibilă", mixed=False, national=False, recent_fit=None, rejection=None):
+    def reject(reason):
+        if rejection is not None: rejection.append(reason)
+        return []
     # Selectivitate, nu promisiune de acuratețe. Fără cote sau ajustări inventate.
     comp = match.get("competition") or {}
     if mixed or national or match.get("neutralVenue") is True or str(comp.get("type", "")).casefold() not in ("league", "league competition"):
-        return []
+        return reject('competiție sau istoric mixt exclus')
     if not fit or len(games) < MIN_COMPETITION_MATCHES:
-        return []
+        return reject('istoric insuficient în competiție')
     h, a = team_id(match, "home"), team_id(match, "away")
     rates, rho, teams = fit
     if h not in teams or a not in teams:
-        return []
+        return reject('echipe fără rating')
     home_rows, hform = team_form(games, h)
     away_rows, aform = team_form(games, a)
     if min(len(home_rows), len(away_rows)) < MIN_TEAM_MATCHES:
-        return []
+        return reject('istoric insuficient per echipă')
     if min(sum(g[1] == h for g in home_rows), sum(g[2] == a for g in away_rows)) < MIN_VENUE_MATCHES:
-        return []
+        return reject('istoric insuficient acasă/deplasare')
     kickoff = utc(match.get("utcDate"))
     if not kickoff:
-        return []
+        return reject('ora meciului lipsește')
     rest = [(kickoff-r[-1][0]).total_seconds()/86400 for r in (home_rows, away_rows)]
     if min(rest) < 2 or max(rest) > MAX_RECENCY_DAYS:
-        return []
+        return reject('repaus sau vechime istoric')
     # A doua fereastră temporală este un test de sensibilitate, nu un model independent.
     if not recent_fit or h not in recent_fit[2] or a not in recent_fit[2]:
-        return []
+        return reject('model recent indisponibil')
     recent_games = [g for g in games if (kickoff-g[0]).total_seconds()/86400 <= 90]
     if min(len(team_form(recent_games,t)[0]) for t in (h,a)) < 8:
-        return []
+        return reject('istoric recent insuficient')
     lh, la = rates(h,a)
     rl, ra = recent_fit[0](h,a)
     probs = probabilities(score_distribution(lh,la,rho))
@@ -629,6 +645,7 @@ def choose_picks(match, games, fit, weather_note="Meteo: indisponibilă", mixed=
                          f"{weather_note}. Loturi, accidentări și xG nu sunt ajustări validate; probabilități experimentale.")
             candidates.append((worst, nominal, dict(market=market,selection=selection,
                                probability=round(nominal,4),confidence="HIGH",rationale=rationale)))
+    if not candidates: return reject('probabilitate sub pragul selectiv')
     candidates.sort(key=lambda x:(x[0],x[1]),reverse=True)
     return [x[2] for x in candidates[:MAX_PICKS]]
 
@@ -1059,7 +1076,7 @@ async def refresh(x_admin_token=None):
             comp=m.get('competition') or {}; code=comp.get('code') or comp.get('id')
             if code: groups[code].append(m)
         updated=0; errors=list(data['notices']); below_threshold=0; mixed_matches=0
-        skipped=len(fixtures)-sum(map(len,groups.values()))
+        skipped=len(fixtures)-sum(map(len,groups.values())); rejection_counts=defaultdict(int); already_published=0
         for code, matches in groups.items():
             history=[]; history_failed=False
             try:
@@ -1098,14 +1115,21 @@ async def refresh(x_admin_token=None):
                     if not history_failed: save_forecast(m,[])
                     continue
                 weather_note=await weather_for_match(m)
-                picks=choose_picks(m,selected_games,selected_fit,weather_note,mixed=mixed,national=national,recent_fit=recent_fit)
+                reasons=[]
+                picks=choose_picks(m,selected_games,selected_fit,weather_note,mixed=mixed,national=national,recent_fit=recent_fit,rejection=reasons)
                 if mixed: mixed_matches+=1
-                if not picks: below_threshold+=1
-                updated+=save_forecast(m,picks)
+                if not picks:
+                    below_threshold+=1
+                    for reason in reasons: rejection_counts[reason]+=1
+                saved=save_forecast(m,picks)
+                if picks and not saved:
+                    with db() as con:
+                        if con.execute('SELECT id FROM predictions WHERE match_id=?',(m['id'],)).fetchone(): already_published+=1
+                updated+=saved
         stamp=datetime.now(timezone.utc).isoformat()
         details={"fixtures":len(fixtures),"new_predictions":updated,"skipped_matches":skipped,
                  "competition_errors":errors,"below_threshold_matches":below_threshold,
-                 "mixed_history_matches":mixed_matches,"sources":data["sources"],
+                 "mixed_history_matches":mixed_matches,"rejection_reasons":dict(rejection_counts),"already_published_matches":already_published,"sources":data["sources"],
                  "min_probability":MIN_PROBABILITY,"min_stress_probability":MIN_STRESS_PROBABILITY,"min_team_matches":MIN_TEAM_MATCHES,
                  "model":MODEL_VERSION,"local_date":today.isoformat()}
         with db() as con:
@@ -1208,6 +1232,10 @@ def predictions(status: Optional[str]=None):
                 for r in con.execute('SELECT match_id,payload FROM match_analysis WHERE match_id IN ('+','.join('?' for _ in batch)+')',batch):
                     try: snapshots[r['match_id']]=json.loads(r['payload'])
                     except (ValueError,TypeError): pass
+                for r in con.execute('SELECT match_id,payload FROM match_analysis_extra WHERE match_id IN ('+','.join('?' for _ in batch)+')',batch):
+                    if not analysis_complete(snapshots.get(r['match_id'])):
+                        try: snapshots[r['match_id']]=json.loads(r['payload'])
+                        except (ValueError,TypeError): pass
         for p in result: p['analysis_context']=snapshots.get(p['match_id'])
     return {"predictions":result, "local_date":today.isoformat()}
 
@@ -1612,16 +1640,81 @@ def analysis_summary(m,games,mixed,national,now):
 def save_analysis(m,games,mixed,national,now):
     if not games or utc(m.get('utcDate'))<=now: return
     data=analysis_summary(m,games,mixed,national,now)
+    existing=stored_analysis(m['id'], supplemental=False)
+    with db() as con:
+        published=con.execute('SELECT id FROM predictions WHERE match_id=?',(m['id'],)).fetchone() is not None
+    if published:
+        if not analysis_complete(existing): save_supplemental_analysis(m['id'],data)
+        return
     with db() as con:
         con.execute("""INSERT INTO match_analysis(match_id,updated_at,payload) VALUES(?,?,?)
             ON CONFLICT(match_id) DO UPDATE SET updated_at=excluded.updated_at,payload=excluded.payload
             WHERE NOT EXISTS (SELECT 1 FROM predictions WHERE predictions.match_id=excluded.match_id)""",
             (m['id'],now.isoformat(),json.dumps(data,ensure_ascii=False)))
 
-def stored_analysis(mid):
+def analysis_complete(data):
+    teams=(data or {}).get('teams') or []
+    return len(teams)==2 and all(t.get('form') not in (None,'','n/d') and all(
+        (t.get('windows') or {}).get(str(n),{}).get('n',0)>0 for n in (5,10,20)) for t in teams) and data.get('h2h_count') is not None
+
+
+def save_supplemental_analysis(mid,data):
+    # Context recalculat, separat de fotografia originală și de pronosticul publicat.
+    if not analysis_complete(data): return False
+    data={**data,'supplemental':True}
+    with db() as con:
+        con.execute("""INSERT INTO match_analysis_extra(match_id,updated_at,payload) VALUES(?,?,?)
+            ON CONFLICT(match_id) DO UPDATE SET updated_at=excluded.updated_at,payload=excluded.payload
+            WHERE match_analysis_extra.updated_at<excluded.updated_at""",
+            (mid,data['as_of'],json.dumps(data,ensure_ascii=False)))
+    return True
+
+
+def stored_analysis(mid, supplemental=True):
     with db() as con:
         row=con.execute('SELECT payload FROM match_analysis WHERE match_id=?',(mid,)).fetchone()
-    return json.loads(row['payload']) if row else None
+        original=json.loads(row['payload']) if row else None
+        if supplemental and not analysis_complete(original):
+            extra=con.execute('SELECT payload FROM match_analysis_extra WHERE match_id=?',(mid,)).fetchone()
+            if extra: return json.loads(extra['payload'])
+    return original
+
+
+analysis_fill_lock=asyncio.Lock()
+analysis_fill_retry={}
+
+async def complete_match_analysis(m):
+    mid=m['id']; original=stored_analysis(mid)
+    if analysis_complete(original): return original,[]
+    async with analysis_fill_lock:
+        original=stored_analysis(mid)
+        if analysis_complete(original): return original,[]
+        now=datetime.now(timezone.utc); kickoff=utc(m.get('utcDate'))
+        if not kickoff: return original,['Data meciului lipsește.']
+        for k,(expiry,_) in list(analysis_fill_retry.items()):
+            if expiry<=now: analysis_fill_retry.pop(k,None)
+        if mid in analysis_fill_retry: return original,analysis_fill_retry[mid][1]
+        cutoff=min(now,kickoff); today=cutoff.astimezone(LOCAL_TZ).date()
+        comp=m.get('competition') or {}; name=str(comp.get('name') or '').casefold()
+        national=bool(comp.get('national')) or str(comp.get('code')) in {'WC','EC','UNL','CA'} or any(x in name for x in ('nations league','european championship','world cup qualification','world cup qualifiers','copa america','africa cup of nations'))
+        if 'club' in name: national=False
+        rows=[]; notices=[]
+        for side in ('home','away'):
+            tid=team_id(m,side)
+            if not tid:
+                notices.append('Identificator echipă indisponibil.'); continue
+            try:
+                rows.extend(await team_history(tid,today,national))
+            except Exception as exc:
+                notices.append(f"Istoric {(m.get(side+'Team') or {}).get('name')}: {context_error(exc)}")
+        games=historical_games(rows,cutoff,730 if national else 365,180 if national else 100)
+        # Nu se folosește niciun rezultat ulterior startului meciului analizat.
+        data=analysis_summary(m,games,True,national,cutoff)
+        if save_supplemental_analysis(mid,data): return {**data,'supplemental':True},notices
+        notices.append('Nu există suficiente rezultate verificabile pentru ambele echipe. Statisticile lipsă nu sunt inventate.')
+        analysis_fill_retry[mid]=(now+timedelta(minutes=15),notices)
+        return original,notices
+
 
 def canonical_team(name):
     # Potrivire strictă, nu asociem cluburi prin similaritate aproximativă.
@@ -1654,7 +1747,8 @@ async def advanced_analysis(mid: int):
     today,start,end=day_bounds(); data=await combined_schedule(today,start,end)
     m=next((x for x in data['matches'] if x.get('id')==mid),None)
     if not m: raise HTTPException(404,'Meciul nu este în programul zilei.')
-    out={'match':m,'analysis':stored_analysis(mid),'weather':await weather_for_match(m),'notices':[], 'quota':quota_status()}
+    context,context_notices=await complete_match_analysis(m)
+    out={'match':m,'analysis':context,'weather':await weather_for_match(m),'notices':context_notices, 'quota':quota_status()}
     if not out['analysis']: out['notices'].append('Rating ELO disponibil după actualizarea analizei, când există istoric suficient.')
     if not AF_TOKEN:
         out['notices'].append('API-Football neconfigurat.'); return out
@@ -1806,7 +1900,7 @@ def admin_backup(x_admin_token:Optional[str]=Header(default=None)):
     with db() as con:
         if DATABASE_URL: con.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
         else: con.execute('BEGIN')
-        tables={name:[dict(r) for r in con.execute('SELECT * FROM '+name)] for name in ('predictions','prediction_revisions','refresh_log','match_analysis','api_usage')}
+        tables={name:[dict(r) for r in con.execute('SELECT * FROM '+name)] for name in ('predictions','prediction_revisions','refresh_log','match_analysis','match_analysis_extra','api_usage')}
     return JSONResponse({'format':'football-backup-v1','created_at':datetime.now(timezone.utc).isoformat(),'tables':tables},headers={'Content-Disposition':'attachment; filename="football-backup.json"','Cache-Control':'no-store'})
 
 

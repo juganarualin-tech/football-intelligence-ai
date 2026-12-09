@@ -1,4 +1,12 @@
-# Football Intelligence AI 6.0.1
+# Football Intelligence AI 6.0.2
+
+## Corecție 6.0.2
+- Modelul 4.4.0 și pragurile rămân neschimbate; se afișează motivele respingerii și un buton pentru revenirea la toate estimările.
+- La deschiderea unui meci, statisticile vechi incomplete sunt refăcute din rezultatele accesibile prin furnizor, înainte de start; se păstrează separat în `match_analysis_extra`. Se afișează numărul de rezultate reale pentru ferestrele 5/10/20 și lipsa datelor, fără valori inventate.
+- Pentru istoricul football-data.org există o încercare alternativă dacă solicitarea cu date explicite este respinsă; rezultatele sunt filtrate local și păstrate în cache.
+- Nu modifica `DATABASE_URL`; exportă istoricul înainte de deploy. Înlocuiește `app.py` și `static/index.html`. Tabelul suplimentar se creează automat.
+- Teste locale SQLite cu furnizori simulați: 13; feedparser a fost substituit în procesul de test deoarece nu este instalat în mediul local. Dependența reală rămâne în requirements.txt. PostgreSQL live și furnizorii reali nu au fost testați.
+
 
 Aplicație FastAPI pentru analiza fotbalului, rezultate și istoric transparent. Interfață în română, responsive, instalabilă PWA. Modelul de probabilitate rămâne 4.4.0: Poisson regularizat + Dixon–Coles, două ferestre și test de sensibilitate. Nu există o rată de reușită garantată.
 

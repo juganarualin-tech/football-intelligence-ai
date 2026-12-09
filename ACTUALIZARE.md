@@ -1,4 +1,12 @@
-# Actualizare la 6.0.1 (model 4.4.0 păstrat)
+# Actualizare la 6.0.2 (model 4.4.0 păstrat)
+
+## Corecție 6.0.2
+- Modelul 4.4.0 și pragurile rămân neschimbate; se afișează motivele respingerii și un buton pentru revenirea la toate estimările.
+- La deschiderea unui meci, statisticile vechi incomplete sunt refăcute din rezultatele accesibile prin furnizor, înainte de start; se păstrează separat în `match_analysis_extra`. Se afișează numărul de rezultate reale pentru ferestrele 5/10/20 și lipsa datelor, fără valori inventate.
+- Pentru istoricul football-data.org există o încercare alternativă dacă solicitarea cu date explicite este respinsă; rezultatele sunt filtrate local și păstrate în cache.
+- Nu modifica `DATABASE_URL`; exportă istoricul înainte de deploy. Înlocuiește `app.py` și `static/index.html`. Tabelul suplimentar se creează automat.
+- Teste locale SQLite cu furnizori simulați: 13; feedparser a fost substituit în procesul de test deoarece nu este instalat în mediul local. Dependența reală rămâne în requirements.txt. PostgreSQL live și furnizorii reali nu au fost testați.
+
 
 ## 1. OBLIGATORIU: protejează istoricul înainte de deploy
 
@@ -14,7 +22,7 @@ Arhiva nu conține baza live. Nu schimbă tabela predictions; adaugă doar tabel
 - Înlocuiește app.py și întreg conținutul static/ cu fișierele noi, inclusiv manifest.json, sw.js, offline.html și cele două pictograme PNG. Adaugă README.md, ACTUALIZARE.md și .gitignore. tests/ este opțional pentru funcționarea site-ului.
 - Nu schimba requirements.txt, comanda de start sau conexiunea la baza de date. Nu încărca fișiere .env sau backupuri.
 - Render > Environment: păstrează tokenurile existente. Opțional, pentru administrarea prin API, adaugă ADMIN_TOKEN dacă nu există, cu o valoare lungă aleatorie (de exemplu `python -c "import secrets; print(secrets.token_urlsafe(32))"`). Salvează numai în Render. Modificările Environment pot declanșa deploy, deci fă backup înainte!
-- După commit urmărește Deploys; dacă auto-deploy nu pornește, Manual Deploy > Deploy latest commit. Verifică `/api/health`: `version` = 6.0.1, `model_version` = 4.4.0. Compară statistica și istoricul; pot exista noi evaluări legitime între verificări.
+- După commit urmărește Deploys; dacă auto-deploy nu pornește, Manual Deploy > Deploy latest commit. Verifică `/api/health`: `version` = 6.0.2, `model_version` = 4.4.0. Compară statistica și istoricul; pot exista noi evaluări legitime între verificări.
 - Butonul Actualizează nu mai solicită token. Recalcularea publică este limitată global la o dată pe oră, persistent în baza de date; între timp se reîncarcă datele salvate. Refresh-ul și evaluarea automată continuă când serviciul rulează; Render Free poate dormi și nu garantează funcționare 24/7.
 
 ## 3. După actualizare
