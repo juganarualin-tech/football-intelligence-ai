@@ -1,3 +1,16 @@
+# Actualizare 6.1.5 — afișare după Actualizează și păstrarea istoricului
+
+1. Înainte de deploy, deschide `/api/health` pe serviciul Render existent și notează `db`, `saved_predictions`, `saved_tickets`. Descarcă `/api/archive/export` și verifică exportul. Pentru PostgreSQL fă și backup complet al bazei existente. Nu publica backupul sau cheile pe GitHub.
+2. Dacă `db` este `postgresql`, păstrează exact aceeași `DATABASE_URL`. Dacă este `sqlite` pe Render Free, oprește-te înainte de deploy: exportul JSON nu este o restaurare automată. Migrează baza/istoricul într-o stocare persistentă și verifică numărul de înregistrări înainte de a redeploya. ZIP-ul nu conține baza live și nu poate recupera datele deja pierdute. Pe un disc persistent, setează `DB_PATH` la fișierul existent de pe disc.
+3. Dezarhivează proiectul și înlocuiește în repository-ul existent `app.py`, `static/index.html`, `static/sw.js`, `README.md`, `ACTUALIZARE.md`; directorul `tests/` este opțional. Păstrează celelalte setări și chei API. Nu încărca fișierul ZIP ca înlocuitor al codului sursă.
+4. Fă commit în GitHub. În Render alege Manual Deploy → Deploy latest commit. După ce serviciul este Live, verifică `/api/health`: versiunea trebuie să fie `6.1.5`; numărul pronosticurilor și biletelor existente nu trebuie să scadă. Tabelul `saved_matches` se creează automat; tabelele existente nu sunt șterse.
+5. Reîncarcă pagina cu Ctrl+F5, apasă Actualizează și verifică Pronosticuri, Istoric și Rezultate (Astăzi/Ieri/data aleasă) și Arhivă completă. Dacă modelul nu găsește selecții eligibile, consultă Program meciuri. Nu s-au modificat pragurile modelului sau protecția API de 5 minute. Nu sunt create pronosticuri fictive.
+6. Pentru diagnostic, consultă `/api/refresh/status`, `/api/health` și Render Logs. Backupul administrativ `/api/admin/backup` include acum și tabelul `saved_matches` (necesită tokenul administratorului).
+
+Teste locale efectuate: `python -m unittest discover -s tests -v` (7 teste), verificare sintactică Python și JavaScript, `python tests/browser_smoke.py` (Chromium, date simulate; necesită Playwright și Chromium). Nu am avut acces la serverul Render, la cheile reale sau la PostgreSQL live. Nu este necesară o schimbare a modelului sau o bază nouă dacă baza persistentă existentă funcționează.
+
+---
+
 # Actualizare 6.1.4 — butonul Actualizează
 
 1. Salvează arhiva de la https://pronosticuri-alin.onrender.com/api/archive/export înainte de deploy. Nu modifica `DATABASE_URL`, cheile API sau serviciul Render.

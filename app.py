@@ -23,7 +23,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.1.4"
+APP_VERSION = "6.1.5"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 2
@@ -140,6 +140,8 @@ def db():
     return con
 
 def init_db():
+    if not DATABASE_URL and DB_PATH != ":memory:":
+        Path(DB_PATH).expanduser().parent.mkdir(parents=True, exist_ok=True)
     with db() as con:
         con.execute("""CREATE TABLE IF NOT EXISTS predictions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -181,6 +183,10 @@ def init_db():
         con.execute("CREATE TABLE IF NOT EXISTS pitch_team_links (fd_team_id BIGINT PRIMARY KEY, pitch_team_id TEXT NOT NULL UNIQUE)")
         con.execute("CREATE TABLE IF NOT EXISTS match_analysis_extra (match_id BIGINT PRIMARY KEY, updated_at TEXT NOT NULL, payload TEXT NOT NULL)")
         con.execute("CREATE TABLE IF NOT EXISTS daily_tickets (local_date TEXT PRIMARY KEY, created_at TEXT NOT NULL, selections TEXT NOT NULL)")
+        con.execute("""CREATE TABLE IF NOT EXISTS saved_matches (
+            match_id BIGINT PRIMARY KEY, local_date TEXT NOT NULL, updated_at TEXT NOT NULL,
+            finished INTEGER NOT NULL, payload TEXT NOT NULL)""")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_saved_matches_day ON saved_matches(local_date)")
 
 # Cache permanent și cotă API independentă de restartul Render.
 AF_DAILY_LIMIT = 95
@@ -389,6 +395,31 @@ async def fd_get(path, params=None, extra_headers=None):
         return {'standings':tables}
     return await original_fd_get(path,params,extra_headers)
 
+def remember_matches(matches):
+    """Keep verified provider fixtures/results independently of transient API caches."""
+    stamp = datetime.now(timezone.utc).isoformat()
+    with db() as con:
+        for m in matches:
+            kickoff = utc(m.get('utcDate'))
+            if not kickoff or type(m.get('id')) is not int:
+                continue
+            finished = int(m.get('status') == 'FINISHED' and regulation_score(m) is not None)
+            con.execute("""INSERT INTO saved_matches(match_id,local_date,updated_at,finished,payload)
+                VALUES(?,?,?,?,?) ON CONFLICT(match_id) DO UPDATE SET
+                local_date=excluded.local_date,updated_at=excluded.updated_at,
+                finished=excluded.finished,payload=excluded.payload
+                WHERE saved_matches.finished<=excluded.finished
+                AND saved_matches.updated_at<=excluded.updated_at""",
+                (m['id'], kickoff.astimezone(LOCAL_TZ).date().isoformat(), stamp, finished,
+                 json.dumps(m,ensure_ascii=False)))
+
+
+def remembered_matches(day):
+    with db() as con:
+        return [json.loads(r['payload']) for r in con.execute(
+            'SELECT payload FROM saved_matches WHERE local_date=? ORDER BY match_id', (day.isoformat(),))]
+
+
 async def combined_schedule(today,start,end):
     rows=[]; notices=[]; sources=[]; source_counts={}
     if FD_TOKEN:
@@ -413,7 +444,7 @@ async def combined_schedule(today,start,end):
             notices.append('football-data.org: date indisponibile'); logger.warning('FD schedule: %s',type(exc).__name__)
     if AF_TOKEN:
         try:
-            raw=await af_get('/fixtures',{'date':today.isoformat(),'timezone':'Europe/Bucharest'},ttl=86400 if today<day_bounds()[0] else 900)
+            raw=await af_get('/fixtures',{'date':today.isoformat(),'timezone':'Europe/Bucharest'},ttl=300 if today>=day_bounds()[0]-timedelta(days=1) else 3600)
             fd_codes={(m.get('competition') or {}).get('code') for m in rows}
             if FD_TOKEN and 'football-data.org' not in sources:
                 fd_codes.update({'CL','PL','ELC','PD','SA','BL1','FL1','PPL','DED','BSA','WC','EC'})
@@ -426,7 +457,9 @@ async def combined_schedule(today,start,end):
         except Exception as exc:
             notices.append('API-Football: date indisponibile (verifică cheia, sezonul și limita)'); logger.warning('AF schedule: %s',type(exc).__name__)
     if not sources: raise HTTPException(503,'Nicio sursă de meciuri disponibilă. Verifică tokenurile și abonamentele.')
-    return {'matches':list({m['id']:m for m in rows if m.get('id') is not None}.values()),'sources':sources,'notices':notices,'source_counts':source_counts}
+    rows=list({m['id']:m for m in rows if type(m.get('id')) is int}.values())
+    remember_matches(rows)
+    return {'matches':rows,'sources':sources,'notices':notices,'source_counts':source_counts}
 
 async def competition_history(code, today):
     path=f'/competitions/{code}/matches'
@@ -751,7 +784,18 @@ async def matches(date_from: Optional[str]=None, date_to: Optional[str]=None):
             data=await original_fd_get('/matches',{'dateFrom':date_from or today.isoformat(),'dateTo':date_to or (today+timedelta(days=1)).isoformat()})
             return {'matches':data.get('matches',[]),'count':len(data.get('matches',[])),'source':'football-data.org','local_date':today.isoformat()}
         raise HTTPException(400,'Intervalele personalizate necesită football-data.org.')
-    data=await combined_schedule(today,start,end)
+    try:
+        data=await combined_schedule(today,start,end)
+    except HTTPException:
+        saved=remembered_matches(today)
+        if not saved: raise
+        data={'matches':saved,'sources':['Istoric salvat'],'notices':['Furnizor indisponibil; programul salvat poate fi neactualizat.']}
+    if data['notices']:
+        live_ids={m['id'] for m in data['matches']}
+        missing=[m for m in remembered_matches(today) if m['id'] not in live_ids]
+        if missing:
+            data['matches']+=missing
+            data['notices'].append('Au fost păstrate și meciurile deja salvate; unele stări pot fi neactualizate.')
     return {**data,'count':len(data['matches']),'local_date':today.isoformat(),'source':' + '.join(data['sources']),'updated_at':datetime.now(timezone.utc).isoformat()}
 
 
@@ -1120,6 +1164,7 @@ async def refresh(x_admin_token=None):
         now=datetime.now(timezone.utc)
         today, day_start, day_end=day_bounds(now)
         data=await combined_schedule(today,day_start,day_end)
+        settled=settle_from_results(data['matches'])
         fixtures=[m for m in data['matches'] if m.get('status') in ('TIMED','SCHEDULED') and utc(m.get('utcDate')) and utc(m['utcDate'])>now]
         status_counts=defaultdict(int)
         for m in data['matches']:
@@ -1191,7 +1236,7 @@ async def refresh(x_admin_token=None):
                     if msg not in errors: errors.append(msg)
                     logger.exception('Refresh match %s',m.get('id'))
         stamp=datetime.now(timezone.utc).isoformat()
-        details={"fixtures":len(fixtures),"schedule_total":len(data["matches"]),"schedule_statuses":dict(status_counts),
+        details={"settled":settled,"fixtures":len(fixtures),"schedule_total":len(data["matches"]),"schedule_statuses":dict(status_counts),
                  "source_counts":data.get("source_counts",{}),"new_predictions":updated,"skipped_matches":skipped,
                  "competition_errors":errors,"below_threshold_matches":below_threshold,
                  "mixed_history_matches":mixed_matches,"rejection_reasons":dict(rejection_counts),"already_published_matches":already_published,"sources":data["sources"],
@@ -1224,13 +1269,19 @@ async def run_manual_refresh():
     global manual_refresh_result
     try:
         manual_refresh_result = await refresh(x_admin_token=None)
+        try:
+            if not settle_lock.locked():
+                settlement = await asyncio.wait_for(settle_pending(), timeout=20)
+                manual_refresh_result['settled'] += settlement['settled']
+        except Exception:
+            logger.warning('Manual settlement incomplete; automatic settlement will retry.')
     except HTTPException as exc:
-        manual_refresh_result = {'ok':False,'error':str(exc.detail)}
         log_refresh_failure(exc)
+        manual_refresh_result = {'ok':False,'error':str(exc.detail),'updated_at':datetime.now(timezone.utc).isoformat()}
     except Exception:
         logger.exception('Manual refresh failed')
-        manual_refresh_result = {'ok':False,'error':'Actualizare nereușită. Verifică logurile Render.'}
         log_refresh_failure(exc)
+        manual_refresh_result = {'ok':False,'error':'Actualizare nereușită. Verifică logurile Render.','updated_at':datetime.now(timezone.utc).isoformat()}
     finally:
         try:
             await asyncio.to_thread(publish_daily_ticket)
@@ -1255,11 +1306,12 @@ async def start_manual_refresh(x_admin_token: Optional[str]=Header(default=None)
     global manual_refresh_task, manual_refresh_result
     if not (FD_TOKEN or AF_TOKEN):
         raise HTTPException(503,'Configurează cel puțin un furnizor de date.')
+    if x_admin_token is not None:
+        require_admin(x_admin_token)
     if refresh_lock.locked() or (manual_refresh_task and not manual_refresh_task.done()):
         return {'running':True}
     # Administratorul poate recalcula imediat, fără a elimina protecția publică.
     if x_admin_token is not None:
-        require_admin(x_admin_token)
         retry_after=0
     else:
         retry_after=claim_public_refresh()
@@ -1273,6 +1325,10 @@ async def start_manual_refresh(x_admin_token: Optional[str]=Header(default=None)
 def manual_refresh_status():
     running=refresh_lock.locked() or bool(manual_refresh_task and not manual_refresh_task.done())
     if running: return {'running':True}
+    if manual_refresh_result is not None:
+        last=latest_refresh()
+        if not last or manual_refresh_result.get("updated_at", "") >= last["updated_at"]:
+            return {"running":False,"result":manual_refresh_result}
     # Dacă a rulat actualizarea automată, arătăm ultimul rezultat din ziua curentă.
     last=latest_refresh()
     if last:
@@ -1427,18 +1483,23 @@ def settle_from_results(matches):
 
 
 @app.get("/api/history/results")
-async def history_results(day: Optional[date]=None):
+async def history_results(day: Optional[date]=None, saved_only: bool=False):
     today = day_bounds()[0]
     selected = day or today-timedelta(days=1)
-    if selected >= today or selected < today-timedelta(days=365):
-        raise HTTPException(400, "Alege o zi anterioară, din ultimele 365 de zile.")
+    if selected > today:
+        raise HTTPException(400, "Alege ziua curentă sau o zi anterioară.")
     _, start, end = day_bounds(datetime.combine(selected, datetime.min.time(), tzinfo=LOCAL_TZ))
-    notices=[]; sources=[]; matches=[]
-    try:
-        data=await combined_schedule(selected,start,end)
-        matches=data["matches"]; sources=data["sources"]; notices=data["notices"]
-    except Exception:
-        notices.append("Sursele de rezultate nu sunt disponibile; se afișează numai datele salvate.")
+    notices=[]; sources=[]
+    if not saved_only and selected >= today-timedelta(days=365):
+        try:
+            data=await combined_schedule(selected,start,end)
+            sources=data['sources']; notices=data['notices']
+        except Exception:
+            notices.append('Sursele de rezultate nu sunt disponibile; se afișează numai datele salvate.')
+    elif not saved_only:
+        notices.append('Pentru date mai vechi de 365 de zile se afișează arhiva locală.')
+    matches=remembered_matches(selected)
+    if matches and not sources: sources=['Istoric salvat']
     settle_from_results(matches)
     with db() as con:
         predictions=[dict(r) for r in con.execute("""SELECT * FROM predictions
@@ -1455,7 +1516,8 @@ async def history_results(day: Optional[date]=None):
         final=(full.get("home"),full.get("away"))
         final_text=f"{final[0]}-{final[1]}" if m.get("status")=="FINISHED" and all(type(x) is int and x>=0 for x in final) else None
         reg=regulation_score(m) if m.get("status")=="FINISHED" else None
-        results.append({"match_id":mid,"kickoff":m.get("utcDate"),"home_team":(m.get("homeTeam") or {}).get("name"),"away_team":(m.get("awayTeam") or {}).get("name"),"competition":(m.get("competition") or {}).get("name"),"status":m.get("status"),"final_score":final_text,"regulation_score":f"{reg[0]}-{reg[1]}" if reg else None,"duration":score.get("duration"),"predictions":grouped.get(mid,[]),"source":"API-Football" if mid<0 else "football-data.org"})
+        saved_score=next((p["actual_result"] for p in grouped.get(mid,[]) if p["actual_result"]),None)
+        results.append({"match_id":mid,"kickoff":m.get("utcDate"),"home_team":(m.get("homeTeam") or {}).get("name"),"away_team":(m.get("awayTeam") or {}).get("name"),"competition":(m.get("competition") or {}).get("name"),"status":"FINISHED" if saved_score else m.get("status"),"final_score":final_text,"regulation_score":f"{reg[0]}-{reg[1]}" if reg else saved_score,"duration":score.get("duration"),"predictions":grouped.get(mid,[]),"source":"API-Football" if mid<0 else "football-data.org"})
     # Preserve saved forecasts even if a provider is down or returns a different set of fixtures.
     for mid, picks in grouped.items():
         if mid in seen: continue
@@ -1488,6 +1550,7 @@ async def settle_pending():
                     break
                 continue
             seen = set()
+            remember_matches([m for m in data.get("matches", []) if m.get("id") in batch])
             for m in data.get("matches", []):
                 match_id = m.get("id")
                 if match_id not in batch:
@@ -2097,7 +2160,7 @@ def admin_backup(x_admin_token:Optional[str]=Header(default=None)):
     with db() as con:
         if DATABASE_URL: con.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
         else: con.execute('BEGIN')
-        tables={name:[dict(r) for r in con.execute('SELECT * FROM '+name)] for name in ('predictions','prediction_revisions','refresh_log','match_analysis','match_analysis_extra','api_usage','pitch_team_links','daily_tickets')}
+        tables={name:[dict(r) for r in con.execute('SELECT * FROM '+name)] for name in ('predictions','prediction_revisions','refresh_log','match_analysis','match_analysis_extra','api_usage','pitch_team_links','daily_tickets','saved_matches')}
     return JSONResponse({'format':'football-backup-v1','created_at':datetime.now(timezone.utc).isoformat(),'tables':tables},headers={'Content-Disposition':'attachment; filename="football-backup.json"','Cache-Control':'no-store'})
 
 

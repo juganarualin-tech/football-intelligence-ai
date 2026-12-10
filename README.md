@@ -1,4 +1,12 @@
-# Football Intelligence AI 6.1.4
+# Football Intelligence AI 6.1.5
+
+## Corecție 6.1.5 — Actualizează și istoric persistent
+
+- Pronosticurile și biletele sunt reîncărcate în timpul actualizării și după terminarea ei, inclusiv în caz de eroare. Arhiva și statisticile vizibile sunt reîncărcate fără ștergerea afișării anterioare.
+- Rezultatele confirmate sunt evaluate și la actualizarea manuală; tabelul nou `saved_matches` păstrează programul și scorurile primite, inclusiv pentru meciurile fără pronostic. Un scor final salvat nu este suprascris de o stare nefinală. Nu se modifică modelul 4.4.0 sau pronosticurile publicate.
+- Istoricul afișează întâi datele salvate, apoi verifică furnizorii; include astăzi și date mai vechi de 365 de zile (din arhivă). În caz de eroare a sursei, datele disponibile rămân vizibile.
+- Migrare automată, nedistructivă; păstrează aceeași `DATABASE_URL`. SQLite pe Render Free rămâne efemer. Arhiva ZIP nu include baza de date live.
+- Testare: 7 teste Python SQLite cu furnizori simulați, verificare sintactică Python și JavaScript, test de interfață Chromium cu fetch simulat. Nu sunt testate PostgreSQL live, furnizorii reali sau deploy-ul Render. Vezi `ACTUALIZARE.md`.
 
 ## Corecție 6.1.4 — Actualizare și diagnostic surse
 
