@@ -1,3 +1,28 @@
+# Actualizare 6.2.0 — meniuri, context european și cote reale
+
+## Instalare
+1. Exportă arhiva existentă din fila Arhivă completă înainte de deploy. Păstrează serviciul Render existent, `DATABASE_URL` și cheile API.
+2. Înlocuiește fișierele din GitHub cu cele din arhivă, inclusiv fișierele noi `euro_context.py` și `ticket_odds.py`, nu doar `app.py` și HTML. Nu încărca baze de date locale.
+3. Pentru clasamentele oficiale europene și cotele reale, verifică în Render → Environment `API_FOOTBALL_KEY` și setează `ENABLE_API_FOOTBALL=1`. Accesul efectiv depinde de planul și sezonul disponibil prin API-Football. PitchAPI nu oferă cote.
+4. Opțional: `TICKET_MIN_ODDS=1.30` (implicit 1,30; separatorul zecimal este punct). Nu este o garanție de profit. Pragurile modelului rămân 85% nominal și 80% în scenariile testate, fără ajustări artificiale.
+5. Commit changes → Manual Deploy → Deploy latest commit. În aplicație Ctrl+F5 → Actualizează.
+
+## Meniu și date
+- Sunt eliminate exact cele două butoane de navigare Centru PitchAPI și Testare model. Endpointurile anterioare rămân disponibile pentru compatibilitate. Butoanele de analiză de lângă meciuri deschid direct fila Analiză avansată. Sunt acceptate ID-urile PitchAPI `m_...`.
+- Forma echipelor, H2H, Statistici & Live și Știri includ acum și pronosticurile europene deja publicate, fără a le recalcula sau rescrie. Forma/H2H/statisticile comparative folosesc rezultatele disponibile ale cupelor europene din sezonul curent și precedent, anterior startului; nu pretind acoperire integrală a ligilor interne. Știrile rămân filtrate pentru surse românești; dacă o cerere este lentă, se returnează și rezultatele parțiale. Scorurile live pot întârzia.
+- Clasamentul european este preluat din API-Football când este disponibil; în lipsa lui se afișează bilanțul real al rezultatelor PitchAPI din sezon (inclusiv calificări), fără poziție/puncte oficiale inventate. Clasamentele și statisticile pentru alte surse sunt păstrate.
+- Statisticile istorice totale includ selecțiile 1X2 originale europene, nu toate variantele derivate retrospectiv. Arhiva și istoricul existent sunt păstrate. Maximum 5 variante pe meci, ordonate descrescător; modelul matematic nu este schimbat.
+
+## Biletul zilei și cotele
+- Doar cote zecimale reale de la API-Football; asociere strictă a meciului, pieței și operatorului. Se verifică maximum 8 meciuri prioritare la o colectare, cu limite de paginare, cache până la 3 ore și respingerea cotelor mai vechi de 6 ore. Acoperirea poate fi parțială și este indicată. Nu se transformă probabilitățile în cote de bookmaker fictive.
+- Pentru biletele noi, minimum 1,30 pe selecție, configurabil; minimum 85% nominal și 80% în scenariile testate, criteriile de istoric rămân. Maximum două meciuri distincte, același operator, afișarea cotei individuale, operatorului, timestampului și produsului cotelor la publicare. Produsul nu confirmă disponibilitatea pariului combinat și nici profitabilitatea. Dacă lipsesc cotele reale sau selecțiile eligibile, nu se publică un bilet forțat. Alternativele sunt afișate separat. Biletele deja publicate nu sunt rescrise.
+- Pentru biletele europene noi asociate prin API-Football, evaluarea pieței folosește scorul la 90 de minute din API-Football; rămân în așteptare dacă scorul nu poate fi confirmat. Migrarea creează o tabelă suplimentară de scoruri verificate, fără ștergeri. Estimările europene originale rămân evaluate după scorul furnizat de PitchAPI; acesta poate include prelungiri. Cotele mai mari nu fac o selecție mai sigură, iar probabilitățile nu sunt calibrate prospectiv pentru profit.
+
+## Testare
+23 teste Python (SQLite, răspunsuri simulate) și test Chromium al celor 10 file rămase, actualizării, navigării directe la analiza europeană, cotei și istoricului, plus verificare sintactică JavaScript. Nu s-au verificat API-urile live, abonamentul, PostgreSQL live sau randamentul real. Documentație: https://pitchapi.dev/docs și https://www.api-football.com/documentation-v3.
+
+---
+
 # Actualizare 6.1.9 — clasament unic, până la 5 variante și biletul zilei
 
 ## Instalare

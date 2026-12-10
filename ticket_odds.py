@@ -1,0 +1,120 @@
+"""Pre-match price snapshots; never manufacture market prices from probabilities."""
+from datetime import datetime, timezone, timedelta
+import math
+import asyncio
+collect_lock=asyncio.Lock()
+
+# Exact market labels only. Unknown provider labels are deliberately not matched.
+MARKETS={
+ 'match winner':{'Home':'1','Draw':'X','Away':'2'},
+ 'double chance':{'Home/Draw':'1X','Draw/Away':'X2','Home/Away':'12'},
+ 'goals over/under':{'Over 1.5':'Over 1.5','Over 2.5':'Over 2.5','Under 2.5':'Under 2.5','Under 3.5':'Under 3.5'},
+ 'both teams score':{'Yes':'BTTS Yes','No':'BTTS No'},
+ 'both teams to score':{'Yes':'BTTS Yes','No':'BTTS No'},
+ 'total - home':{'Over 0.5':'Home Over 0.5'},
+ 'total - away':{'Over 0.5':'Away Over 0.5'},
+}
+
+def cache_id(a,day):return a.cache_key('ticket-odds-v1',{'day':day.isoformat()})
+
+def read(a,day):return a.cache_read(cache_id(a,day)) or {'quotes':{},'notice':'Cote reale indisponibile; verifică API-Football și accesul la cote.'}
+
+def extract(a,rows,mapping,now):
+    quotes={}
+    for r in rows:
+        f=r.get('fixture') or {};mid=mapping.get(f.get('id'));stamp=a.utc(r.get('update'));kickoff=a.utc(f.get('date'))
+        if not mid or not stamp or not kickoff or not now<kickoff or not now-timedelta(hours=6)<=stamp<=now:continue
+        for b in r.get('bookmakers') or []:
+            if not b.get('id') or not b.get('name'):continue
+            for bet in b.get('bets') or []:
+                labels=MARKETS.get(str(bet.get('name','')).strip().casefold(),{})
+                for v in bet.get('values') or []:
+                    selection=labels.get(v.get('value'))
+                    if not selection:continue
+                    try: price=float(v.get('odd'))
+                    except (TypeError,ValueError):continue
+                    if not math.isfinite(price) or not 1<price<=100:continue
+                    key=str(mid)+':'+selection; q={'odds':price,'bookmaker':str(b['name']),'bookmaker_id':str(b['id']),'odds_updated_at':stamp.isoformat(),'af_fixture_id':f['id']}
+                    bucket=quotes.setdefault(key,{})
+                    previous=bucket.get(q['bookmaker_id'])
+                    if not previous or previous['odds_updated_at']<q['odds_updated_at']:bucket[q['bookmaker_id']]=q
+    return {k:list(v.values()) for k,v in quotes.items()}
+
+async def collect(a):
+    async with collect_lock:
+        await _collect(a)
+
+async def _collect(a):
+    day,start,end=a.day_bounds();now=datetime.now(timezone.utc)
+    if not a.AF_TOKEN:return
+    with a.db() as c:
+        if c.execute('SELECT 1 FROM daily_tickets WHERE local_date=?',(day.isoformat(),)).fetchone():return
+        candidates=a.regular_ticket_candidates(c,day,start,end,now)+a.european_ticket_candidates(c,day,now)
+    if not candidates:return
+    priorities={}
+    for p in candidates:
+        rank=(bool(p['eligible']),p.get('scenario_min') or 0,p['probability'])
+        if p['match_id'] not in priorities or priorities[p['match_id']]<rank:priorities[p['match_id']]=rank
+    key=cache_id(a,day)
+    if a.cache_read(key) is not None:return
+    try:
+        raw=await a.af_get('/fixtures',{'date':day.isoformat(),'timezone':'Europe/Bucharest'},ttl=900)
+        fixtures=a.remembered_matches(day)+a.remembered_pitch_matches(day)
+        mapping={}; ambiguous=set()
+        for m in fixtures:
+            if m['id'] not in priorities:continue
+            if not a.utc(m.get('utcDate')) or a.utc(m['utcDate'])<=now:continue
+            aid=a.af_match_id(m,raw)
+            if aid is None:continue
+            # Prefer the regular model when both providers refer to one event.
+            if aid in mapping and type(mapping[aid]) is type(m['id']) and mapping[aid]!=m['id']:ambiguous.add(aid)
+            elif aid not in mapping or priorities[m['id']]>priorities[mapping[aid]]:mapping[aid]=m['id']
+        for aid in ambiguous:mapping.pop(aid,None)
+        if not mapping:
+            a.cache_write(key,{'quotes':{},'notice':'Nicio asociere unică între meciurile salvate și API-Football.'},600);return
+        # Request actual forecast fixtures directly instead of scanning unrelated matches worldwide.
+        ids=sorted(mapping,key=lambda aid:priorities[mapping[aid]],reverse=True)
+        rows=[];partial=len(ids)>8
+        for aid in ids[:8]:
+            try:
+                for page in (1,2):
+                    batch=await a.af_get('/odds',{'fixture':aid,'page':page},ttl=900)
+                    rows.extend(batch)
+                    if len(batch)<10:break
+                else:partial=True
+            except Exception:
+                partial=True;continue
+        quotes=extract(a,rows,mapping,now)
+        a.cache_write(key,{'quotes':quotes,'notice':('Cote API-Football, acoperire parțială (maximum 8 meciuri prioritare per verificare).' if partial else 'Cote API-Football înainte de start; disponibilitatea poate varia.') if quotes else 'API-Football nu a furnizat cote recente pentru meciurile asociate.'},10800 if quotes else 1800)
+    except Exception:
+        a.cache_write(key,{'quotes':{},'notice':'Cotele API-Football nu sunt disponibile (abonament, cheie, limită sau răspuns API).'},1800)
+
+def for_candidate(data,p,now,minimum):
+    return [q for q in data.get('quotes',{}).get(str(p['match_id'])+':'+p['selection'],[]) if q['odds']>=minimum and (stamp:=datetime.fromisoformat(q['odds_updated_at']))<=now and now-stamp<=timedelta(hours=6)]
+
+
+async def settle_quoted_europe(a):
+    if not a.AF_TOKEN:return 0
+    import json
+    now=datetime.now(timezone.utc);pending={}
+    with a.db() as c:
+        known={r['af_fixture_id'] for r in c.execute('SELECT af_fixture_id FROM ticket_verified_scores')}
+        for row in c.execute('SELECT selections FROM daily_tickets ORDER BY local_date DESC'):
+            for p in json.loads(row['selections']):
+                aid=p.get('af_fixture_id');kickoff=a.utc(p.get('kickoff'))
+                if p.get('source')=='PitchAPI' and type(aid) is int and aid not in known and kickoff and kickoff<=now-timedelta(hours=2):pending[aid]=p
+    ids=list(pending)[:20]
+    if not ids:return 0
+    try: raw=await a.af_get('/fixtures',{'ids':'-'.join(map(str,ids)),'timezone':'UTC'},ttl=300)
+    except Exception:return 0
+    changed=0
+    with a.db() as c:
+        for r in raw:
+            f=r.get('fixture') or {};aid=f.get('id');p=pending.get(aid)
+            if not p or (f.get('status') or {}).get('short') not in ('FT','AET','PEN'):continue
+            date=a.utc(f.get('date'));kick=a.utc(p['kickoff'])
+            if not date or abs((date-kick).total_seconds())>900:continue
+            score=(r.get('score') or {}).get('fulltime') or {};h,k=score.get('home'),score.get('away')
+            if not all(type(v) is int and v>=0 for v in (h,k)):continue
+            changed+=c.execute('INSERT INTO ticket_verified_scores(af_fixture_id,actual_result,checked_at) VALUES(?,?,?) ON CONFLICT(af_fixture_id) DO NOTHING',(aid,f'{h}-{k}',now.isoformat())).rowcount
+    return changed

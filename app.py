@@ -16,6 +16,8 @@ import httpx
 import feedparser
 import pitch
 import euro_model
+import euro_context
+import ticket_odds
 from fastapi import FastAPI, HTTPException, Header
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -24,10 +26,15 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.1.9"
+APP_VERSION = "6.2.0"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 2
+try:
+    TICKET_MIN_ODDS = float(os.getenv("TICKET_MIN_ODDS", "1.30"))
+    if not 1.01 <= TICKET_MIN_ODDS <= 10: raise ValueError()
+except ValueError:
+    TICKET_MIN_ODDS = 1.30
 PUBLIC_REFRESH_INTERVAL = 300
 EMPTY_REFRESH_INTERVAL = 300
 FD_TOKEN = os.getenv("FOOTBALL_DATA_TOKEN", "")
@@ -192,6 +199,7 @@ def init_db():
             match_id TEXT PRIMARY KEY, local_date TEXT NOT NULL, updated_at TEXT NOT NULL,
             finished INTEGER NOT NULL, payload TEXT NOT NULL)""")
         con.execute("CREATE INDEX IF NOT EXISTS idx_saved_pitch_day ON saved_pitch_matches(local_date)")
+        con.execute("CREATE TABLE IF NOT EXISTS ticket_verified_scores (af_fixture_id BIGINT PRIMARY KEY, actual_result TEXT NOT NULL, checked_at TEXT NOT NULL)")
         euro_model.init(con)
 
 # Cache permanent și cotă API independentă de restartul Render.
@@ -325,7 +333,7 @@ async def af_get(path, params, ttl=900):
             # Nu expunem cheia sau răspunsuri brute furnizorului.
             message='API-Football: cerere respinsă (sezon, abonament sau limită API).'
             af_error_cache[key]=(clock()+900,403,message); raise HTTPException(403,message)
-        if (data.get('paging') or {}).get('total',1)>1:
+        if (data.get('paging') or {}).get('total',1)>1 and not (path=='/odds' and 'page' in params):
             raise HTTPException(502,'API-Football: răspuns paginat incomplet; datele nu sunt utilizate.')
         rows=data.get('response')
         if not isinstance(rows,list): raise HTTPException(502,'API-Football: răspuns invalid.')
@@ -841,6 +849,7 @@ async def weather_for_match(match):
         return "Meteo: prognoză indisponibilă"
 
 
+@app.head("/")
 @app.get("/")
 def home():
     return FileResponse(APP_DIR / "static" / "index.html", headers={"Cache-Control":"no-cache, must-revalidate"})
@@ -957,6 +966,10 @@ def todays_news_teams(today_start, today_end):
             if not name or not name.strip():
                 continue
             teams.setdefault(name, []).append(fixture)
+    for p in euro_context.picks(sys.modules[__name__],today_start.astimezone(LOCAL_TZ).date()).values():
+        fixture={k:p[k] for k in ("home_team","away_team","kickoff","competition")}
+        for name in (p["home_team"],p["away_team"]):
+            if fixture not in teams.setdefault(name,[]): teams[name].append(fixture)
     return teams
 
 
@@ -1090,7 +1103,11 @@ async def daily_news():
                         except Exception as exc:
                             failures.add(name)
                             logger.warning("News RSS %s: %s", name, exc)
-                await asyncio.gather(*(fetch_one(name) for name in missing))
+                jobs={asyncio.create_task(fetch_one(name)):name for name in missing}
+                done,pending=await asyncio.wait(jobs,timeout=25)
+                for task in pending:
+                    failures.add(jobs[task]);task.cancel()
+                if pending:await asyncio.gather(*pending,return_exceptions=True)
         groups = [{"team": name, "matches": fixtures,
                    "items": news_cache.get((today, name), (None, []))[1],
                    "error": name in failures} for name, fixtures in teams.items()]
@@ -1155,6 +1172,9 @@ async def daily_standings():
     picks = todays_standings_picks(start, end)
     result = {"local_date": today.isoformat(), "source": "football-data.org / API-Football",
               "competitions": [], "unresolved_matches": [], "match_count": len(picks)}
+    european=await euro_context.standings(sys.modules[__name__],today,start,end)
+    result["competitions"].extend(european)
+    result["match_count"]+=sum(len(g["matches"]) for g in european)
     if not picks:
         return {**result, "updated_at": datetime.now(timezone.utc).isoformat()}
     async with standings_lock:
@@ -1356,6 +1376,7 @@ async def refresh(x_admin_token=None):
             con.execute("INSERT INTO refresh_log(refreshed_at,status,details) VALUES(?,?,?)",
                         (stamp,"PARTIAL" if skipped or errors or euro.get("insufficient") else "EMPTY" if not fixtures and not euro.get("new") and not euro.get("already_saved") else "OK",json.dumps(details)))
         try:
+            await ticket_odds.collect(sys.modules[__name__])
             publish_daily_ticket()
         except Exception:
             logger.exception("Daily ticket publication failed")
@@ -1394,6 +1415,7 @@ async def run_manual_refresh():
         manual_refresh_result = {'ok':False,'error':'Actualizare nereușită. Verifică logurile Render.','updated_at':datetime.now(timezone.utc).isoformat()}
     finally:
         try:
+            await ticket_odds.collect(sys.modules[__name__])
             await asyncio.to_thread(publish_daily_ticket)
         except Exception:
             logger.exception('Ticket recovery after manual refresh failed')
@@ -1509,6 +1531,26 @@ def european_ticket_candidates(con,day,now):
     return candidates
 
 
+def regular_ticket_candidates(con,day,start,end,now):
+    rows = con.execute("""SELECT * FROM predictions WHERE status='PENDING'
+        AND model_version=? AND confidence='HIGH' AND probability>=? AND probability<=1
+        AND julianday(kickoff)>=julianday(?) AND julianday(kickoff)<julianday(?)
+        AND julianday(kickoff)>julianday(?)
+        AND julianday(created_at)<=julianday(?) AND julianday(source_updated)<=julianday(?)
+        AND julianday(created_at)<julianday(kickoff) AND julianday(source_updated)<julianday(kickoff)
+        ORDER BY probability DESC, julianday(kickoff), id""",
+        (MODEL_VERSION, MIN_PROBABILITY, start.isoformat(), end.isoformat(), now.isoformat(), now.isoformat(), now.isoformat())).fetchall()
+    candidates=[]
+    for row in rows:
+        if prediction_won(row['market'],row['selection'],0,0) is None: continue
+        candidate={k:row[k] for k in ('id','match_id','kickoff','home_team','away_team','competition','market','selection','probability','model_version')}
+        found=re.search(r'minim în scenariile testate (\d+(?:\.\d+)?)%',row['rationale'] or '')
+        candidate['scenario_min']=float(found.group(1))/100 if found else None
+        candidate['eligible']=bool(candidate['scenario_min'] is not None and candidate['scenario_min']>=MIN_STRESS_PROBABILITY)
+        candidates.append(candidate)
+    return candidates
+
+
 def publish_daily_ticket(now=None):
     """Publish at most one immutable pre-match shortlist per Romanian day.
     Only forecasts already published before kickoff, with conservative eligibility, qualify.
@@ -1521,33 +1563,29 @@ def publish_daily_ticket(now=None):
         day, start, end = day_bounds(now)
         if con.execute("SELECT local_date FROM daily_tickets WHERE local_date=?", (day.isoformat(),)).fetchone():
             return False
-        rows = con.execute("""SELECT * FROM predictions WHERE status='PENDING'
-            AND model_version=? AND confidence='HIGH' AND probability>=? AND probability<=1
-            AND julianday(kickoff)>=julianday(?) AND julianday(kickoff)<julianday(?)
-            AND julianday(kickoff)>julianday(?)
-            AND julianday(created_at)<=julianday(?) AND julianday(source_updated)<=julianday(?)
-            AND julianday(created_at)<julianday(kickoff) AND julianday(source_updated)<julianday(kickoff)
-            ORDER BY probability DESC, julianday(kickoff), id""",
-            (MODEL_VERSION, MIN_PROBABILITY, start.isoformat(), end.isoformat(), now.isoformat(), now.isoformat(), now.isoformat())).fetchall()
-        candidates=[]
-        for row in rows:
-            if prediction_won(row['market'],row['selection'],0,0) is None: continue
-            candidate={k:row[k] for k in ('id','match_id','kickoff','home_team','away_team','competition','market','selection','probability','model_version')}
-            found=re.search(r'minim în scenariile testate (\d+(?:\.\d+)?)%',row['rationale'] or '')
-            candidate['scenario_min']=float(found.group(1))/100 if found else None
-            candidates.append(candidate)
+        candidates=[p for p in regular_ticket_candidates(con,day,start,end,now) if p['eligible']]
         for p in european_ticket_candidates(con,day,now):
             if p['eligible']: candidates.append(p)
-        # Rank primarily by conservative scenario minimum, then by nominal estimate.
-        candidates.sort(key=lambda p:(-(p.get('scenario_min') or MIN_STRESS_PROBABILITY),-p['probability'],p['kickoff'],str(p['match_id'])))
-        selections=[]; used=set(); team_pairs=set()
+        # Actual bookmaker prices, not theoretical fair odds. A ticket is only
+        # published if the same bookmaker quotes all included selections.
+        prices=ticket_odds.read(sys.modules[__name__],day)
+        books=defaultdict(list)
         for p in candidates:
-            pair=tuple(sorted(canonical_team(p[k]) for k in ('home_team','away_team')))
-            if p['match_id'] in used or (all(pair) and pair in team_pairs): continue
-            used.add(p['match_id']);team_pairs.add(pair)
-            selections.append(p)
-            if len(selections)>=DAILY_TICKET_MAX: break
-        if not selections: return False
+            if p.get('scenario_min') is None or p['scenario_min']<MIN_STRESS_PROBABILITY: continue
+            for q in ticket_odds.for_candidate(prices,p,now,TICKET_MIN_ODDS):
+                books[q['bookmaker_id']].append({**p,**q})
+        choices=[]
+        for book,items in books.items():
+            items.sort(key=lambda p:(-p['scenario_min'],-p['probability'],p['kickoff'],str(p['match_id'])))
+            selections=[];used=set();team_pairs=set()
+            for p in items:
+                pair=tuple(sorted(canonical_team(p[k]) for k in ('home_team','away_team')))
+                if p['match_id'] in used or (all(pair) and pair in team_pairs):continue
+                used.add(p['match_id']);team_pairs.add(pair);selections.append(p)
+                if len(selections)>=DAILY_TICKET_MAX:break
+            if selections:choices.append(selections)
+        if not choices:return False
+        selections=max(choices,key=lambda ss:(len(ss),min(p['scenario_min'] for p in ss),sum(p['probability'] for p in ss)))
         selections.sort(key=lambda p:-p['probability'])
         # Publication time is recorded before kickoff; never recreate a previously issued ticket.
         stamp=fixed_now or datetime.now(timezone.utc)
@@ -1569,8 +1607,15 @@ def ticket_views(con, rows):
     for i in range(0,len(euro_ids),200):
         batch=euro_ids[i:i+200]
         euro_results.update({r['match_id']:r for r in con.execute('SELECT match_id,status,actual_result FROM euro_predictions WHERE match_id IN ('+','.join('?' for _ in batch)+')',batch)})
+    verified={r['af_fixture_id']:r['actual_result'] for r in con.execute('SELECT af_fixture_id,actual_result FROM ticket_verified_scores')}
     for t in tickets:
         for p in t['selections']:
+            if p.get('source')=='PitchAPI' and p.get('af_fixture_id'):
+                p['status']='PENDING';p['actual_result']=verified.get(p['af_fixture_id'])
+                if p['actual_result']:
+                    h,k=map(int,p['actual_result'].split('-'));won=prediction_won(p['market'],p['selection'],h,k)
+                    if won is not None:p['status']='WON' if won else 'LOST'
+                continue
             if p.get('source')=='PitchAPI':
                 actual=euro_results.get(p['match_id']); p['status']='PENDING';p['actual_result']=actual['actual_result'] if actual else None
                 if actual and actual['status'] in ('WON','LOST') and actual['actual_result']:
@@ -1590,20 +1635,26 @@ def ticket_views(con, rows):
 @app.get('/api/tickets')
 def daily_tickets(offset:int=0, limit:int=30):
     offset=max(0,offset); limit=max(1,min(90,limit))
-    today=day_bounds()[0].isoformat()
+    day,start,end=day_bounds();today=day.isoformat()
     with db() as con:
         # Read-only endpoint. Outcome follows the original, verified 90-minute settlement.
         tickets=ticket_views(con,con.execute('SELECT * FROM daily_tickets WHERE local_date<=? ORDER BY local_date DESC',(today,)).fetchall())
         current=next((t for t in tickets if t['local_date']==today),None)
         rows=[t for t in tickets if t['local_date']<today]
-        ranked=sorted(european_ticket_candidates(con,date.fromisoformat(today),datetime.now(timezone.utc)),key=lambda p:-p['probability']) if not current else []
+        now=datetime.now(timezone.utc)
+        ranked=sorted(regular_ticket_candidates(con,day,start,end,now)+european_ticket_candidates(con,day,now),key=lambda p:-p['probability']) if not current else []
         alternatives=[]; seen=set()
         for p in ranked:
             if p['match_id'] in seen: continue
             seen.add(p['match_id']); alternatives.append(p)
             if len(alternatives)>=DAILY_TICKET_MAX: break
+    price_info=ticket_odds.read(sys.modules[__name__],date.fromisoformat(today))
+    for p in alternatives:
+        qs=ticket_odds.for_candidate(price_info,p,datetime.now(timezone.utc),1.01)
+        if qs: p.update(max(qs,key=lambda q:q['odds_updated_at']))
+        p['eligible']=bool(p['eligible'] and p.get('odds',0)>=TICKET_MIN_ODDS)
     summary={k:sum(r['status']==k for r in rows+([current] if current else [])) for k in ('WON','LOST','PENDING')}
-    return {'local_date':today,'today':current,'alternatives':alternatives,'history':rows[offset:offset+limit], 'total':len(rows),'offset':offset,'limit':limit,'summary':summary,'refresh_in_progress':refresh_lock.locked(),'refresh':latest_refresh()}
+    return {'local_date':today,'today':current,'alternatives':alternatives,'odds_notice':price_info['notice'],'min_odds':TICKET_MIN_ODDS,'history':rows[offset:offset+limit], 'total':len(rows),'offset':offset,'limit':limit,'summary':summary,'refresh_in_progress':refresh_lock.locked(),'refresh':latest_refresh()}
 
 
 def prediction_won(market, selection, hg, ag):
@@ -1738,6 +1789,7 @@ async def settle_pending():
                 errors += 1
                 logger.warning("Settlement: API omitted match IDs: %s", sorted(set(batch)-seen))
         euro_changed=await euro_model.settle_pending(sys.modules[__name__])
+        await ticket_odds.settle_quoted_europe(sys.modules[__name__])
         last_settlement = datetime.now(timezone.utc).isoformat()
         return {"euro_settled":euro_changed,"ok": errors == 0, "settled": changed, "matches_checked": len(ids),
                 "errors": errors, "checked_at": last_settlement}
@@ -1811,8 +1863,10 @@ async def automatic_daily_refresh():
                         logger.exception('Daily refresh failed')
                         log_refresh_failure(exc)
                     finally:
+                        await ticket_odds.collect(sys.modules[__name__])
                         await asyncio.to_thread(publish_daily_ticket)
                 else:
+                    await ticket_odds.collect(sys.modules[__name__])
                     await asyncio.to_thread(publish_daily_ticket)
         except Exception:
             logger.exception('Automatic refresh/ticket maintenance failed')
@@ -1859,6 +1913,13 @@ def stats():
         rows = [dict(r) for r in con.execute("""SELECT match_id,competition,status,probability,model_version,kickoff,market,selection,actual_result
             FROM predictions WHERE status IN ('WON','LOST') AND probability BETWEEN 0 AND 1
             AND julianday(source_updated) < julianday(kickoff) AND julianday(created_at) < julianday(kickoff)""")]
+        for r in con.execute("SELECT * FROM euro_predictions"):
+            p=json.loads(r['payload']);status=r['status']
+            if status=='PENDING':pending+=1
+            elif status in ('WON','LOST'):
+                total+=1;won+=status=='WON';lost+=status=='LOST'
+                rows.append({**p,'status':status,'actual_result':r['actual_result']})
+        brier=sum((r['probability']-(r['status']=='WON'))**2 for r in rows)/len(rows) if rows else None
     leagues = defaultdict(list)
     for row in rows:
         leagues[row["competition"] or "Competiție nespecificată"].append(row)
@@ -2030,6 +2091,8 @@ async def daily_context(view: str = 'form'):
                     item.setdefault('scope', f'Ultimele maximum {limit} meciuri în competiția curentă, din ultimele {HISTORY_DAYS} zile, înaintea meciului analizat.')
             except Exception as exc:
                 item['error'] = context_error(exc)
+    out['matches'].extend(await euro_context.context(sys.modules[__name__],today,start,end,view))
+    out['source']='football-data.org / API-Football / PitchAPI'
     out['updated_at'] = datetime.now(timezone.utc).isoformat()
     return out
 
@@ -2156,8 +2219,9 @@ def canonical_team(name):
     return ' '.join(x for x in news_normalize(str(name or '')).split() if x not in {'fc','cf','afc','sc','ac','calcio','club'})
 
 def af_match_id(m, raw):
-    if m['id']<0: return -m['id']
+    if type(m['id']) is int and m['id']<0: return -m['id']
     comp=(m.get('competition') or {}).get('code'); stamp=utc(m.get('utcDate'))
+    if str(comp).startswith('AF_'):comp=AF_FD_CODES.get(int(comp.split('_')[1]),comp)
     found=[]
     for r in raw:
         f=r.get('fixture') or {}; league=r.get('league') or {}; teams=r.get('teams') or {}; ts=utc(f.get('date'))
@@ -2178,10 +2242,22 @@ def safe_stats(rows):
 def analysis_quota(): return pitch.quota() if pitch.KEY else quota_status()
 
 @app.get('/api/analysis/{mid}')
-async def advanced_analysis(mid: int):
-    today,start,end=day_bounds(); data=await combined_schedule(today,start,end)
-    m=next((x for x in data['matches'] if x.get('id')==mid),None)
+async def advanced_analysis(mid: str):
+    today,start,end=day_bounds()
+    saved=remembered_matches(today)+remembered_pitch_matches(today)
+    m=next((x for x in saved if str(x.get('id'))==str(mid)),None)
+    if not m:
+        data=await combined_schedule(today,start,end)
+        m=next((x for x in data['matches']+data.get('context_matches',[]) if str(x.get('id'))==str(mid)),None)
     if not m: raise HTTPException(404,'Meciul nu este în programul zilei.')
+    if m.get('source')=='PitchAPI':
+        fs={m['id']:m}; hist,failures=await euro_context.history(sys.modules[__name__],today,fs)
+        cutoff=min(datetime.now(timezone.utc),utc(m['utcDate']))
+        games=[(utc(r['utcDate']),team_id(r,'home'),team_id(r,'away'),*regulation_score(r),1.) for r in reversed(context_history(hist,cutoff))]
+        context=analysis_summary(m,games,True,False,cutoff) if games else None
+        out={'match':m,'analysis':context,'weather':'Meteo: indisponibilă','notices':['Istoric cupe europene · scoruri furnizor.'], 'quota':pitch.quota()}
+        if failures:out['notices'].append('Istoric parțial.')
+        return await pitch.enrich(m,out)
     context,context_notices=await complete_match_analysis(m)
     out={'match':m,'analysis':context,'weather':await weather_for_match(m),'notices':context_notices, 'quota':quota_status()}
     if not out['analysis']: out['notices'].append('Rating ELO disponibil după actualizarea analizei, când există istoric suficient.')

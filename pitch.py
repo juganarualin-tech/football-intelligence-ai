@@ -185,6 +185,11 @@ async def find_match(m,report=None):
     a=api_module(); stamp=a.utc(m.get('utcDate'))
     report=report if report is not None else {}
     if stamp is None: report['reason']='Ora meciului lipsește sau nu are fus orar.'; return None
+    if m.get('source')=='PitchAPI' and a.euro_model.valid(m.get('id'),'m'):
+        raw=await section(m['id'],'summary')
+        if isinstance(raw,dict) and raw.get('id')==m['id']:
+            report.update(reason='Identificator PitchAPI direct',difference_minutes=0);return raw
+        report['reason']='Rezumatul PitchAPI nu confirmă identificatorul.';return None
     mapped=mapped_teams(m); candidates={}; examined=0; relevant=0; catalogue=None
     days=sorted({(stamp+timedelta(hours=h)).date() for h in (-2,0,2)})
     for day in days:
@@ -280,7 +285,7 @@ async def enrich(m,out):
     except HTTPException as e: out['notices'].append(str(e.detail)); return out
     out['pitch_association']=report
     if not match:
-        out['notices'].append(report.get('reason','Asociere PitchAPI indisponibilă.')+' Folosește centrul PitchAPI.'); return out
+        out['notices'].append(report.get('reason','Asociere PitchAPI indisponibilă.')+''); return out
     out['notices'].append(report['reason']+' · diferență de oră '+str(report['difference_minutes'])+' min.')
     mid=match['id']; out['pitch_id']=mid
     for part in ('summary','lineups','stats'):
