@@ -1,4 +1,13 @@
-# Football Intelligence AI 6.0.2
+# Football Intelligence AI 6.1.3
+
+## Corecție 6.1.3 — Pronosticuri, bilet și istoric
+
+- Pronosticurile publicate în ziua curentă sunt returnate integral, cu versiunea originală. Filtrul implicit este „Toate estimările publicate”; celelalte filtre rămân disponibile. O analiză auxiliară veche invalidă nu ascunde pronosticul.
+- Actualizarea automată reîncearcă rezultatele parțiale/erorile după 30 de minute și reverifică programul după o oră, cât timp serviciul este activ. Istoricul competiției are o alternativă pentru cererile cu date refuzate de plan și cache persistent; o eroare izolată de meci nu oprește restul. Cupele deja excluse de model nu mai consumă solicitări de istoric la generare; programul și analiza la cerere rămân disponibile.
+- Biletul este recuperat din selecțiile eligibile deja salvate înaintea cererilor către furnizori, inclusiv după repornire. Nu se modifică un bilet publicat și nu se generează retrospectiv. Interfața diferențiază lipsa selecțiilor de o eroare a sursei sau de actualizarea în curs.
+- Istoricul și ID-urile existente rămân neschimbate; se păstrează aceeași `DATABASE_URL`. `/api/health` afișează și numărul total de pronosticuri/bilete salvate. SQLite pe Render Free nu este stocare persistentă.
+- Pragurile/modelul 4.4.0 nu au fost relaxate. Nu se garantează pronosticuri sau bilet în fiecare zi.
+- Testare: 16 teste de regresie SQLite, verificări sintactice Python/JavaScript și test Chromium cu răspunsuri locale de API injectate (fără acces la rețea). `feedparser` este substituit numai în test dacă nu este instalat. PostgreSQL, cheile, datele reale și deploy-ul Render nu au fost testate. Citește `ACTUALIZARE.md` înainte de actualizare.
 
 ## Corecție 6.0.2
 - Modelul 4.4.0 și pragurile rămân neschimbate; se afișează motivele respingerii și un buton pentru revenirea la toate estimările.

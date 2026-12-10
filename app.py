@@ -23,7 +23,9 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.1.2"
+APP_VERSION = "6.1.3"
+AUTO_RETRY_SECONDS = 1800
+AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 2
 PUBLIC_REFRESH_INTERVAL = 3600
 FD_TOKEN = os.getenv("FOOTBALL_DATA_TOKEN", "")
@@ -83,8 +85,10 @@ standings_lock = asyncio.Lock()
 @asynccontextmanager
 async def lifespan(app):
     init_db()
-    tasks = [asyncio.create_task(automatic_settlement()),
-             asyncio.create_task(automatic_daily_refresh())] if (FD_TOKEN or AF_TOKEN) else []
+    # Recover tickets from already saved forecasts even when provider keys are absent.
+    tasks = [asyncio.create_task(automatic_daily_refresh())]
+    if FD_TOKEN or AF_TOKEN:
+        tasks.append(asyncio.create_task(automatic_settlement()))
     try:
         yield
     finally:
@@ -119,10 +123,18 @@ class PostgresConnection:
         return self.con.execute(sql.replace("?", "%s"), params)
 
 
+class SQLiteConnection(sqlite3.Connection):
+    def __exit__(self, *args):
+        try:
+            return super().__exit__(*args)
+        finally:
+            self.close()
+
+
 def db():
     if DATABASE_URL:
         return PostgresConnection()
-    con = sqlite3.connect(DB_PATH, timeout=15)
+    con = sqlite3.connect(DB_PATH, timeout=15, factory=SQLiteConnection)
     con.row_factory = sqlite3.Row
     return con
 
@@ -389,7 +401,7 @@ async def combined_schedule(today,start,end):
                     if expiry <= datetime.now(timezone.utc): fd_schedule_cache.pop(k, None)
                 if len(fd_schedule_cache) >= 32: fd_schedule_cache.pop(next(iter(fd_schedule_cache)))
                 fd_schedule_cache[today]=(datetime.now(timezone.utc)+timedelta(minutes=3),data)
-            rows=[m for m in data.get('matches',[]) if in_day(m.get('utcDate'),start,end)]
+            rows=[m for m in data.get('matches',[]) if isinstance(m,dict) and in_day(m.get('utcDate'),start,end)]
             sources.append('football-data.org')
         except Exception as exc:
             notices.append('football-data.org: date indisponibile'); logger.warning('FD schedule: %s',type(exc).__name__)
@@ -407,6 +419,26 @@ async def combined_schedule(today,start,end):
             notices.append('API-Football: date indisponibile (verifică cheia, sezonul și limita)'); logger.warning('AF schedule: %s',type(exc).__name__)
     if not sources: raise HTTPException(503,'Nicio sursă de meciuri disponibilă. Verifică tokenurile și abonamentele.')
     return {'matches':list({m['id']:m for m in rows if m.get('id') is not None}.values()),'sources':sources,'notices':notices}
+
+async def competition_history(code, today):
+    path=f'/competitions/{code}/matches'
+    params={'status':'FINISHED','dateFrom':(today-timedelta(days=HISTORY_DAYS)).isoformat(),'dateTo':today.isoformat()}
+    key=cache_key('competition-history-v2:'+hashlib.sha256((FD_TOKEN+'|'+AF_TOKEN).encode()).hexdigest()+path,params)
+    cached=cache_read(key)
+    if isinstance(cached,list): return cached
+    try:
+        data=await fd_get(path,params)
+    except (HTTPException,httpx.HTTPStatusError) as exc:
+        status=exc.status_code if isinstance(exc,HTTPException) else exc.response.status_code
+        if status not in (400,403) or str(code).startswith('AF_'): raise
+        # Some plans reject date filters. Current season is still filtered locally.
+        data=await fd_get(path,{'status':'FINISHED'})
+    rows=data.get('matches') if isinstance(data,dict) else None
+    if not isinstance(rows,list): raise HTTPException(502,'Istoric competiție invalid.')
+    rows=[m for m in rows if isinstance(m,dict)]
+    cache_write(key,rows,1800 if rows else 300)
+    return rows
+
 
 async def team_history(tid,today,national=False):
     days=730 if national else 365
@@ -680,7 +712,7 @@ async def weather_for_match(match):
 
 @app.get("/")
 def home():
-    return FileResponse(APP_DIR / "static" / "index.html")
+    return FileResponse(APP_DIR / "static" / "index.html", headers={"Cache-Control":"no-cache, must-revalidate"})
 
 @app.get("/sw.js", include_in_schema=False)
 def service_worker():
@@ -692,9 +724,12 @@ def robots():
 
 @app.get("/api/health")
 def health():
+    with db() as con:
+        counts=con.execute('SELECT COUNT(*) AS n FROM predictions').fetchone()['n']
+        tickets=con.execute('SELECT COUNT(*) AS n FROM daily_tickets').fetchone()['n']
     return {"ok":True,"version":APP_VERSION,"model_version":MODEL_VERSION,"football_data_configured":bool(FD_TOKEN), "api_football_configured":bool(AF_TOKEN), "pitchapi_configured":bool(pitch.KEY),
             "last_settlement":last_settlement,"settle_interval_seconds":SETTLE_INTERVAL,
-            "db": "postgresql" if DATABASE_URL else "sqlite", "storage_note": "PostgreSQL configurat" if DATABASE_URL else "SQLite: pe Render Free istoricul se poate pierde.", "now":datetime.now(timezone.utc).isoformat(),
+            "saved_predictions":counts,"saved_tickets":tickets,"db": "postgresql" if DATABASE_URL else "sqlite", "storage_note": "PostgreSQL configurat" if DATABASE_URL else "SQLite: pe Render Free istoricul se poate pierde.", "now":datetime.now(timezone.utc).isoformat(),
             "local_date":day_bounds()[0].isoformat(), "refresh_in_progress":refresh_lock.locked(),
             "min_probability":MIN_PROBABILITY,"min_stress_probability":MIN_STRESS_PROBABILITY,"min_team_matches":MIN_TEAM_MATCHES}
 
@@ -1053,6 +1088,8 @@ def save_forecast(match, picks):
         con.execute("BEGIN IMMEDIATE")
         if con.execute("SELECT id FROM predictions WHERE match_id=?",(match["id"],)).fetchone():
             return 0
+        now = datetime.now(timezone.utc)
+        if kickoff <= now: return 0
         stamp = now.isoformat()
         for pick in picks[:MAX_PICKS]:
             con.execute("""INSERT INTO predictions
@@ -1082,54 +1119,65 @@ async def refresh(x_admin_token=None):
         updated=0; errors=list(data['notices']); below_threshold=0; mixed_matches=0
         skipped=len(fixtures)-sum(map(len,groups.values())); rejection_counts=defaultdict(int); already_published=0
         for code, matches in groups.items():
+            # Cups/national fixtures cannot qualify under 4.4.0; analysis remains available on demand.
+            if all(str((m.get('competition') or {}).get('type') or '').casefold() not in ('league','league competition') for m in matches):
+                below_threshold+=len(matches)
+                rejection_counts['competiție exclusă de model']+=len(matches)
+                continue
             history=[]; history_failed=False
             try:
-                hist=await fd_get(f'/competitions/{code}/matches',{'status':'FINISHED','dateFrom':(today-timedelta(days=HISTORY_DAYS)).isoformat(),'dateTo':today.isoformat()})
-                history=hist.get('matches',[])
+                history=await competition_history(code,today)
             except Exception as exc:
                 history_failed=True; logger.warning('History %s: %s',code,type(exc).__name__)
+                errors.append(str(code)+': istoric competiție indisponibil')
             games=historical_games(history,now); fit=fit_strengths(games)
             recent_fit=fit_strengths(historical_games(history,now,90,35))
             for m in matches:
-                h,a=team_id(m,'home'),team_id(m,'away')
-                comp=m.get('competition') or {}; n=str(comp.get('name') or '').casefold()
-                national=bool(comp.get('national')) or str(code) in {'WC','EC','UNL','CA'} or any(x in n for x in ('nations league','european championship','world cup qualification','world cup qualifiers','copa america','africa cup of nations'))
-                if 'club' in n: national=False
-                selected_games,selected_fit=games,fit; mixed=False
-                if not h or not a:
-                    skipped+=1; continue
-                if national or not fit or any(len(team_form(games,t)[0])<MIN_TEAM_MATCHES for t in (h,a)):
-                    try:
-                        hh=await team_history(h,today,national); aa=await team_history(a,today,national)
-                        selected_games=historical_games(history+hh+aa,now,730 if national else 365,180 if national else 100)
-                        selected_fit=fit_strengths(selected_games); mixed=True
-                    except Exception as exc:
-                        # Istoricul vechi nu este șters la o eroare temporară de furnizor.
-                        if not fit or any(len(team_form(games,t)[0])<MIN_TEAM_MATCHES for t in (h,a)):
-                            skipped+=1
-                            msg=str(code)+': istoric echipe indisponibil'
-                            if msg not in errors: errors.append(msg)
-                            continue
                 try:
-                    save_analysis(m, selected_games, mixed, national, now)
-                except Exception as exc:
-                    logger.warning('Analysis snapshot: %s',type(exc).__name__)
-                if not selected_fit or any(len(team_form(selected_games,t)[0])<MIN_TEAM_MATCHES for t in (h,a)):
+                    h,a=team_id(m,'home'),team_id(m,'away')
+                    comp=m.get('competition') or {}; n=str(comp.get('name') or '').casefold()
+                    national=bool(comp.get('national')) or str(code) in {'WC','EC','UNL','CA'} or any(x in n for x in ('nations league','european championship','world cup qualification','world cup qualifiers','copa america','africa cup of nations'))
+                    if 'club' in n: national=False
+                    selected_games,selected_fit=games,fit; mixed=False
+                    if not h or not a or not (m.get('homeTeam') or {}).get('name') or not (m.get('awayTeam') or {}).get('name'):
+                        skipped+=1; continue
+                    if national or not fit or any(len(team_form(games,t)[0])<MIN_TEAM_MATCHES for t in (h,a)):
+                        try:
+                            hh=await team_history(h,today,national); aa=await team_history(a,today,national)
+                            selected_games=historical_games(history+hh+aa,now,730 if national else 365,180 if national else 100)
+                            selected_fit=fit_strengths(selected_games); mixed=True
+                        except Exception as exc:
+                            # Istoricul vechi nu este șters la o eroare temporară de furnizor.
+                            if not fit or any(len(team_form(games,t)[0])<MIN_TEAM_MATCHES for t in (h,a)):
+                                skipped+=1
+                                msg=str(code)+': istoric echipe indisponibil'
+                                if msg not in errors: errors.append(msg)
+                                continue
+                    try:
+                        save_analysis(m, selected_games, mixed, national, now)
+                    except Exception as exc:
+                        logger.warning('Analysis snapshot: %s',type(exc).__name__)
+                    if not selected_fit or any(len(team_form(selected_games,t)[0])<MIN_TEAM_MATCHES for t in (h,a)):
+                        skipped+=1
+                        if not history_failed: save_forecast(m,[])
+                        continue
+                    weather_note=await weather_for_match(m)
+                    reasons=[]
+                    picks=choose_picks(m,selected_games,selected_fit,weather_note,mixed=mixed,national=national,recent_fit=recent_fit,rejection=reasons)
+                    if mixed: mixed_matches+=1
+                    if not picks:
+                        below_threshold+=1
+                        for reason in reasons: rejection_counts[reason]+=1
+                    saved=save_forecast(m,picks)
+                    if picks and not saved:
+                        with db() as con:
+                            if con.execute('SELECT id FROM predictions WHERE match_id=?',(m['id'],)).fetchone(): already_published+=1
+                    updated+=saved
+                except Exception:
                     skipped+=1
-                    if not history_failed: save_forecast(m,[])
-                    continue
-                weather_note=await weather_for_match(m)
-                reasons=[]
-                picks=choose_picks(m,selected_games,selected_fit,weather_note,mixed=mixed,national=national,recent_fit=recent_fit,rejection=reasons)
-                if mixed: mixed_matches+=1
-                if not picks:
-                    below_threshold+=1
-                    for reason in reasons: rejection_counts[reason]+=1
-                saved=save_forecast(m,picks)
-                if picks and not saved:
-                    with db() as con:
-                        if con.execute('SELECT id FROM predictions WHERE match_id=?',(m['id'],)).fetchone(): already_published+=1
-                updated+=saved
+                    msg=str(code)+': eroare la analiza unui meci'
+                    if msg not in errors: errors.append(msg)
+                    logger.exception('Refresh match %s',m.get('id'))
         stamp=datetime.now(timezone.utc).isoformat()
         details={"fixtures":len(fixtures),"new_predictions":updated,"skipped_matches":skipped,
                  "competition_errors":errors,"below_threshold_matches":below_threshold,
@@ -1165,9 +1213,16 @@ async def run_manual_refresh():
         manual_refresh_result = await refresh(x_admin_token=None)
     except HTTPException as exc:
         manual_refresh_result = {'ok':False,'error':str(exc.detail)}
+        log_refresh_failure(exc)
     except Exception:
         logger.exception('Manual refresh failed')
         manual_refresh_result = {'ok':False,'error':'Actualizare nereușită. Verifică logurile Render.'}
+        log_refresh_failure(exc)
+    finally:
+        try:
+            await asyncio.to_thread(publish_daily_ticket)
+        except Exception:
+            logger.exception('Ticket recovery after manual refresh failed')
 
 def claim_public_refresh(now=None):
     # Limită globală persistentă, inclusiv după restart; rezervare atomică.
@@ -1200,12 +1255,9 @@ def manual_refresh_status():
     running=refresh_lock.locked() or bool(manual_refresh_task and not manual_refresh_task.done())
     if running: return {'running':True}
     # Dacă a rulat actualizarea automată, arătăm ultimul rezultat din ziua curentă.
-    if manual_refresh_result is not None: return {'running':False,'result':manual_refresh_result}
-    with db() as con:
-        row=con.execute("SELECT details FROM refresh_log ORDER BY id DESC LIMIT 1").fetchone()
-    result=json.loads(row['details']) if row else None
-    if result and result.get('local_date')==day_bounds()[0].isoformat() and result.get('model')==MODEL_VERSION:
-        return {'running':False,'result':{'ok':True,**result}}
+    last=latest_refresh()
+    if last:
+        return {'running':False,'result':{'ok':last['status']!='ERROR',**last['details'],'updated_at':last['updated_at']}}
     return {'running':False,'result':None}
 
 @app.get("/api/predictions")
@@ -1216,8 +1268,7 @@ def predictions(status: Optional[str]=None):
         if status == "TODAY":
             rows=con.execute("""SELECT * FROM predictions WHERE
                 julianday(kickoff)>=julianday(?) AND julianday(kickoff)<julianday(?)
-                AND (model_version<>? OR (probability>=? AND confidence='HIGH'))
-                ORDER BY probability DESC,kickoff DESC,id""",bounds).fetchall()
+                ORDER BY probability DESC,kickoff DESC,id""",bounds[:2]).fetchall()
         elif status == "PENDING":
             rows=con.execute("""SELECT * FROM predictions WHERE status='PENDING'
                 AND julianday(kickoff)>=julianday(?) AND julianday(kickoff)<julianday(?)
@@ -1233,7 +1284,7 @@ def predictions(status: Optional[str]=None):
     result=[]; counts=defaultdict(int)
     for row in rows:
         if row["status"]=="PENDING":
-            if row["model_version"]==MODEL_VERSION and counts[row["match_id"]]>=MAX_PICKS: continue
+            if status != "TODAY" and row["model_version"]==MODEL_VERSION and counts[row["match_id"]]>=MAX_PICKS: continue
             counts[row["match_id"]]+=1
         result.append(dict(row))
     if status in ("PENDING", "TODAY") and result:
@@ -1243,14 +1294,18 @@ def predictions(status: Optional[str]=None):
             for i in range(0,len(mids),200):
                 batch=mids[i:i+200]
                 for r in con.execute('SELECT match_id,payload FROM match_analysis WHERE match_id IN ('+','.join('?' for _ in batch)+')',batch):
-                    try: snapshots[r['match_id']]=json.loads(r['payload'])
+                    try:
+                        context=json.loads(r['payload'])
+                        if isinstance(context,dict) and isinstance(context.get('teams'),list) and all(isinstance(t,dict) for t in context['teams']): snapshots[r['match_id']]=context
                     except (ValueError,TypeError): pass
                 for r in con.execute('SELECT match_id,payload FROM match_analysis_extra WHERE match_id IN ('+','.join('?' for _ in batch)+')',batch):
                     if not analysis_complete(snapshots.get(r['match_id'])):
-                        try: snapshots[r['match_id']]=json.loads(r['payload'])
+                        try:
+                            context=json.loads(r['payload'])
+                            if isinstance(context,dict) and isinstance(context.get('teams'),list) and all(isinstance(t,dict) for t in context['teams']): snapshots[r['match_id']]=context
                         except (ValueError,TypeError): pass
         for p in result: p['analysis_context']=snapshots.get(p['match_id'])
-    return {"predictions":result, "local_date":today.isoformat()}
+    return {"predictions":result, "local_date":today.isoformat(), "refresh":latest_refresh(today) if status=="TODAY" else None, "refresh_in_progress":refresh_lock.locked()}
 
 def publish_daily_ticket(now=None):
     """Publish at most one immutable pre-match shortlist per Romanian day.
@@ -1315,7 +1370,7 @@ def daily_tickets(offset:int=0, limit:int=30):
         current=next((t for t in tickets if t['local_date']==today),None)
         rows=[t for t in tickets if t['local_date']<today]
     summary={k:sum(r['status']==k for r in rows+([current] if current else [])) for k in ('WON','LOST','PENDING')}
-    return {'local_date':today,'today':current,'history':rows[offset:offset+limit], 'total':len(rows),'offset':offset,'limit':limit,'summary':summary}
+    return {'local_date':today,'today':current,'history':rows[offset:offset+limit], 'total':len(rows),'offset':offset,'limit':limit,'summary':summary,'refresh_in_progress':refresh_lock.locked(),'refresh':latest_refresh()}
 
 
 def prediction_won(market, selection, hg, ag):
@@ -1445,33 +1500,63 @@ async def automatic_settlement():
             logger.exception("Settlement automatic failed")
         await asyncio.sleep(SETTLE_INTERVAL)
 
-def refreshed_today(today):
+def latest_refresh(today=None):
+    today=today or day_bounds()[0]
     with db() as con:
-        rows = con.execute("SELECT details FROM refresh_log WHERE status IN ('OK','PARTIAL') ORDER BY id DESC LIMIT 50").fetchall()
+        rows=con.execute('SELECT refreshed_at,status,details FROM refresh_log ORDER BY id DESC LIMIT 100').fetchall()
     for row in rows:
         try:
-            info = json.loads(row["details"] or "{}")
-            if info.get("local_date") == today.isoformat() and info.get("model") == MODEL_VERSION:
-                return True
-        except (ValueError, TypeError, AttributeError):
+            info=json.loads(row['details'] or '{}')
+            if isinstance(info,dict) and info.get('local_date')==today.isoformat() and info.get('model')==MODEL_VERSION:
+                return {'status':row['status'],'updated_at':row['refreshed_at'],'details':info}
+        except (ValueError,TypeError):
             continue
-    return False
+    return None
+
+
+def refresh_due(today, now=None):
+    now=now or datetime.now(timezone.utc)
+    last=latest_refresh(today)
+    if not last: return True
+    stamp=utc(last['updated_at'])
+    if not stamp: return True
+    # Retry failures/partial data; recheck an empty or completed schedule periodically
+    # for newly listed fixtures. Published forecasts are immutable.
+    interval=AUTO_RETRY_SECONDS if last['status']!='OK' else AUTO_RECHECK_SECONDS
+    return (now-stamp).total_seconds()>=interval
+
+
+def refreshed_today(today):
+    return not refresh_due(today)
+
+
+def log_refresh_failure(exc):
+    now=datetime.now(timezone.utc)
+    detail=exc.detail if isinstance(exc,HTTPException) else 'Actualizare nereușită; verifică logurile serverului.'
+    info={'local_date':day_bounds(now)[0].isoformat(),'model':MODEL_VERSION,'error':str(detail)}
+    with db() as con:
+        con.execute('INSERT INTO refresh_log(refreshed_at,status,details) VALUES(?,?,?)',(now.isoformat(),'ERROR',json.dumps(info,ensure_ascii=False)))
 
 
 async def automatic_daily_refresh():
-    # Pornire imediată la trezirea serviciului; o actualizare automată pe zi.
-    # O eroare completă este reîncercată la următoarea verificare.
     while True:
         try:
-            today = day_bounds()[0]
-            if not refresh_lock.locked() and not refreshed_today(today):
-                result = await refresh(x_admin_token=None)
-                logger.info("Daily refresh: %s", result)
             if not refresh_lock.locked():
-                publish_daily_ticket()
+                # Recover a missing ticket before any external network request.
+                await asyncio.to_thread(publish_daily_ticket)
+                if (FD_TOKEN or AF_TOKEN) and refresh_due(day_bounds()[0]):
+                    try:
+                        result=await refresh()
+                        logger.info('Daily refresh: %s',result)
+                    except Exception as exc:
+                        logger.exception('Daily refresh failed')
+                        log_refresh_failure(exc)
+                    finally:
+                        await asyncio.to_thread(publish_daily_ticket)
         except Exception:
-            logger.exception("Daily refresh failed")
-        await asyncio.sleep(60 if not refresh_lock.locked() else 300)
+            logger.exception('Automatic refresh/ticket maintenance failed')
+        await asyncio.sleep(60)
+
 
 def evaluation_summary(rows):
     n = len(rows)
@@ -1734,9 +1819,12 @@ def save_analysis(m,games,mixed,national,now):
             (m['id'],now.isoformat(),json.dumps(data,ensure_ascii=False)))
 
 def analysis_complete(data):
-    teams=(data or {}).get('teams') or []
-    return len(teams)==2 and all(t.get('form') not in (None,'','n/d') and all(
-        (t.get('windows') or {}).get(str(n),{}).get('n',0)>0 for n in (5,10,20)) for t in teams) and data.get('h2h_count') is not None
+    if not isinstance(data,dict): return False
+    teams=data.get('teams') or []
+    try:
+        return isinstance(teams,list) and len(teams)==2 and all(t.get('form') not in (None,'','n/d') and all(
+            (t.get('windows') or {}).get(str(n),{}).get('n',0)>0 for n in (5,10,20)) for t in teams) and data.get('h2h_count') is not None
+    except (AttributeError,TypeError): return False
 
 
 def save_supplemental_analysis(mid,data):
@@ -1754,10 +1842,15 @@ def save_supplemental_analysis(mid,data):
 def stored_analysis(mid, supplemental=True):
     with db() as con:
         row=con.execute('SELECT payload FROM match_analysis WHERE match_id=?',(mid,)).fetchone()
-        original=json.loads(row['payload']) if row else None
+        def decode(record):
+            try:
+                value=json.loads(record['payload']) if record else None
+                return value if isinstance(value,dict) and isinstance(value.get('teams'),list) and all(isinstance(t,dict) for t in value['teams']) else None
+            except (TypeError,ValueError): return None
+        original=decode(row)
         if supplemental and not analysis_complete(original):
-            extra=con.execute('SELECT payload FROM match_analysis_extra WHERE match_id=?',(mid,)).fetchone()
-            if extra: return json.loads(extra['payload'])
+            extra=decode(con.execute('SELECT payload FROM match_analysis_extra WHERE match_id=?',(mid,)).fetchone())
+            if extra: return extra
     return original
 
 

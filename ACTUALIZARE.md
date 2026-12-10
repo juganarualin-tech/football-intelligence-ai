@@ -1,3 +1,36 @@
+# Actualizare 6.1.3 — Pronosticuri, biletul zilei și istoric
+
+## 1. Salvează istoricul ÎNAINTE de deploy
+
+- Accesează serviciul existent: `https://football-intelligence-ai-nd8m.onrender.com/api/health`. Notează tipul `db` și versiunea. Descarcă exportul public de la `https://football-intelligence-ai-nd8m.onrender.com/api/archive/export`. Verifică dacă JSON-ul conține istoricul așteptat (`predictions` și, dacă există, `daily_tickets`). Păstrează-l local, nu pe GitHub.
+- Dacă `db` este `postgresql`, fă și backup al bazei PostgreSQL existente, de exemplu folosind `pg_dump` dintr-un mediu autorizat. Nu modifica `DATABASE_URL`, nu crea o altă bază și nu șterge datele. Dacă folosești `ADMIN_TOKEN`, backupul logic suplimentar este `/api/admin/backup` cu header-ul `X-Admin-Token`; nu publica sau trimite tokenul.
+- Dacă `db` este `sqlite`, **nu face redeploy înainte de exportul verificat și migrarea istoricului către stocare persistentă**. Render Free poate pierde baza SQLite la repornire, deploy sau repaus. Exportul JSON nu este o restaurare automată. Arhiva proiectului nu conține baza live. Dacă datele au dispărut deja, este necesar un backup anterior.
+
+## 2. Încarcă fișierele în repository-ul existent
+
+Din arhiva 6.1.3 dezarhivată, înlocuiește doar următoarele fișiere, păstrând căile:
+
+- `app.py`
+- `static/index.html`
+- `static/sw.js`
+- `README.md` și `ACTUALIZARE.md` (documentație)
+- `tests/` (opțional, pentru reproducerea testelor)
+
+Nu este necesar să înlocuiești `pitch.py` sau `requirements.txt` din versiunea 6.1.2. Sunt incluse în arhiva completă pentru comoditate. Nu încărca fișierul ZIP în repository în locul fișierelor sursă. Nu încărca fișierele `.env`, baze de date sau copii de siguranță. Păstrează variabilele de mediu existente și configurația comenzii de pornire (de exemplu `uvicorn app:app --host 0.0.0.0 --port $PORT`).
+
+## 3. Deploy și verificare
+
+- GitHub: commit în `main`. Render: serviciul existent `pronosticuri fotbal` > Manual Deploy > Deploy latest commit. În captura inițială Auto-Deploy era dezactivat după rollback; commit-ul singur nu actualizează serviciul. Poți păstra Auto-Deploy dezactivat și face deploy manual. Nu schimba serviciul sau baza de date.
+- Când noul deploy este Live, deschide `https://football-intelligence-ai-nd8m.onrender.com/api/health`: `version` trebuie să fie `6.1.3`, `db` trebuie să fie cel așteptat, `saved_predictions` și `saved_tickets` să corespundă istoricului (pot crește). `football_data_configured` trebuie să fie `true` dacă utilizezi football-data.org; prezența cheii nu dovedește accesul efectiv.
+- Reîncarcă pagina cu Ctrl+F5. Apasă Actualizează. Verifică pronosticurile, biletul, Arhivă completă și Istoric și Rezultate. Pagina arată motivele lipsei selecțiilor și starea ultimei actualizări. Dacă nu există eligibile înainte de start, nu se publică un bilet; nu se inventează date.
+- Dacă rămâne o eroare, consultă Render > Logs și `/api/refresh/status`. Nu șterge istoricul pentru a remedia o eroare. Nu efectua rollback repetat dacă nu ai verificat stocarea persistentă.
+
+## 4. Ce a fost verificat
+
+16 teste automatizate cu SQLite temporar, fără date/chei live; test Chromium cu răspunsuri reale ale API-ului local injectate în pagină, inclusiv eroare HTTP simulată; verificări sintactice Python și JavaScript. Nu s-au observat erori JS în fluxurile testate. Teste: `python -m unittest discover -s tests -v`. Opțional, `python tests/browser_smoke.py` cu Playwright și Chromium instalate. Nu s-a testat PostgreSQL live, accesul real la furnizori, instalarea PWA sau serviciul Render. Render Free nu rulează actualizări cât timp este adormit; acestea se reiau la pornire. Nu există garanția unei selecții sau a unui bilet zilnic.
+
+---
+
 # Actualizare 6.1.1 — Asociere PitchAPI Free
 
 1. Înainte de deploy: exportă istoricul public din Arhivă completă și fă backup real PostgreSQL. Păstrează DATABASE_URL și FOOTBALL_DATA_TOKEN neschimbate.
