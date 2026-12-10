@@ -26,10 +26,10 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.2.1"
+APP_VERSION = "6.2.2"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
-DAILY_TICKET_MAX = 2
+DAILY_TICKET_MAX = 4
 def bounded_setting(name, default, low, high):
     try:
         value=float(os.getenv(name,str(default)))
@@ -38,8 +38,8 @@ def bounded_setting(name, default, low, high):
         return default
 
 TICKET_MIN_ODDS = bounded_setting('TICKET_MIN_ODDS',1.40,1.01,10)
-TICKET_MIN_PROBABILITY = bounded_setting('TICKET_MIN_PROBABILITY',.75,.55,.99)
-TICKET_MIN_STRESS = min(TICKET_MIN_PROBABILITY,bounded_setting('TICKET_MIN_STRESS',.68,.50,.99))
+TICKET_MIN_PROBABILITY = bounded_setting('TICKET_MIN_PROBABILITY',.80,.55,.99)
+TICKET_MIN_STRESS = min(TICKET_MIN_PROBABILITY,bounded_setting('TICKET_MIN_STRESS',.74,.50,.99))
 PUBLIC_REFRESH_INTERVAL = 300
 EMPTY_REFRESH_INTERVAL = 300
 FD_TOKEN = os.getenv("FOOTBALL_DATA_TOKEN", "")
@@ -1675,7 +1675,7 @@ def daily_tickets(offset:int=0, limit:int=30):
     preview=[p for p in alternatives if p['model_eligible']]
     alternatives=[p for p in alternatives if not p['model_eligible']] if preview else alternatives
     summary={k:sum(r['status']==k for r in rows+([current] if current else [])) for k in ('WON','LOST','PENDING')}
-    return {'local_date':today,'today':current,'alternatives':alternatives,'preview':preview,'ticket_min_probability':TICKET_MIN_PROBABILITY,'ticket_min_stress':TICKET_MIN_STRESS,'odds_notice':price_info['notice'],'min_odds':TICKET_MIN_ODDS,'history':rows[offset:offset+limit], 'total':len(rows),'offset':offset,'limit':limit,'summary':summary,'refresh_in_progress':refresh_lock.locked(),'refresh':latest_refresh()}
+    return {'local_date':today,'today':current,'alternatives':alternatives,'preview':preview,'ticket_max_matches':DAILY_TICKET_MAX,'ticket_min_probability':TICKET_MIN_PROBABILITY,'ticket_min_stress':TICKET_MIN_STRESS,'odds_notice':price_info['notice'],'min_odds':TICKET_MIN_ODDS,'history':rows[offset:offset+limit], 'total':len(rows),'offset':offset,'limit':limit,'summary':summary,'refresh_in_progress':refresh_lock.locked(),'refresh':latest_refresh()}
 
 
 def prediction_won(market, selection, hg, ag):
