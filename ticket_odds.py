@@ -17,7 +17,13 @@ MARKETS={
 
 def cache_id(a,day):return a.cache_key('ticket-odds-v1',{'day':day.isoformat()})
 
-def read(a,day):return a.cache_read(cache_id(a,day)) or {'quotes':{},'notice':'Cote reale indisponibile; verifică API-Football și accesul la cote.'}
+def read(a,day):
+    cached=a.cache_read(cache_id(a,day))
+    if cached is not None:return cached
+    if not a.AF_TOKEN:
+        return {'quotes':{},'notice':'API-Football nu este activ. Verifică API_FOOTBALL_KEY și ENABLE_API_FOOTBALL=1 în Render.'}
+    return {'quotes':{},'notice':'Cotele nu au fost încă verificate; apasă Actualizează.'}
+
 
 def extract(a,rows,mapping,now):
     quotes={}
@@ -56,7 +62,10 @@ async def _collect(a):
         rank=(bool(p['eligible']),p.get('scenario_min') or 0,p['probability'])
         if p['match_id'] not in priorities or priorities[p['match_id']]<rank:priorities[p['match_id']]=rank
     key=cache_id(a,day)
-    if a.cache_read(key) is not None:return
+    throttle=a.cache_key('ticket-odds-retry-v2',{'day':day.isoformat()})
+    if a.cache_read(throttle) is not None:return
+    previous=a.cache_read(key) or {}
+    a.cache_write(throttle,True,300)
     try:
         raw=await a.af_get('/fixtures',{'date':day.isoformat(),'timezone':'Europe/Bucharest'},ttl=900)
         fixtures=a.remembered_matches(day)+a.remembered_pitch_matches(day)
@@ -71,26 +80,53 @@ async def _collect(a):
             elif aid not in mapping or priorities[m['id']]>priorities[mapping[aid]]:mapping[aid]=m['id']
         for aid in ambiguous:mapping.pop(aid,None)
         if not mapping:
-            a.cache_write(key,{'quotes':{},'notice':'Nicio asociere unică între meciurile salvate și API-Football.'},600);return
+            a.cache_write(key,{'quotes':{},'notice':f'API-Football: {len(raw)} meciuri primite, nicio asociere unică cu programul salvat.'},600);return
         # Request actual forecast fixtures directly instead of scanning unrelated matches worldwide.
         ids=sorted(mapping,key=lambda aid:priorities[mapping[aid]],reverse=True)
-        rows=[];partial=len(ids)>8
-        for aid in ids[:8]:
+        rows=[];failures=[];partial=len(ids)>8
+        checked=set(previous.get('checked',[]))
+        remaining=[aid for aid in ids if aid not in checked]
+        if not remaining: checked=set();remaining=ids
+        for aid in remaining[:8]:
             try:
                 for page in (1,2):
                     batch=await a.af_get('/odds',{'fixture':aid,'page':page},ttl=900)
                     rows.extend(batch)
                     if len(batch)<10:break
                 else:partial=True
-            except Exception:
-                partial=True;continue
-        quotes=extract(a,rows,mapping,now)
-        a.cache_write(key,{'quotes':quotes,'notice':('Cote API-Football, acoperire parțială (maximum 8 meciuri prioritare per verificare).' if partial else 'Cote API-Football înainte de start; disponibilitatea poate varia.') if quotes else 'API-Football nu a furnizat cote recente pentru meciurile asociate.'},10800 if quotes else 1800)
-    except Exception:
-        a.cache_write(key,{'quotes':{},'notice':'Cotele API-Football nu sunt disponibile (abonament, cheie, limită sau răspuns API).'},1800)
+                checked.add(aid)
+            except Exception as exc:
+                partial=True;failures.append(a.context_error(exc));checked.add(aid)
+                if getattr(exc,'status_code',None) in (403,429):break
+        fresh=extract(a,rows,mapping,datetime.now(timezone.utc))
+        # Merge snapshots by bookmaker, retaining only currently valid timestamps.
+        quotes={}
+        for k,items in previous.get('quotes',{}).items():
+            for q in items:
+                stamp=a.utc(q.get('odds_updated_at'))
+                if stamp and now-timedelta(hours=6)<=stamp<=now and q.get('af_fixture_id') in mapping:
+                    quotes.setdefault(k,{})[q['bookmaker_id']]=q
+        for k,items in fresh.items():
+            for q in items:
+                bucket=quotes.setdefault(k,{})
+                if q['bookmaker_id'] not in bucket or q['odds_updated_at']>=bucket[q['bookmaker_id']]['odds_updated_at']:bucket[q['bookmaker_id']]=q
+        quotes={k:list(v.values()) for k,v in quotes.items()}
+        notice=f'API-Football: {len(mapping)} meciuri asociate, {len(checked.intersection(mapping))} verificate în ciclul curent, {len(quotes)} piețe cu cote recente.'
+        if partial:notice+=' Verificare etapizată, maximum 8 meciuri per actualizare.'
+        if failures:notice+=' '+failures[0]
+        a.cache_write(key,{'quotes':quotes,'checked':list(checked),'notice':notice},21600)
+    except Exception as exc:
+        a.cache_write(key,{'quotes':previous.get('quotes',{}),'checked':previous.get('checked',[]),'notice':'Verificare cote: '+a.context_error(exc)},1800)
 
 def for_candidate(data,p,now,minimum):
-    return [q for q in data.get('quotes',{}).get(str(p['match_id'])+':'+p['selection'],[]) if q['odds']>=minimum and (stamp:=datetime.fromisoformat(q['odds_updated_at']))<=now and now-stamp<=timedelta(hours=6)]
+    accepted=[]
+    for q in data.get('quotes',{}).get(str(p['match_id'])+':'+p['selection'],[]):
+        try:
+            stamp=datetime.fromisoformat(q['odds_updated_at']);price=float(q['odds'])
+            if stamp.tzinfo is None or not math.isfinite(price) or not minimum<=price<=100:continue
+            if stamp<=now and now-stamp<=timedelta(hours=6):accepted.append({**q,'odds':price})
+        except (ValueError,TypeError,KeyError):continue
+    return accepted
 
 
 async def settle_quoted_europe(a):

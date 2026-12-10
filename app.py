@@ -26,15 +26,20 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.2.0"
+APP_VERSION = "6.2.1"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 2
-try:
-    TICKET_MIN_ODDS = float(os.getenv("TICKET_MIN_ODDS", "1.30"))
-    if not 1.01 <= TICKET_MIN_ODDS <= 10: raise ValueError()
-except ValueError:
-    TICKET_MIN_ODDS = 1.30
+def bounded_setting(name, default, low, high):
+    try:
+        value=float(os.getenv(name,str(default)))
+        return value if low<=value<=high else default
+    except (ValueError,TypeError):
+        return default
+
+TICKET_MIN_ODDS = bounded_setting('TICKET_MIN_ODDS',1.40,1.01,10)
+TICKET_MIN_PROBABILITY = bounded_setting('TICKET_MIN_PROBABILITY',.75,.55,.99)
+TICKET_MIN_STRESS = min(TICKET_MIN_PROBABILITY,bounded_setting('TICKET_MIN_STRESS',.68,.50,.99))
 PUBLIC_REFRESH_INTERVAL = 300
 EMPTY_REFRESH_INTERVAL = 300
 FD_TOKEN = os.getenv("FOOTBALL_DATA_TOKEN", "")
@@ -331,8 +336,16 @@ async def af_get(path, params, ttl=900):
         data=r.json()
         if data.get('errors'):
             # Nu expunem cheia sau răspunsuri brute furnizorului.
-            message='API-Football: cerere respinsă (sezon, abonament sau limită API).'
-            af_error_cache[key]=(clock()+900,403,message); raise HTTPException(403,message)
+            error_keys={str(k).casefold() for k in data['errors']} if isinstance(data['errors'],dict) else set()
+            status=403
+            if error_keys.intersection({'requests','ratelimit','rate_limit','limit','quota'}):
+                message='API-Football: limita de cereri a fost atinsă.';status=429
+            elif error_keys.intersection({'plan','subscription','season'}):
+                message='API-Football: sezonul sau informația nu este permisă de abonament.'
+            elif error_keys.intersection({'token','key','auth','authentication'}):
+                message='API-Football: cheia API nu este acceptată.'
+            else:message='API-Football: cererea a fost respinsă; verifică accesul la endpoint în dashboardul furnizorului.'
+            af_error_cache[key]=(clock()+900,status,message); raise HTTPException(status,message)
         if (data.get('paging') or {}).get('total',1)>1 and not (path=='/odds' and 'page' in params):
             raise HTTPException(502,'API-Football: răspuns paginat incomplet; datele nu sunt utilizate.')
         rows=data.get('response')
@@ -1523,8 +1536,8 @@ def european_ticket_candidates(con,day,now):
         for v in euro_model.options(sys.modules[__name__],p):
             if prediction_won(v['market'],v['selection'],0,0) is None: continue
             eligible=(p.get('data_quality')=='STANDARD' and len(sample)==2 and min(sample)>=8 and
-                      p.get('pool_size',0)>=100 and v['probability']>=MIN_PROBABILITY and
-                      v['scenario_min'] is not None and v['scenario_min']>=MIN_STRESS_PROBABILITY and
+                      p.get('pool_size',0)>=100 and v['probability']>=TICKET_MIN_PROBABILITY and
+                      v['scenario_min'] is not None and v['scenario_min']>=TICKET_MIN_STRESS and
                       (p.get('model_version')!='EURO-1.2' or p.get('recent_check') is True))
             candidates.append({**{k:p[k] for k in ('match_id','kickoff','home_team','away_team','competition','model_version')},**v,
                 'id':'euro:'+p['match_id']+':'+v['selection'],'source':'PitchAPI','eligible':eligible})
@@ -1539,14 +1552,14 @@ def regular_ticket_candidates(con,day,start,end,now):
         AND julianday(created_at)<=julianday(?) AND julianday(source_updated)<=julianday(?)
         AND julianday(created_at)<julianday(kickoff) AND julianday(source_updated)<julianday(kickoff)
         ORDER BY probability DESC, julianday(kickoff), id""",
-        (MODEL_VERSION, MIN_PROBABILITY, start.isoformat(), end.isoformat(), now.isoformat(), now.isoformat(), now.isoformat())).fetchall()
+        (MODEL_VERSION, TICKET_MIN_PROBABILITY, start.isoformat(), end.isoformat(), now.isoformat(), now.isoformat(), now.isoformat())).fetchall()
     candidates=[]
     for row in rows:
         if prediction_won(row['market'],row['selection'],0,0) is None: continue
         candidate={k:row[k] for k in ('id','match_id','kickoff','home_team','away_team','competition','market','selection','probability','model_version')}
         found=re.search(r'minim în scenariile testate (\d+(?:\.\d+)?)%',row['rationale'] or '')
         candidate['scenario_min']=float(found.group(1))/100 if found else None
-        candidate['eligible']=bool(candidate['scenario_min'] is not None and candidate['scenario_min']>=MIN_STRESS_PROBABILITY)
+        candidate['eligible']=bool(candidate['scenario_min'] is not None and candidate['scenario_min']>=TICKET_MIN_STRESS)
         candidates.append(candidate)
     return candidates
 
@@ -1571,7 +1584,7 @@ def publish_daily_ticket(now=None):
         prices=ticket_odds.read(sys.modules[__name__],day)
         books=defaultdict(list)
         for p in candidates:
-            if p.get('scenario_min') is None or p['scenario_min']<MIN_STRESS_PROBABILITY: continue
+            if p.get('scenario_min') is None or p['scenario_min']<TICKET_MIN_STRESS: continue
             for q in ticket_odds.for_candidate(prices,p,now,TICKET_MIN_ODDS):
                 books[q['bookmaker_id']].append({**p,**q})
         choices=[]
@@ -1642,19 +1655,27 @@ def daily_tickets(offset:int=0, limit:int=30):
         current=next((t for t in tickets if t['local_date']==today),None)
         rows=[t for t in tickets if t['local_date']<today]
         now=datetime.now(timezone.utc)
-        ranked=sorted(regular_ticket_candidates(con,day,start,end,now)+european_ticket_candidates(con,day,now),key=lambda p:-p['probability']) if not current else []
-        alternatives=[]; seen=set()
-        for p in ranked:
-            if p['match_id'] in seen: continue
-            seen.add(p['match_id']); alternatives.append(p)
-            if len(alternatives)>=DAILY_TICKET_MAX: break
-    price_info=ticket_odds.read(sys.modules[__name__],date.fromisoformat(today))
-    for p in alternatives:
-        qs=ticket_odds.for_candidate(price_info,p,datetime.now(timezone.utc),1.01)
-        if qs: p.update(max(qs,key=lambda q:q['odds_updated_at']))
-        p['eligible']=bool(p['eligible'] and p.get('odds',0)>=TICKET_MIN_ODDS)
+        candidates=regular_ticket_candidates(con,day,start,end,now)+european_ticket_candidates(con,day,now) if not current else []
+    price_info=ticket_odds.read(sys.modules[__name__],day)
+    for p in candidates:
+        p['model_eligible']=bool(p['eligible'])
+        qs=ticket_odds.for_candidate(price_info,p,now,1.01)
+        qualified=[q for q in qs if q['odds']>=TICKET_MIN_ODDS]
+        if qs: p.update(max(qualified or qs,key=lambda q:(q['odds_updated_at'],q['odds'])))
+        p['eligible']=bool(p['model_eligible'] and qualified)
+        p['fair_odds']=round(1/p['probability'],2) if p['probability']>0 else None
+    # Preview is not an immutable ticket: never invent prices or count it in history.
+    ranked=sorted(candidates,key=lambda p:(-int(p['eligible']),-int(p['model_eligible']),-(p.get('scenario_min') or 0),-p['probability'],str(p['match_id'])))
+    alternatives=[];seen=set();pairs=set()
+    for p in ranked:
+        pair=tuple(sorted(canonical_team(p[k]) for k in ('home_team','away_team')))
+        if p['match_id'] in seen or pair in pairs: continue
+        seen.add(p['match_id']);pairs.add(pair);alternatives.append(p)
+        if len(alternatives)>=DAILY_TICKET_MAX: break
+    preview=[p for p in alternatives if p['model_eligible']]
+    alternatives=[p for p in alternatives if not p['model_eligible']] if preview else alternatives
     summary={k:sum(r['status']==k for r in rows+([current] if current else [])) for k in ('WON','LOST','PENDING')}
-    return {'local_date':today,'today':current,'alternatives':alternatives,'odds_notice':price_info['notice'],'min_odds':TICKET_MIN_ODDS,'history':rows[offset:offset+limit], 'total':len(rows),'offset':offset,'limit':limit,'summary':summary,'refresh_in_progress':refresh_lock.locked(),'refresh':latest_refresh()}
+    return {'local_date':today,'today':current,'alternatives':alternatives,'preview':preview,'ticket_min_probability':TICKET_MIN_PROBABILITY,'ticket_min_stress':TICKET_MIN_STRESS,'odds_notice':price_info['notice'],'min_odds':TICKET_MIN_ODDS,'history':rows[offset:offset+limit], 'total':len(rows),'offset':offset,'limit':limit,'summary':summary,'refresh_in_progress':refresh_lock.locked(),'refresh':latest_refresh()}
 
 
 def prediction_won(market, selection, hg, ag):

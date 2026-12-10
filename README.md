@@ -1,3 +1,12 @@
+# Actualizare 6.2.1 — bilet flexibil și diagnostic cote
+
+- Biletul zilei: `TICKET_MIN_PROBABILITY=0.75`, `TICKET_MIN_STRESS=0.68`, `TICKET_MIN_ODDS=1.40` implicit. Setările deja existente în Render prevalează. Modelul principal și pronosticurile salvate nu se rescriu. Maximum două meciuri, același operator pentru biletul publicat; eșantionul minim rămâne obligatoriu.
+- Dacă nu există cote reale, biletul estimativ apare separat, fără publicare sau istoric de bilete. Cota teoretică 1/p nu este o cotă de piață și nu dovedește profitabilitate.
+- Cotele API-Football se verifică etapizat, cu pauză de minimum cinci minute între verificări, până la opt meciuri per rundă; mesajul indică meciurile asociate, piețele cu cote și erorile. Verifică `ENABLE_API_FOOTBALL=1` și `API_FOOTBALL_KEY`. Disponibilitatea depinde de plan, sezon, piață și limită. Nu se inventează cote.
+- Păstrează `DATABASE_URL` și exportă istoricul înainte de deploy. Nu trebuie să ștergi tabele sau să modifici cheile existente.
+
+## Note despre versiuni anterioare (istorice)
+
 # Actualizare 6.2.0 — meniuri, context european și cote reale
 
 ## Instalare
