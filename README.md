@@ -1,4 +1,11 @@
-# Football Intelligence AI 6.1.3
+# Football Intelligence AI 6.1.4
+
+## Corecție 6.1.4 — Actualizare și diagnostic surse
+
+- Actualizarea publică pornește maximum o dată la 5 minute (în loc de o oră); rezervările vechi mai lungi sunt înlocuite. Dacă există deja o actualizare în curs, interfața urmărește acea operațiune.
+- Recalcularea administratorului este disponibilă dacă `ADMIN_TOKEN` este configurat în Render; tokenul se transmite doar în antetul cererii și nu este salvat în browser. Nu se ocolesc limitele furnizorilor.
+- Programul gol se înregistrează ca `EMPTY`, cu reîncercare la 5 minute, iar programul invalid nu mai este interpretat drept program gol. Sunt afișate numărul de meciuri returnate, cele din ziua locală și stările lor.
+- PitchAPI continuă să ofere date de context, nu pronosticuri automate. Modelul 4.4.0, criteriile și istoricul rămân neschimbate. O zi fără selecții eligibile nu produce bilet fictiv.
 
 ## Corecție 6.1.3 — Pronosticuri, bilet și istoric
 

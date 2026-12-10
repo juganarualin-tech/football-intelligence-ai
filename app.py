@@ -23,11 +23,12 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.1.3"
+APP_VERSION = "6.1.4"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 2
-PUBLIC_REFRESH_INTERVAL = 3600
+PUBLIC_REFRESH_INTERVAL = 300
+EMPTY_REFRESH_INTERVAL = 300
 FD_TOKEN = os.getenv("FOOTBALL_DATA_TOKEN", "")
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
 AF_TOKEN = os.getenv("API_FOOTBALL_KEY", "") if os.getenv("ENABLE_API_FOOTBALL", "0") == "1" else ""
@@ -389,7 +390,7 @@ async def fd_get(path, params=None, extra_headers=None):
     return await original_fd_get(path,params,extra_headers)
 
 async def combined_schedule(today,start,end):
-    rows=[]; notices=[]; sources=[]
+    rows=[]; notices=[]; sources=[]; source_counts={}
     if FD_TOKEN:
         try:
             cached=fd_schedule_cache.get(today)
@@ -401,7 +402,12 @@ async def combined_schedule(today,start,end):
                     if expiry <= datetime.now(timezone.utc): fd_schedule_cache.pop(k, None)
                 if len(fd_schedule_cache) >= 32: fd_schedule_cache.pop(next(iter(fd_schedule_cache)))
                 fd_schedule_cache[today]=(datetime.now(timezone.utc)+timedelta(minutes=3),data)
-            rows=[m for m in data.get('matches',[]) if isinstance(m,dict) and in_day(m.get('utcDate'),start,end)]
+            raw=data.get('matches') if isinstance(data,dict) else None
+            if not isinstance(raw,list):
+                fd_schedule_cache.pop(today,None)
+                raise HTTPException(502,'Format program nevalid.')
+            rows=[m for m in raw if isinstance(m,dict) and in_day(m.get('utcDate'),start,end)]
+            source_counts['football-data.org']={'returned':len(raw),'in_day':len(rows)}
             sources.append('football-data.org')
         except Exception as exc:
             notices.append('football-data.org: date indisponibile'); logger.warning('FD schedule: %s',type(exc).__name__)
@@ -413,12 +419,14 @@ async def combined_schedule(today,start,end):
                 fd_codes.update({'CL','PL','ELC','PD','SA','BL1','FL1','PPL','DED','BSA','WC','EC'})
             # Preferăm furnizorul original în competițiile deja furnizate în acea zi.
             extra=[r for r in raw if af_selected(r.get('league') or {}) and AF_FD_CODES.get((r.get('league') or {}).get('id')) not in fd_codes]
-            rows.extend(m for m in af_rows(extra) if in_day(m.get('utcDate'),start,end))
+            added=[m for m in af_rows(extra) if in_day(m.get('utcDate'),start,end)]
+            rows.extend(added)
+            source_counts['API-Football']={'returned':len(raw),'in_day':len(added)}
             sources.append('API-Football')
         except Exception as exc:
             notices.append('API-Football: date indisponibile (verifică cheia, sezonul și limita)'); logger.warning('AF schedule: %s',type(exc).__name__)
     if not sources: raise HTTPException(503,'Nicio sursă de meciuri disponibilă. Verifică tokenurile și abonamentele.')
-    return {'matches':list({m['id']:m for m in rows if m.get('id') is not None}.values()),'sources':sources,'notices':notices}
+    return {'matches':list({m['id']:m for m in rows if m.get('id') is not None}.values()),'sources':sources,'notices':notices,'source_counts':source_counts}
 
 async def competition_history(code, today):
     path=f'/competitions/{code}/matches'
@@ -731,7 +739,8 @@ def health():
             "last_settlement":last_settlement,"settle_interval_seconds":SETTLE_INTERVAL,
             "saved_predictions":counts,"saved_tickets":tickets,"db": "postgresql" if DATABASE_URL else "sqlite", "storage_note": "PostgreSQL configurat" if DATABASE_URL else "SQLite: pe Render Free istoricul se poate pierde.", "now":datetime.now(timezone.utc).isoformat(),
             "local_date":day_bounds()[0].isoformat(), "refresh_in_progress":refresh_lock.locked(),
-            "min_probability":MIN_PROBABILITY,"min_stress_probability":MIN_STRESS_PROBABILITY,"min_team_matches":MIN_TEAM_MATCHES}
+            "min_probability":MIN_PROBABILITY,"min_stress_probability":MIN_STRESS_PROBABILITY,"min_team_matches":MIN_TEAM_MATCHES,
+            "admin_refresh_configured":bool(ADMIN_TOKEN),"public_refresh_interval_seconds":PUBLIC_REFRESH_INTERVAL}
 
 @app.get("/api/matches")
 async def matches(date_from: Optional[str]=None, date_to: Optional[str]=None):
@@ -1112,6 +1121,9 @@ async def refresh(x_admin_token=None):
         today, day_start, day_end=day_bounds(now)
         data=await combined_schedule(today,day_start,day_end)
         fixtures=[m for m in data['matches'] if m.get('status') in ('TIMED','SCHEDULED') and utc(m.get('utcDate')) and utc(m['utcDate'])>now]
+        status_counts=defaultdict(int)
+        for m in data['matches']:
+            status_counts[str(m.get('status') or 'NECUNOSCUT')]+=1
         groups=defaultdict(list)
         for m in fixtures:
             comp=m.get('competition') or {}; code=comp.get('code') or comp.get('id')
@@ -1179,14 +1191,15 @@ async def refresh(x_admin_token=None):
                     if msg not in errors: errors.append(msg)
                     logger.exception('Refresh match %s',m.get('id'))
         stamp=datetime.now(timezone.utc).isoformat()
-        details={"fixtures":len(fixtures),"new_predictions":updated,"skipped_matches":skipped,
+        details={"fixtures":len(fixtures),"schedule_total":len(data["matches"]),"schedule_statuses":dict(status_counts),
+                 "source_counts":data.get("source_counts",{}),"new_predictions":updated,"skipped_matches":skipped,
                  "competition_errors":errors,"below_threshold_matches":below_threshold,
                  "mixed_history_matches":mixed_matches,"rejection_reasons":dict(rejection_counts),"already_published_matches":already_published,"sources":data["sources"],
                  "min_probability":MIN_PROBABILITY,"min_stress_probability":MIN_STRESS_PROBABILITY,"min_team_matches":MIN_TEAM_MATCHES,
                  "model":MODEL_VERSION,"local_date":today.isoformat()}
         with db() as con:
             con.execute("INSERT INTO refresh_log(refreshed_at,status,details) VALUES(?,?,?)",
-                        (stamp,"PARTIAL" if skipped or errors else "OK",json.dumps(details)))
+                        (stamp,"PARTIAL" if skipped or errors else "EMPTY" if not fixtures else "OK",json.dumps(details)))
         try:
             publish_daily_ticket()
         except Exception:
@@ -1226,24 +1239,30 @@ async def run_manual_refresh():
 
 def claim_public_refresh(now=None):
     # Limită globală persistentă, inclusiv după restart; rezervare atomică.
+    # O rezervare din 6.1.3 mai lungă decât limita nouă este înlocuită.
     now = int(datetime.now(timezone.utc).timestamp()) if now is None else int(now)
     with db() as con:
         cur = con.execute("""INSERT INTO public_refresh_limit(id,next_allowed) VALUES(1,?)
             ON CONFLICT(id) DO UPDATE SET next_allowed=excluded.next_allowed
-            WHERE public_refresh_limit.next_allowed<=?""", (now+PUBLIC_REFRESH_INTERVAL, now))
+            WHERE public_refresh_limit.next_allowed<=? OR public_refresh_limit.next_allowed>?""", (now+PUBLIC_REFRESH_INTERVAL, now, now+PUBLIC_REFRESH_INTERVAL))
         if cur.rowcount == 1:
             return 0
         row = con.execute("SELECT next_allowed FROM public_refresh_limit WHERE id=1").fetchone()
         return max(1, row['next_allowed']-now)
 
 @app.post('/api/refresh/start')
-async def start_manual_refresh():
+async def start_manual_refresh(x_admin_token: Optional[str]=Header(default=None)):
     global manual_refresh_task, manual_refresh_result
     if not (FD_TOKEN or AF_TOKEN):
         raise HTTPException(503,'Configurează cel puțin un furnizor de date.')
     if refresh_lock.locked() or (manual_refresh_task and not manual_refresh_task.done()):
         return {'running':True}
-    retry_after=claim_public_refresh()
+    # Administratorul poate recalcula imediat, fără a elimina protecția publică.
+    if x_admin_token is not None:
+        require_admin(x_admin_token)
+        retry_after=0
+    else:
+        retry_after=claim_public_refresh()
     if retry_after:
         return {'running':False,'cached':True,'retry_after':retry_after}
     manual_refresh_result=None
@@ -1257,7 +1276,7 @@ def manual_refresh_status():
     # Dacă a rulat actualizarea automată, arătăm ultimul rezultat din ziua curentă.
     last=latest_refresh()
     if last:
-        return {'running':False,'result':{'ok':last['status']!='ERROR',**last['details'],'updated_at':last['updated_at']}}
+        return {'running':False,'result':{'ok':last['status']!='ERROR',**last['details'],'status':last['status'],'updated_at':last['updated_at']}}
     return {'running':False,'result':None}
 
 @app.get("/api/predictions")
@@ -1522,7 +1541,8 @@ def refresh_due(today, now=None):
     if not stamp: return True
     # Retry failures/partial data; recheck an empty or completed schedule periodically
     # for newly listed fixtures. Published forecasts are immutable.
-    interval=AUTO_RETRY_SECONDS if last['status']!='OK' else AUTO_RECHECK_SECONDS
+    interval=(EMPTY_REFRESH_INTERVAL if last['status']=='EMPTY' or (last['status']=='OK' and last['details'].get('fixtures')==0)
+              else AUTO_RETRY_SECONDS if last['status']!='OK' else AUTO_RECHECK_SECONDS)
     return (now-stamp).total_seconds()>=interval
 
 

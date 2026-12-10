@@ -1,3 +1,15 @@
+# Actualizare 6.1.4 — butonul Actualizează
+
+1. Salvează arhiva de la https://pronosticuri-alin.onrender.com/api/archive/export înainte de deploy. Nu modifica `DATABASE_URL`, cheile API sau serviciul Render.
+2. În GitHub, înlocuiește `app.py`, `static/index.html`, `static/sw.js`. Opțional, înlocuiește și README.md, ACTUALIZARE.md și testele. Fă commit.
+3. În Render, lasă Auto-Deploy Off și alege Manual Deploy → Deploy latest commit. Verifică `version: 6.1.4` și numărul pronosticurilor la https://pronosticuri-alin.onrender.com/api/health. Reîncarcă pagina cu Ctrl+F5.
+4. Apasă Actualizează. Limita publică este de 5 minute, nu o oră. Dacă ai deja `ADMIN_TOKEN` configurat, poți folosi Recalculare administrator. Nu publica tokenul în GitHub sau în capturi.
+5. Dacă numărul de meciuri rămâne zero, verifică https://pronosticuri-alin.onrender.com/api/matches și https://pronosticuri-alin.onrender.com/api/refresh/status. Câmpurile `source_counts`, `schedule_total`, `schedule_statuses`, `fixtures` și `competition_errors` indică ce a returnat furnizorul și ce a fost analizabil. PitchAPI nu generează automat pronosticuri în acest model. API-Football este dezactivat implicit; nu-l activa dacă abonamentul/cheia nu sunt funcționale.
+
+Testare locală: 21 teste Python și test de interfață Chromium, cu SQLite temporar și furnizori simulați. Serverul Render, cheile reale și PostgreSQL live nu au putut fi verificate. Modelul și datele istorice nu sunt modificate. Niciun pronostic nu este creat fără date eligibile.
+
+---
+
 # Actualizare 6.1.3 — Pronosticuri, biletul zilei și istoric
 
 ## 1. Salvează istoricul ÎNAINTE de deploy
