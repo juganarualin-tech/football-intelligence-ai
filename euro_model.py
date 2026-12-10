@@ -2,7 +2,7 @@
 import json, re
 from datetime import datetime, timedelta, timezone
 
-VERSION='EURO-1.0'
+VERSION='EURO-1.1'
 MIN_TEAM=4
 
 
@@ -39,9 +39,10 @@ def historical(a, raw, now):
 async def generate(a, fixtures, today, now):
     existing={r['match_id'] for r in rows(a,today)}
     upcoming=[m for m in fixtures if m['id'] not in existing and m.get('status')=='TIMED' and a.utc(m.get('utcDate')) and a.utc(m['utcDate'])>now]
-    result={'new':0,'pending_fixtures':len(upcoming),'already_saved':len(existing),'insufficient':0,'notices':[]}
+    result={'new':0,'pending_fixtures':len(upcoming),'already_saved':len(existing),'insufficient':0,'notices':[],'reasons':{},'pool_size':None,'low_sample':0,'baseline':0,'model_version':VERSION}
     eligible=[m for m in upcoming if valid(m.get('pitch_league_id'),'l') and all(valid((m.get(side+'Team') or {}).get('id'),'t') for side in ('home','away'))]
     result['insufficient']=len(upcoming)-len(eligible)
+    result['reasons']={m['id']:'Identificatori de echipă sau competiție lipsă din API.' for m in upcoming if m not in eligible}
     if not eligible or not a.pitch.KEY: return result
     leagues={m['pitch_league_id'] for m in eligible}
     try:
@@ -61,17 +62,34 @@ async def generate(a, fixtures, today, now):
                 raw.extend(items)
             except Exception:
                 result['notices'].append(f'Istoric PitchAPI indisponibil: {lid}, {year}/{year+1}.')
+        # Provider default season can remain available even if explicit season filters fail.
+        if not any(isinstance(r,dict) and (r.get('league') or {}).get('id')==lid for r in raw):
+            try:
+                data=await a.pitch.get('/leagues/'+lid+'/matches',{'status':'played'},ttl=1800)
+                items=a.pitch.rows(data,'matches')
+                if isinstance(items,list): raw.extend(items)
+            except Exception:
+                result['notices'].append(f'Istoric implicit PitchAPI indisponibil: {lid}.')
     games=historical(a,raw,now); fit=a.fit_strengths(games)
+    result['pool_size']=len(games)
     for m in eligible:
         h=m['homeTeam']['id']; v=m['awayTeam']['id']; kickoff=a.utc(m['utcDate'])
         hn=len(a.team_form(games,h)[0]); vn=len(a.team_form(games,v)[0])
-        if not fit or min(hn,vn)<MIN_TEAM or h not in fit[2] or v not in fit[2]:
-            result['insufficient']+=1; continue
+        if not fit:
+            result['insufficient']+=1
+            result['reasons'][m['id']]=f'Numai {len(games)} rezultate europene valide; sunt necesare minimum 25.'
+            continue
+        # Regularized neutral strength for unseen teams; never claim it is team-specific evidence.
+        quality='BASELINE' if min(hn,vn)==0 else 'LOW' if min(hn,vn)<MIN_TEAM else 'STANDARD'
+        if quality=='BASELINE': result['baseline']+=1
+        elif quality=='LOW': result['low_sample']+=1
         rates,rho,_=fit; lh,la=rates(h,v); scores=a.score_distribution(lh,la,rho); probs=a.probabilities(scores)
         outcome=max(('1','X','2'),key=lambda k:probs[k]); mode=max(scores,key=scores.get)
         stamp=datetime.now(timezone.utc)
-        if stamp>=kickoff: continue
-        payload={'match_id':m['id'],'kickoff':kickoff.isoformat(),'home_team':m['homeTeam']['name'],'away_team':m['awayTeam']['name'],'competition':m['competition']['name'],'model_version':VERSION,'source_updated':stamp.isoformat(),'created_at':stamp.isoformat(),'market':'1X2 (experimental, scor furnizor)','selection':outcome,'probability':probs[outcome],'probabilities':probs,'expected_goals':[lh,la],'score_mode':list(mode),'sample':[hn,vn],'pool_size':len(games)}
+        if stamp>=kickoff:
+            result['reasons'][m['id']]='Meciul a început în timpul calculului; nu se publică retroactiv.'
+            continue
+        payload={'match_id':m['id'],'kickoff':kickoff.isoformat(),'home_team':m['homeTeam']['name'],'away_team':m['awayTeam']['name'],'competition':m['competition']['name'],'model_version':VERSION,'source_updated':stamp.isoformat(),'created_at':stamp.isoformat(),'market':'1X2 (experimental, scor furnizor)','selection':outcome,'probability':probs[outcome],'probabilities':probs,'expected_goals':[lh,la],'score_mode':list(mode),'sample':[hn,vn],'pool_size':len(games),'data_quality':quality}
         with a.db() as c:
             result['new']+=c.execute('INSERT INTO euro_predictions(match_id,local_date,kickoff,created_at,payload) VALUES(?,?,?,?,?) ON CONFLICT(match_id) DO NOTHING',(m['id'],today.isoformat(),kickoff.isoformat(),stamp.isoformat(),json.dumps(payload,ensure_ascii=False))).rowcount
     return result

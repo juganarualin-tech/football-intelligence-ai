@@ -24,7 +24,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.1.7"
+APP_VERSION = "6.1.8"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 2
@@ -676,8 +676,8 @@ def fit_strengths(games):
         attack = {t: 0.5*attack[t]+0.5*an[t]/ad[t] for t in teams}
         defence = {t: 0.5*defence[t]+0.5*dn[t]/dd[t] for t in teams}
     def rates(h, a):
-        return (max(.15,min(4.5,base_h*attack[h]*defence[a])),
-                max(.15,min(4.5,base_a*attack[a]*defence[h])))
+        return (max(.15,min(4.5,base_h*attack.get(h,1.0)*defence.get(a,1.0))),
+                max(.15,min(4.5,base_a*attack.get(a,1.0)*defence.get(h,1.0))))
     # Estimare regularizată a corecției Dixon–Coles pe scoruri observate.
     # Nu este o validare out-of-sample; parametrul rămâne deliberat conservator.
     observations = [(hg, ag, *rates(h,a), wt) for _,h,a,hg,ag,wt in games
@@ -864,7 +864,9 @@ def health():
 @app.get("/api/euro/predictions")
 def euro_predictions(day: Optional[date]=None):
     selected=day or day_bounds()[0]
-    return {"day":selected.isoformat(),"predictions":euro_model.rows(sys.modules[__name__],selected),"model_version":euro_model.VERSION}
+    last=latest_refresh(selected)
+    detail=(last or {}).get('details',{}).get('euro',{})
+    return {"day":selected.isoformat(),"predictions":euro_model.rows(sys.modules[__name__],selected),"model_version":euro_model.VERSION,"running":refresh_lock.locked(),"diagnostics":detail}
 
 @app.get("/api/matches")
 async def matches(date_from: Optional[str]=None, date_to: Optional[str]=None):
@@ -1268,6 +1270,16 @@ async def refresh(x_admin_token=None):
             if code: groups[code].append(m)
         updated=0; errors=list(data['notices']); below_threshold=0; mixed_matches=0
         skipped=len(fixtures)-sum(map(len,groups.values())); rejection_counts=defaultdict(int); already_published=0
+        euro={'new':0,'insufficient':0,'notices':[]}
+        try:
+            pitch_matches=remembered_pitch_matches(today)
+            euro_model.settle(sys.modules[__name__],pitch_matches)
+            euro=await euro_model.generate(sys.modules[__name__],pitch_matches,today,datetime.now(timezone.utc))
+            errors.extend(euro['notices'])
+        except Exception:
+            logger.exception('European forecasts')
+            errors.append('Pronosticuri europene: calcul indisponibil.')
+            euro['notices'].append('Calcul indisponibil; verifică logurile Render.')
         for code, matches in groups.items():
             # Cups/national fixtures cannot qualify under 4.4.0; analysis remains available on demand.
             if all(str((m.get('competition') or {}).get('type') or '').casefold() not in ('league','league competition') for m in matches):
@@ -1328,22 +1340,13 @@ async def refresh(x_admin_token=None):
                     msg=str(code)+': eroare la analiza unui meci'
                     if msg not in errors: errors.append(msg)
                     logger.exception('Refresh match %s',m.get('id'))
-        euro={'new':0,'insufficient':0,'notices':[]}
-        try:
-            pitch_matches=remembered_pitch_matches(today)
-            euro_model.settle(sys.modules[__name__],pitch_matches)
-            euro=await euro_model.generate(sys.modules[__name__],pitch_matches,today,datetime.now(timezone.utc))
-            errors.extend(euro['notices'])
-        except Exception:
-            logger.exception('European forecasts')
-            errors.append('Pronosticuri europene: calcul indisponibil.')
         stamp=datetime.now(timezone.utc).isoformat()
         details={"euro":euro,"settled":settled,"fixtures":len(fixtures),"schedule_total":len(data["matches"])+len(context),"context_only_matches":len(context),"schedule_statuses":dict(status_counts),
                  "source_counts":data.get("source_counts",{}),"new_predictions":updated,"skipped_matches":skipped,
                  "competition_errors":errors,"below_threshold_matches":below_threshold,
                  "mixed_history_matches":mixed_matches,"rejection_reasons":dict(rejection_counts),"already_published_matches":already_published,"sources":data["sources"],
                  "min_probability":MIN_PROBABILITY,"min_stress_probability":MIN_STRESS_PROBABILITY,"min_team_matches":MIN_TEAM_MATCHES,
-                 "model":MODEL_VERSION,"local_date":today.isoformat()}
+                 "model":MODEL_VERSION,"app_version":APP_VERSION,"local_date":today.isoformat()}
         with db() as con:
             con.execute("INSERT INTO refresh_log(refreshed_at,status,details) VALUES(?,?,?)",
                         (stamp,"PARTIAL" if skipped or errors or euro.get("insufficient") else "EMPTY" if not fixtures and not euro.get("new") and not euro.get("already_saved") else "OK",json.dumps(details)))
@@ -1636,6 +1639,10 @@ async def history_results(day: Optional[date]=None, saved_only: bool=False):
         results.append({'match_id':m['id'],'kickoff':m['utcDate'],'home_team':m['homeTeam']['name'],
             'away_team':m['awayTeam']['name'],'competition':m['competition']['name'],'status':m['status'],
             'final_score':final,'regulation_score':None,'duration':None,'predictions':[euro_rows[m['id']]] if m['id'] in euro_rows else [],'source':'PitchAPI'})
+    seen_euro={m['id'] for m in all_pitch}
+    for mid,p in euro_rows.items():
+        if mid not in seen_euro:
+            results.append({**{k:p[k] for k in ('match_id','kickoff','home_team','away_team','competition')},'status':'FINISHED' if p.get('actual_result') else 'UNKNOWN','final_score':p.get('actual_result'),'regulation_score':None,'duration':None,'predictions':[p],'source':'Istoric PitchAPI salvat'})
     results.sort(key=lambda x:(x.get("kickoff") or "",str(x["match_id"])))
     return {"day":selected.isoformat(),"matches":results,"sources":sources,"notices":notices,"storage":"postgresql" if DATABASE_URL else "sqlite","updated_at":datetime.now(timezone.utc).isoformat()}
 
@@ -1714,6 +1721,7 @@ def refresh_due(today, now=None):
     now=now or datetime.now(timezone.utc)
     last=latest_refresh(today)
     if not last: return True
+    if pitch.KEY and last['details'].get('app_version') != APP_VERSION and last['status'] != 'ERROR': return True
     stamp=utc(last['updated_at'])
     if not stamp: return True
     # Retry failures/partial data; recheck an empty or completed schedule periodically
@@ -2254,10 +2262,24 @@ def saved_archive(offset:int=0, limit:int=100, status:Optional[str]=None, q:str=
         conditions.append("(LOWER(home_team) LIKE LOWER(?) OR LOWER(away_team) LIKE LOWER(?) OR LOWER(COALESCE(competition,'')) LIKE LOWER(?))")
         term='%'+q.strip()+'%'; params+=(term,term,term)
     where=' WHERE '+' AND '.join(conditions) if conditions else ''
+    # JSON payloads stay immutable; only project search fields for SQL pagination.
+    def field(name):
+        return "(CAST(payload AS jsonb)->>'"+name+"')" if DATABASE_URL else "json_extract(payload,'$."+name+"')"
+    union="SELECT 'regular' kind, CAST(id AS TEXT) archive_id, kickoff, status, home_team, away_team, competition FROM predictions UNION ALL SELECT 'euro', match_id, kickoff, status, "+', '.join(field(n) for n in ('home_team','away_team','competition'))+" FROM euro_predictions"
     with db() as con:
-        count=con.execute('SELECT COUNT(*) n FROM predictions'+where,params).fetchone()['n']
-        rows=[dict(r) for r in con.execute('SELECT * FROM predictions'+where+' ORDER BY kickoff DESC,id DESC LIMIT ? OFFSET ?',params+(limit,offset))]
-    return {'total':count,'offset':offset,'limit':limit,'predictions':rows}
+        count=con.execute('SELECT COUNT(*) n FROM ('+union+') archive'+where,params).fetchone()['n']
+        keys=con.execute('SELECT kind,archive_id FROM ('+union+') archive'+where+' ORDER BY kickoff DESC,kind,archive_id DESC LIMIT ? OFFSET ?',params+(limit,offset)).fetchall()
+        rows=[]
+        for kind in ('regular','euro'):
+            ids=[r['archive_id'] for r in keys if r['kind']==kind]
+            if not ids: continue
+            table,col=('predictions','id') if kind=='regular' else ('euro_predictions','match_id')
+            args=[int(x) for x in ids] if kind=='regular' else ids
+            fetched=con.execute('SELECT * FROM '+table+' WHERE '+col+' IN ('+','.join('?' for _ in args)+')',args).fetchall()
+            lookup={str(r[col]):dict(r) if kind=='regular' else {**json.loads(r['payload']),'status':r['status'],'actual_result':r['actual_result']} for r in fetched}
+            rows.extend((kind,key,value) for key,value in lookup.items())
+    lookup={(kind,key):value for kind,key,value in rows}
+    return {'total':count,'offset':offset,'limit':limit,'predictions':[lookup[(r['kind'],r['archive_id'])] for r in keys]}
 
 @app.get('/api/archive/export')
 def export_archive():

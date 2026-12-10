@@ -1,3 +1,16 @@
+# Actualizare 6.1.8 — afișare pronosticuri europene și arhivă comună
+
+Înlocuiește fișierele din repository-ul existent cu cele din arhivă (inclusiv `app.py`, `euro_model.py`, `static/index.html`, `static/sw.js`). Păstrează `DATABASE_URL`, `PITCHAPI_KEY` și celelalte variabile Render. Exportă istoricul înainte de deploy. Render → Manual Deploy → Deploy latest commit. După instalare, Ctrl+F5 și Actualizează înainte de start.
+
+- Calculele europene se execută înaintea analizelor modelului selectiv. Interfața afișează estimările europene înaintea secțiunii 4.4.0, sub fiecare meci PitchAPI și pe parcursul actualizării. Afișează numărul estimărilor europene separat în starea conexiunii.
+- EURO-1.1 folosește un model Poisson regularizat cu Dixon–Coles, bazat pe minimum 25 rezultate europene reale anterioare calculului. Cu sub 4 rezultate la una dintre echipe, estimarea este etichetată cu încredere redusă. Dacă o echipă nu are niciun rezultat, forța ei este neutră (referință statistică; nu informație specifică acelei echipe). Se afișează eșantionul pe echipe. Nu sunt estimări calibrate și nu există garanții. Când nu există 25 de rezultate valide, identificatori valizi sau meciul a început, nu se publică un pronostic inventat sau retroactiv. Motivele sunt afișate când sunt disponibile. Se încearcă sezonul implicit dacă istoricul explicit nu întoarce datele competiției.
+- Estimările vechi EURO-1.0 rămân intacte, fără recalculare sau duplicate. Arhiva completă include ambele familii de modele, cu căutare, filtrare și paginare. Istoricul pe zile păstrează și pronosticurile europene dacă lipsește snapshot-ul meciului. Biletul zilei și statisticile modelului selectiv 4.4.0 rămân separate, cu criteriile existente. Nicio ștergere de date.
+- Testare: 15 teste Python (SQLite, surse simulate), verificare sintactică JavaScript și test Chromium. Un test simulează 36 de meciuri cu date parțiale, verifică 36 estimări salvate și lipsa duplicatelor. Nu este o confirmare a celor 36 de meciuri reale: cheile, răspunsurile PitchAPI live și PostgreSQL live nu sunt disponibile pentru test. PostgreSQL este necesar pentru persistență pe Render Free; păstrează aceeași conexiune.
+
+Diagnostic: `/api/euro/predictions` returnează estimările, `running` și `diagnostics` (motive, număr rezultate istorice și eventuale probleme surse). `/api/health` indică `saved_euro_predictions`. Datele API nu sunt chei secrete. Nu publica parolele sau tokenurile.
+
+---
+
 # Actualizare 6.1.7 — pronosticuri pentru cupele europene
 
 Instalează toate fișierele din această versiune, inclusiv noul `euro_model.py`, în repository-ul existent. Păstrează `PITCHAPI_KEY` și `DATABASE_URL` din Render. Înainte de deploy, descarcă exportul istoricului dacă există date. Render → Manual Deploy → Deploy latest commit. După instalare, reîncarcă pagina (Ctrl+F5), apoi apasă Actualizează înaintea începerii meciurilor.
