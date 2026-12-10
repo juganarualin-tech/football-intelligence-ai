@@ -74,7 +74,11 @@ async def section(mid,part):
 def rows(data,key):
     return data if isinstance(data,list) else data.get(key,[]) if isinstance(data,dict) else []
 
-async def fixtures(day): return rows(await get('/date/'+day.isoformat(),{'status':'all'},300),'matches')
+async def fixtures(day):
+    data=await get('/date/'+day.isoformat(),{'status':'all'},300)
+    result=data if isinstance(data,list) else data.get('matches') if isinstance(data,dict) else None
+    if not isinstance(result,list): raise HTTPException(502,'Format program PitchAPI nevalid.')
+    return result
 
 # Explicit aliases only: never match by arbitrary substring or fuzzy similarity.
 TEAM_ALIASES = (

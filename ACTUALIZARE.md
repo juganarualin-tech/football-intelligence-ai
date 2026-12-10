@@ -1,3 +1,15 @@
+# Actualizare 6.1.6 — program UEFA
+
+1. Salvează istoricul existent (export/backup), nu modifica `DATABASE_URL` și nu șterge baza. SQLite pe Render Free este efemeră.
+2. Obține o cheie gratuită de pe https://pitchapi.dev/ . În Render → serviciul existent → Environment adaugă `PITCHAPI_KEY` cu valoarea cheii tale. Nu publica cheia în GitHub. Păstrează `FOOTBALL_DATA_TOKEN` existent.
+3. Înlocuiește fișierele proiectului cu cele din ZIP, fă commit și în Render alege Manual Deploy → Deploy latest commit. Verifică `/api/health`: `version` = `6.1.6`, `pitchapi_configured` = `true`.
+4. Reîncarcă pagina (Ctrl+F5), apasă Actualizează și consultă „Meciurile zilei, inclusiv fără pronostic”. În „Istoric și Rezultate” selectează ziua dorită. Scorurile se salvează când sursa le furnizează. Verifică avertismentele despre acoperire și cheie.
+5. Meciurile PitchAPI se salvează în `saved_pitch_matches` și sunt incluse în backupul logic. Modelul existent exclude cupele; această versiune nu promite pronosticuri pentru ele. Pentru competițiile acoperite de sursa principală, păstrăm prioritatea acesteia la nivel de competiție, evitând dublurile. Datele PitchAPI sunt pentru program și context, nu pentru integrare de pariuri.
+
+Testat local: 11 teste SQLite, JavaScript și Chromium cu răspunsuri simulate. Nu a fost posibilă verificarea contului Render, a cheii PitchAPI sau a bazei live.
+
+---
+
 # Actualizare 6.1.5 — afișare după Actualizează și păstrarea istoricului
 
 1. Înainte de deploy, deschide `/api/health` pe serviciul Render existent și notează `db`, `saved_predictions`, `saved_tickets`. Descarcă `/api/archive/export` și verifică exportul. Pentru PostgreSQL fă și backup complet al bazei existente. Nu publica backupul sau cheile pe GitHub.

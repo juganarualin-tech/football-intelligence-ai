@@ -1,4 +1,11 @@
-# Football Intelligence AI 6.1.5
+# Football Intelligence AI 6.1.6
+
+## Corecție 6.1.6 — Meciuri UEFA și diagnostic surse
+
+- Cu `PITCHAPI_KEY` configurat, programul afișează suplimentar Champions League, Europa League și Conference League, inclusiv pe pagina Pronosticuri; datele UTC sunt filtrate după ziua României. Pentru evitarea dublurilor, dacă furnizorul principal întoarce o competiție în acea zi, acesta are prioritate pentru întreaga competiție (nu garantează completarea unei liste parțiale).
+- Meciurile PitchAPI și scorurile se păstrează în `saved_pitch_matches`, separat de pronosticuri și de ID-urile altor furnizori. Modelul 4.4.0 nu se schimbă: cupele rămân excluse din pronosticurile automate. Nu se inventează pronosticuri sau scoruri.
+- Dacă doar football-data.org este configurat, se afișează avertismentul de acoperire; planul său gratuit nu include EL/ECL. PitchAPI declară acoperirea celor trei competiții pe planul gratuit, cu acces la sezonul curent și precedent. Este necesară cheia utilizatorului și respectarea termenilor furnizorului; datele PitchAPI sunt doar program și context statistic, nu feed de pariuri.
+- 11 teste Python SQLite cu surse simulate și test Chromium trecute. Nu s-au verificat cheile reale, completitudinea programului live sau PostgreSQL live.
 
 ## Corecție 6.1.5 — Actualizează și istoric persistent
 
