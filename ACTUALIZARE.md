@@ -1,3 +1,17 @@
+# Actualizare 6.1.7 — pronosticuri pentru cupele europene
+
+Instalează toate fișierele din această versiune, inclusiv noul `euro_model.py`, în repository-ul existent. Păstrează `PITCHAPI_KEY` și `DATABASE_URL` din Render. Înainte de deploy, descarcă exportul istoricului dacă există date. Render → Manual Deploy → Deploy latest commit. După instalare, reîncarcă pagina (Ctrl+F5), apoi apasă Actualizează înaintea începerii meciurilor.
+
+## EURO-1.0
+
+Secțiune nouă pe pagina Pronosticuri, plus estimarea pe cardul meciului PitchAPI. Folosește rezultatele cupelor UEFA Champions League, Europa League și Conference League, sezonul curent și precedent, din endpointul PitchAPI `/leagues/{id}/matches`. Utilizează ID-uri furnizor, deduplicare și numai rezultate finalizate anterioare calculului. Model Poisson regularizat cu ajustare Dixon–Coles, minimum 4 rezultate per echipă și minimum 25 rezultate în total. Estimările 1X2, goluri și ambele marchează sunt experimentale, fără calibrare validată; scorul modal nu este o certitudine. Nu se aplică filtrul de 85%, nu se introduc în biletul selectiv și nu se schimbă modelul 4.4.0. Echipele fără istoric suficient nu primesc estimări inventate. Estimările sunt imutabile după publicare și nu sunt create după start.
+
+Istoricul se salvează în tabela separată `euro_predictions` (migrare aditivă, fără ștergerea istoricului vechi). Istoric și Rezultate afișează selecțiile europene și evaluarea 1X2 după scorul final PitchAPI, care poate include prelungiri; nu se compară cu pronosticurile la 90 de minute ale modelului selectiv. Exportul JSON și backup-ul includ noile estimări. Arhiva și statisticile modelului selectiv rămân separate. PostgreSQL este necesar pentru persistență pe Render Free; nu schimba conexiunea existentă.
+
+Documentație furnizor: https://pitchapi.dev/docs/leagues și https://pitchapi.dev/docs/schedule . Planul gratuit acoperă sezonul curent și cel anterior conform documentației consultate. Teste locale: 13 teste Python, verificare sintactică JavaScript și test Chromium cu API simulat. Nu sunt confirmate datele live sau numărul estimărilor pentru cele 36 de meciuri de pe serverul utilizatorului.
+
+---
+
 # Actualizare 6.1.6 — program UEFA
 
 1. Salvează istoricul existent (export/backup), nu modifica `DATABASE_URL` și nu șterge baza. SQLite pe Render Free este efemeră.

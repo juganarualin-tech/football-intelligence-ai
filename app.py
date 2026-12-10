@@ -1,4 +1,4 @@
-import os, json, math, sqlite3
+import os, json, math, sqlite3, sys
 import hashlib, csv, io
 import asyncio, logging, random
 import re, unicodedata
@@ -15,6 +15,7 @@ from typing import Optional
 import httpx
 import feedparser
 import pitch
+import euro_model
 from fastapi import FastAPI, HTTPException, Header
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -23,7 +24,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.1.6"
+APP_VERSION = "6.1.7"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 2
@@ -88,7 +89,7 @@ async def lifespan(app):
     init_db()
     # Recover tickets from already saved forecasts even when provider keys are absent.
     tasks = [asyncio.create_task(automatic_daily_refresh())]
-    if FD_TOKEN or AF_TOKEN:
+    if FD_TOKEN or AF_TOKEN or pitch.KEY:
         tasks.append(asyncio.create_task(automatic_settlement()))
     try:
         yield
@@ -191,6 +192,7 @@ def init_db():
             match_id TEXT PRIMARY KEY, local_date TEXT NOT NULL, updated_at TEXT NOT NULL,
             finished INTEGER NOT NULL, payload TEXT NOT NULL)""")
         con.execute("CREATE INDEX IF NOT EXISTS idx_saved_pitch_day ON saved_pitch_matches(local_date)")
+        euro_model.init(con)
 
 # Cache permanent și cotă API independentă de restartul Render.
 AF_DAILY_LIMIT = 95
@@ -448,7 +450,7 @@ def pitch_schedule_match(raw):
     h,a=raw.get('score_home'),raw.get('score_away')
     score={'home':h,'away':a} if all(type(x) is int and x>=0 for x in (h,a)) else {}
     return {'id':mid,'utcDate':kickoff.isoformat(),'status':state,'source':'PitchAPI',
-            'homeTeam':{'name':home['name']},'awayTeam':{'name':away['name']},
+            'homeTeam':{'name':home['name'],'id':home.get('id')},'awayTeam':{'name':away['name'],'id':away.get('id')},'pitch_league_id':league.get('id'),
             'competition':{'code':european_cup_code(league),'name':league.get('name'),'type':'CUP','area':{'name':'Europa'}},
             'score':{'fullTime':score},'context_only':True}
 
@@ -851,12 +853,18 @@ def health():
     with db() as con:
         counts=con.execute('SELECT COUNT(*) AS n FROM predictions').fetchone()['n']
         tickets=con.execute('SELECT COUNT(*) AS n FROM daily_tickets').fetchone()['n']
+        euro_count=con.execute('SELECT COUNT(*) AS n FROM euro_predictions').fetchone()['n']
     return {"ok":True,"version":APP_VERSION,"model_version":MODEL_VERSION,"football_data_configured":bool(FD_TOKEN), "api_football_configured":bool(AF_TOKEN), "pitchapi_configured":bool(pitch.KEY),
             "last_settlement":last_settlement,"settle_interval_seconds":SETTLE_INTERVAL,
-            "saved_predictions":counts,"saved_tickets":tickets,"db": "postgresql" if DATABASE_URL else "sqlite", "storage_note": "PostgreSQL configurat" if DATABASE_URL else "SQLite: pe Render Free istoricul se poate pierde.", "now":datetime.now(timezone.utc).isoformat(),
+            "saved_predictions":counts,"saved_euro_predictions":euro_count,"saved_tickets":tickets,"db": "postgresql" if DATABASE_URL else "sqlite", "storage_note": "PostgreSQL configurat" if DATABASE_URL else "SQLite: pe Render Free istoricul se poate pierde.", "now":datetime.now(timezone.utc).isoformat(),
             "local_date":day_bounds()[0].isoformat(), "refresh_in_progress":refresh_lock.locked(),
             "min_probability":MIN_PROBABILITY,"min_stress_probability":MIN_STRESS_PROBABILITY,"min_team_matches":MIN_TEAM_MATCHES,
             "admin_refresh_configured":bool(ADMIN_TOKEN),"public_refresh_interval_seconds":PUBLIC_REFRESH_INTERVAL}
+
+@app.get("/api/euro/predictions")
+def euro_predictions(day: Optional[date]=None):
+    selected=day or day_bounds()[0]
+    return {"day":selected.isoformat(),"predictions":euro_model.rows(sys.modules[__name__],selected),"model_version":euro_model.VERSION}
 
 @app.get("/api/matches")
 async def matches(date_from: Optional[str]=None, date_to: Optional[str]=None):
@@ -1320,8 +1328,17 @@ async def refresh(x_admin_token=None):
                     msg=str(code)+': eroare la analiza unui meci'
                     if msg not in errors: errors.append(msg)
                     logger.exception('Refresh match %s',m.get('id'))
+        euro={'new':0,'insufficient':0,'notices':[]}
+        try:
+            pitch_matches=remembered_pitch_matches(today)
+            euro_model.settle(sys.modules[__name__],pitch_matches)
+            euro=await euro_model.generate(sys.modules[__name__],pitch_matches,today,datetime.now(timezone.utc))
+            errors.extend(euro['notices'])
+        except Exception:
+            logger.exception('European forecasts')
+            errors.append('Pronosticuri europene: calcul indisponibil.')
         stamp=datetime.now(timezone.utc).isoformat()
-        details={"settled":settled,"fixtures":len(fixtures),"schedule_total":len(data["matches"])+len(context),"context_only_matches":len(context),"schedule_statuses":dict(status_counts),
+        details={"euro":euro,"settled":settled,"fixtures":len(fixtures),"schedule_total":len(data["matches"])+len(context),"context_only_matches":len(context),"schedule_statuses":dict(status_counts),
                  "source_counts":data.get("source_counts",{}),"new_predictions":updated,"skipped_matches":skipped,
                  "competition_errors":errors,"below_threshold_matches":below_threshold,
                  "mixed_history_matches":mixed_matches,"rejection_reasons":dict(rejection_counts),"already_published_matches":already_published,"sources":data["sources"],
@@ -1329,7 +1346,7 @@ async def refresh(x_admin_token=None):
                  "model":MODEL_VERSION,"local_date":today.isoformat()}
         with db() as con:
             con.execute("INSERT INTO refresh_log(refreshed_at,status,details) VALUES(?,?,?)",
-                        (stamp,"PARTIAL" if skipped or errors else "EMPTY" if not fixtures else "OK",json.dumps(details)))
+                        (stamp,"PARTIAL" if skipped or errors or euro.get("insufficient") else "EMPTY" if not fixtures and not euro.get("new") and not euro.get("already_saved") else "OK",json.dumps(details)))
         try:
             publish_daily_ticket()
         except Exception:
@@ -1609,12 +1626,16 @@ async def history_results(day: Optional[date]=None, saved_only: bool=False):
         if mid in seen: continue
         p=picks[0]; saved=next((x["actual_result"] for x in picks if x["actual_result"]),None)
         results.append({**{k:p[k] for k in ("match_id","kickoff","home_team","away_team","competition")},"status":"FINISHED" if saved else "UNKNOWN","final_score":None,"regulation_score":saved,"predictions":picks,"source":"Istoric salvat"})
-    for m in context:
+    all_pitch=remembered_pitch_matches(selected)
+    euro_model.settle(sys.modules[__name__],all_pitch)
+    euro_rows={p['match_id']:p for p in euro_model.rows(sys.modules[__name__],selected)}
+    for m in all_pitch:
+        if m not in context and m['id'] not in euro_rows: continue
         score=m['score']['fullTime']; final=None
         if m['status']=='FINISHED' and score: final=f"{score['home']}-{score['away']}"
         results.append({'match_id':m['id'],'kickoff':m['utcDate'],'home_team':m['homeTeam']['name'],
             'away_team':m['awayTeam']['name'],'competition':m['competition']['name'],'status':m['status'],
-            'final_score':final,'regulation_score':None,'duration':None,'predictions':[],'source':'PitchAPI'})
+            'final_score':final,'regulation_score':None,'duration':None,'predictions':[euro_rows[m['id']]] if m['id'] in euro_rows else [],'source':'PitchAPI'})
     results.sort(key=lambda x:(x.get("kickoff") or "",str(x["match_id"])))
     return {"day":selected.isoformat(),"matches":results,"sources":sources,"notices":notices,"storage":"postgresql" if DATABASE_URL else "sqlite","updated_at":datetime.now(timezone.utc).isoformat()}
 
@@ -1654,14 +1675,15 @@ async def settle_pending():
             if set(batch) - seen:
                 errors += 1
                 logger.warning("Settlement: API omitted match IDs: %s", sorted(set(batch)-seen))
+        euro_changed=await euro_model.settle_pending(sys.modules[__name__])
         last_settlement = datetime.now(timezone.utc).isoformat()
-        return {"ok": errors == 0, "settled": changed, "matches_checked": len(ids),
+        return {"euro_settled":euro_changed,"ok": errors == 0, "settled": changed, "matches_checked": len(ids),
                 "errors": errors, "checked_at": last_settlement}
 
 @app.post("/api/settle")
 async def settle(x_admin_token: Optional[str]=Header(default=None)):
     require_admin(x_admin_token)
-    if not (FD_TOKEN or AF_TOKEN):
+    if not (FD_TOKEN or AF_TOKEN or pitch.KEY):
         raise HTTPException(503, "Configurează o sursă de date.")
     return await settle_pending()
 
@@ -2243,7 +2265,8 @@ def export_archive():
     with db() as con:
         rows=[dict(r) for r in con.execute('SELECT * FROM predictions ORDER BY id')]
         tickets=ticket_views(con,con.execute('SELECT * FROM daily_tickets ORDER BY local_date').fetchall())
-    return JSONResponse({'format':'football-predictions-v1','exported_at':datetime.now(timezone.utc).isoformat(),'predictions':rows,'daily_tickets':tickets},headers={'Content-Disposition':'attachment; filename="istoric-pronosticuri.json"','Cache-Control':'no-store'})
+        euro=[{**json.loads(r['payload']),'status':r['status'],'actual_result':r['actual_result']} for r in con.execute('SELECT * FROM euro_predictions ORDER BY kickoff')]
+    return JSONResponse({'format':'football-predictions-v1','euro_predictions':euro,'exported_at':datetime.now(timezone.utc).isoformat(),'predictions':rows,'daily_tickets':tickets},headers={'Content-Disposition':'attachment; filename="istoric-pronosticuri.json"','Cache-Control':'no-store'})
 
 @app.get('/api/admin/backup')
 def admin_backup(x_admin_token:Optional[str]=Header(default=None)):
@@ -2252,7 +2275,7 @@ def admin_backup(x_admin_token:Optional[str]=Header(default=None)):
     with db() as con:
         if DATABASE_URL: con.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
         else: con.execute('BEGIN')
-        tables={name:[dict(r) for r in con.execute('SELECT * FROM '+name)] for name in ('predictions','prediction_revisions','refresh_log','match_analysis','match_analysis_extra','api_usage','pitch_team_links','daily_tickets','saved_matches','saved_pitch_matches')}
+        tables={name:[dict(r) for r in con.execute('SELECT * FROM '+name)] for name in ('predictions','prediction_revisions','refresh_log','match_analysis','match_analysis_extra','api_usage','pitch_team_links','daily_tickets','saved_matches','saved_pitch_matches','euro_predictions')}
     return JSONResponse({'format':'football-backup-v1','created_at':datetime.now(timezone.utc).isoformat(),'tables':tables},headers={'Content-Disposition':'attachment; filename="football-backup.json"','Cache-Control':'no-store'})
 
 
