@@ -24,7 +24,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.1.8"
+APP_VERSION = "6.1.9"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 2
@@ -46,7 +46,7 @@ MIN_VENUE_MATCHES = 6
 MAX_RECENCY_DAYS = 30
 MIN_TEAM_MATCHES = 14
 MIN_CALIBRATION_MATCHES = 100  # Prag orientativ de volum; nu dovedește calibrarea.
-MAX_PICKS = 1
+MAX_PICKS = 5
 HISTORY_DAYS = 150
 HALF_LIFE_DAYS = 55
 refresh_lock = asyncio.Lock()
@@ -783,15 +783,15 @@ def choose_picks(match, games, fit, weather_note="Meteo: indisponibilă", mixed=
         return reject('istoric recent insuficient')
     lh, la = rates(h,a)
     rl, ra = recent_fit[0](h,a)
-    probs = probabilities(score_distribution(lh,la,rho))
-    recent_probs = probabilities(score_distribution(rl,ra,recent_fit[1]))
+    probs = euro_model.extended_probabilities(sys.modules[__name__],score_distribution(lh,la,rho))
+    recent_probs = euro_model.extended_probabilities(sys.modules[__name__],score_distribution(rl,ra,recent_fit[1]))
     # Variații deliberate ale ratelor de goluri: ±15%, inclusiv scenarii adverse.
     # Minimul scenariilor NU este un interval statistic de încredere.
-    scenarios = [probabilities(score_distribution(lh*x,la*y,rho))
+    scenarios = [euro_model.extended_probabilities(sys.modules[__name__],score_distribution(lh*x,la*y,rho))
                  for x in (.85,1.,1.15) for y in (.85,1.,1.15)]
     markets = [("1X2",("1","2")),("Double chance",("1X","X2","12")),
-               ("Over/Under",("Over 1.5","Over 2.5","Under 2.5")),
-               ("BTTS",("BTTS Yes","BTTS No"))]
+               ("Over/Under",("Over 1.5","Over 2.5","Under 2.5","Under 3.5")),
+               ("BTTS",("BTTS Yes","BTTS No")), ("Home goals",("Home Over 0.5",)), ("Away goals",("Away Over 0.5",))]
     candidates = []
     for market, selections in markets:
         for selection in selections:
@@ -809,7 +809,12 @@ def choose_picks(match, games, fit, weather_note="Meteo: indisponibilă", mixed=
                                probability=round(nominal,4),confidence="HIGH",rationale=rationale)))
     if not candidates: return reject('probabilitate sub pragul selectiv')
     candidates.sort(key=lambda x:(x[0],x[1]),reverse=True)
-    return [x[2] for x in candidates[:MAX_PICKS]]
+    selected=[]; families=set()
+    for _,_,pick in candidates:
+        family=(pick['market'],pick['selection'].split()[0] if pick['market']=='Over/Under' else '')
+        if family in families: continue
+        families.add(family); selected.append(pick)
+    return sorted(selected,key=lambda p:-p['probability'])[:MAX_PICKS]
 
 
 async def weather_for_match(match):
@@ -1355,7 +1360,7 @@ async def refresh(x_admin_token=None):
         except Exception:
             logger.exception("Daily ticket publication failed")
         return {"ok":True,**details,"updated_at":stamp,
-                "note":"Maximum o selecție nouă per meci; 85% nominal, 80% în scenariile testate, minimum 14 meciuri per echipă. Pronosticurile publicate rămân neschimbate."}
+                "note":"Maximum cinci selecții noi per meci; 85% nominal, 80% în scenariile testate, minimum 14 meciuri per echipă. Pronosticurile publicate rămân neschimbate."}
 
 
 def require_admin(token):
@@ -1487,9 +1492,26 @@ def predictions(status: Optional[str]=None):
         for p in result: p['analysis_context']=snapshots.get(p['match_id'])
     return {"predictions":result, "local_date":today.isoformat(), "refresh":latest_refresh(today) if status=="TODAY" else None, "refresh_in_progress":refresh_lock.locked()}
 
+def european_ticket_candidates(con,day,now):
+    candidates=[]
+    for row in con.execute("SELECT * FROM euro_predictions WHERE local_date=? AND status='PENDING'",(day.isoformat(),)):
+        p=json.loads(row['payload']); kickoff=utc(row['kickoff']); stamp=utc(row['created_at'])
+        if not kickoff or not stamp or not stamp<=now<kickoff: continue
+        sample=p.get('sample') or [0,0]
+        for v in euro_model.options(sys.modules[__name__],p):
+            if prediction_won(v['market'],v['selection'],0,0) is None: continue
+            eligible=(p.get('data_quality')=='STANDARD' and len(sample)==2 and min(sample)>=8 and
+                      p.get('pool_size',0)>=100 and v['probability']>=MIN_PROBABILITY and
+                      v['scenario_min'] is not None and v['scenario_min']>=MIN_STRESS_PROBABILITY and
+                      (p.get('model_version')!='EURO-1.2' or p.get('recent_check') is True))
+            candidates.append({**{k:p[k] for k in ('match_id','kickoff','home_team','away_team','competition','model_version')},**v,
+                'id':'euro:'+p['match_id']+':'+v['selection'],'source':'PitchAPI','eligible':eligible})
+    return candidates
+
+
 def publish_daily_ticket(now=None):
     """Publish at most one immutable pre-match shortlist per Romanian day.
-    Only forecasts already published by the current selective model qualify.
+    Only forecasts already published before kickoff, with conservative eligibility, qualify.
     No retrospective tickets, no changes to predictions, no external API calls.
     """
     with db() as con:
@@ -1507,14 +1529,26 @@ def publish_daily_ticket(now=None):
             AND julianday(created_at)<julianday(kickoff) AND julianday(source_updated)<julianday(kickoff)
             ORDER BY probability DESC, julianday(kickoff), id""",
             (MODEL_VERSION, MIN_PROBABILITY, start.isoformat(), end.isoformat(), now.isoformat(), now.isoformat(), now.isoformat())).fetchall()
-        selections=[]; used=set()
+        candidates=[]
         for row in rows:
-            if row['match_id'] in used or prediction_won(row['market'], row['selection'], 0, 0) is None:
-                continue
-            used.add(row['match_id'])
-            selections.append({k:row[k] for k in ('id','match_id','kickoff','home_team','away_team','competition','market','selection','probability','model_version')})
+            if prediction_won(row['market'],row['selection'],0,0) is None: continue
+            candidate={k:row[k] for k in ('id','match_id','kickoff','home_team','away_team','competition','market','selection','probability','model_version')}
+            found=re.search(r'minim în scenariile testate (\d+(?:\.\d+)?)%',row['rationale'] or '')
+            candidate['scenario_min']=float(found.group(1))/100 if found else None
+            candidates.append(candidate)
+        for p in european_ticket_candidates(con,day,now):
+            if p['eligible']: candidates.append(p)
+        # Rank primarily by conservative scenario minimum, then by nominal estimate.
+        candidates.sort(key=lambda p:(-(p.get('scenario_min') or MIN_STRESS_PROBABILITY),-p['probability'],p['kickoff'],str(p['match_id'])))
+        selections=[]; used=set(); team_pairs=set()
+        for p in candidates:
+            pair=tuple(sorted(canonical_team(p[k]) for k in ('home_team','away_team')))
+            if p['match_id'] in used or (all(pair) and pair in team_pairs): continue
+            used.add(p['match_id']);team_pairs.add(pair)
+            selections.append(p)
             if len(selections)>=DAILY_TICKET_MAX: break
         if not selections: return False
+        selections.sort(key=lambda p:-p['probability'])
         # Publication time is recorded before kickoff; never recreate a previously issued ticket.
         stamp=fixed_now or datetime.now(timezone.utc)
         if day_bounds(stamp)[0]!=day or any(utc(p["kickoff"])<=stamp for p in selections): return False
@@ -1525,13 +1559,26 @@ def publish_daily_ticket(now=None):
 def ticket_views(con, rows):
     # Batch status lookup: avoid two database round trips per historical ticket.
     tickets=[{'local_date':r['local_date'],'created_at':r['created_at'],'selections':json.loads(r['selections'])} for r in rows]
-    ids=list({p['id'] for t in tickets for p in t['selections']})
+    ids=list({p['id'] for t in tickets for p in t['selections'] if p.get('source')!='PitchAPI'})
     results={}
     for i in range(0,len(ids),200):
         batch=ids[i:i+200]
         results.update({r['id']:r for r in con.execute('SELECT id,status,actual_result FROM predictions WHERE id IN ('+','.join('?' for _ in batch)+')',batch)})
+    euro_ids=list({p['match_id'] for t in tickets for p in t['selections'] if p.get('source')=='PitchAPI'})
+    euro_results={}
+    for i in range(0,len(euro_ids),200):
+        batch=euro_ids[i:i+200]
+        euro_results.update({r['match_id']:r for r in con.execute('SELECT match_id,status,actual_result FROM euro_predictions WHERE match_id IN ('+','.join('?' for _ in batch)+')',batch)})
     for t in tickets:
         for p in t['selections']:
+            if p.get('source')=='PitchAPI':
+                actual=euro_results.get(p['match_id']); p['status']='PENDING';p['actual_result']=actual['actual_result'] if actual else None
+                if actual and actual['status'] in ('WON','LOST') and actual['actual_result']:
+                    try:
+                        h,k=map(int,actual['actual_result'].split('-')); won=prediction_won(p['market'],p['selection'],h,k)
+                        if won is not None: p['status']='WON' if won else 'LOST'
+                    except (ValueError,TypeError): pass
+                continue
             actual=results.get(p['id'])
             p['status']=actual['status'] if actual and actual['status'] in ('WON','LOST','PENDING') else 'PENDING'
             p['actual_result']=actual['actual_result'] if actual else None
@@ -1549,8 +1596,14 @@ def daily_tickets(offset:int=0, limit:int=30):
         tickets=ticket_views(con,con.execute('SELECT * FROM daily_tickets WHERE local_date<=? ORDER BY local_date DESC',(today,)).fetchall())
         current=next((t for t in tickets if t['local_date']==today),None)
         rows=[t for t in tickets if t['local_date']<today]
+        ranked=sorted(european_ticket_candidates(con,date.fromisoformat(today),datetime.now(timezone.utc)),key=lambda p:-p['probability']) if not current else []
+        alternatives=[]; seen=set()
+        for p in ranked:
+            if p['match_id'] in seen: continue
+            seen.add(p['match_id']); alternatives.append(p)
+            if len(alternatives)>=DAILY_TICKET_MAX: break
     summary={k:sum(r['status']==k for r in rows+([current] if current else [])) for k in ('WON','LOST','PENDING')}
-    return {'local_date':today,'today':current,'history':rows[offset:offset+limit], 'total':len(rows),'offset':offset,'limit':limit,'summary':summary,'refresh_in_progress':refresh_lock.locked(),'refresh':latest_refresh()}
+    return {'local_date':today,'today':current,'alternatives':alternatives,'history':rows[offset:offset+limit], 'total':len(rows),'offset':offset,'limit':limit,'summary':summary,'refresh_in_progress':refresh_lock.locked(),'refresh':latest_refresh()}
 
 
 def prediction_won(market, selection, hg, ag):
@@ -1561,8 +1614,10 @@ def prediction_won(market, selection, hg, ag):
         return actual in selection
     if market == "Over/Under":
         rules = {"Over 1.5": hg + ag >= 2, "Over 2.5": hg + ag >= 3,
-                 "Under 2.5": hg + ag <= 2}
+                 "Under 2.5": hg + ag <= 2, "Under 3.5": hg + ag <= 3}
         return rules.get(selection)
+    if market == "Home goals" and selection == "Home Over 0.5": return hg>0
+    if market == "Away goals" and selection == "Away Over 0.5": return ag>0
     if market == "BTTS" and selection in ("BTTS Yes", "BTTS No"):
         return (hg > 0 and ag > 0) == (selection == "BTTS Yes")
     return None
@@ -1747,8 +1802,7 @@ async def automatic_daily_refresh():
     while True:
         try:
             if not refresh_lock.locked():
-                # Recover a missing ticket before any external network request.
-                await asyncio.to_thread(publish_daily_ticket)
+                # When a refresh is due, compare the whole available pool before publication.
                 if (FD_TOKEN or AF_TOKEN or pitch.KEY) and refresh_due(day_bounds()[0]):
                     try:
                         result=await refresh()
@@ -1758,6 +1812,8 @@ async def automatic_daily_refresh():
                         log_refresh_failure(exc)
                     finally:
                         await asyncio.to_thread(publish_daily_ticket)
+                else:
+                    await asyncio.to_thread(publish_daily_ticket)
         except Exception:
             logger.exception('Automatic refresh/ticket maintenance failed')
         await asyncio.sleep(60)
@@ -2276,7 +2332,7 @@ def saved_archive(offset:int=0, limit:int=100, status:Optional[str]=None, q:str=
             table,col=('predictions','id') if kind=='regular' else ('euro_predictions','match_id')
             args=[int(x) for x in ids] if kind=='regular' else ids
             fetched=con.execute('SELECT * FROM '+table+' WHERE '+col+' IN ('+','.join('?' for _ in args)+')',args).fetchall()
-            lookup={str(r[col]):dict(r) if kind=='regular' else {**json.loads(r['payload']),'status':r['status'],'actual_result':r['actual_result']} for r in fetched}
+            lookup={str(r[col]):dict(r) if kind=='regular' else euro_model.decorate(sys.modules[__name__],{**json.loads(r['payload']),'status':r['status'],'actual_result':r['actual_result']}) for r in fetched}
             rows.extend((kind,key,value) for key,value in lookup.items())
     lookup={(kind,key):value for kind,key,value in rows}
     return {'total':count,'offset':offset,'limit':limit,'predictions':[lookup[(r['kind'],r['archive_id'])] for r in keys]}
@@ -2323,8 +2379,9 @@ def selective_backtest(text):
                     won=prediction_won(pick['market'],pick['selection'],*regulation_score(m))
                     if won is not None: evaluated.append({**pick,'match_id':m['id'],'status':'WON' if won else 'LOST'})
         previous.extend(group)
-    return {**evaluation_summary(evaluated),'fixtures':len(matches),'not_selected':len(matches)-len(evaluated),
-            'coverage':round(len(evaluated)/len(matches),4) if matches else None,'calibration':calibration_summary(evaluated),
+    selected_matches=len({p['match_id'] for p in evaluated})
+    return {**evaluation_summary(evaluated),'fixtures':len(matches),'not_selected':len(matches)-selected_matches,
+            'coverage':round(selected_matches/len(matches),4) if matches else None,'calibration':calibration_summary(evaluated),
             'note':'Test cronologic 4.4.0, numai date din zilele anterioare; un singur sezon, fără loturi sau informații de la ora publicării. Fără selecții în perioada de încălzire. Nu dovedește performanța viitoare.'}
 
 

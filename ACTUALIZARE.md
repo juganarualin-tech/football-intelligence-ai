@@ -1,3 +1,24 @@
+# Actualizare 6.1.9 — clasament unic, până la 5 variante și biletul zilei
+
+## Instalare
+Înlocuiește toate fișierele din repository-ul folosit de serviciul Render `pronosticuri-alin` (în special `app.py`, `euro_model.py`, `static/index.html`, `static/sw.js`). Înainte de deploy, descarcă exportul arhivei `/api/archive/export`. Nu schimba `DATABASE_URL`, cheile API sau serviciul Render. Commit changes → Manual Deploy → Deploy latest commit → Ctrl+F5 → Actualizează înainte de start. Nu există migrări distructive sau date de test în arhivă.
+
+## Afișare
+- Un singur clasament al meciurilor, după probabilitatea celei mai bine cotate variante, în ordine descrescătoare. În interiorul fiecărui meci: maximum cinci variante, tot descrescător; distribuția 1X2 pe trei coloane este context, nu trei selecții suplimentare. Bare de probabilitate, scor modal, dimensiunea eșantionului, versiunea și scorul final. Filtrele de campionat, model, căutare și favorite funcționează și pentru Europa. Statistici PitchAPI rămâne disponibil.
+- EURO-1.2 adaugă șanse duble, peste 1,5 / 2,5, sub 2,5 / 3,5, BTTS da/nu și echipa marchează (acasă/deplasare), în funcție de probabilități. Prag de afișare 55% nominal; se păstrează o variantă per familie/direcție și maximum cinci, fără a umple artificial lista. Modelul selectiv 4.4.0 păstrează pragul de 85% nominal și 80% în scenariile testate, cu maximum cinci variante noi per meci, nu o obligație de a genera cinci. Parametrii modelului 4.4.0 rămân aceiași, dar politica de publicare are mai multe piețe; statisticile agregate includ selecții corelate din același meci.
+- Probabilitățile sunt calculate din distribuția Poisson regularizată + Dixon–Coles. EURO-1.2 păstrează estimarea nominală, adaugă scenarii adverse cu ratele golurilor ±15%, precum și o fereastră recentă de 180 zile (timp de înjumătățire 45 zile, minimum 4 rezultate recente per echipă) când datele permit. Minimul scenariilor nu este interval de încredere și nu demonstrează calibrare. Nicio promisiune de acuratețe sau câștig. Loturi/accidentări și cote nu sunt integrate ca predictori validați.
+- Estimările vechi nu sunt rescrise. Variantele istorice derivă din probabilitățile salvate, iar piețele marginale (sub 3,5 și echipă marchează) din ratele de goluri salvate, invariante la corecția Dixon–Coles; verificarea scenariilor vechi folosește și rho între -0,1 și +0,1. Aceste variante sunt detalii derivate, nu publicații retroactive distincte. Noile variante se salvează în payload înainte de start. În arhivă, evaluarea fiecărei variante se face după scorul final PitchAPI; în statistica primară rămâne selecția 1X2 originală. Nicio ștergere sau dublare de pronosticuri.
+
+## Biletul zilei
+- Include cel mult două meciuri distincte, din ambele modele. Doar meciuri viitoare, minimum 85% nominal și 80% în scenariile testate. Pentru Europa: minimum 100 rezultate în model și 8 per echipă, fără eșantion redus/referință neutră; pentru EURO-1.2 este obligatorie verificarea pe fereastra recentă. Pentru EURO-1.1 se poate verifica sensibilitatea ratelor originale, fără recalcularea pe date viitoare.
+- Clasare după minimul scenariilor și apoi după probabilitate; la afișare, probabilitate descrescătoare. Biletul publicat rămâne neschimbat, chiar dacă ulterior apar meciuri noi. Dacă nu există selecții eligibile, se afișează separat maximum două alternative europene, fără a le prezenta ca bilet publicat. Nu se calculează o probabilitate comună garantată. PitchAPI folosește scorul final furnizat, care poate include prelungiri, spre deosebire de evaluarea la 90 minute a modelului selectiv.
+- Evaluarea biletului folosește piața exactă aleasă (de exemplu sub 3,5 goluri), nu statusul selecției 1X2. Biletele vechi rămân neschimbate și se evaluează conform regulilor originale. Aceeași bază PostgreSQL păstrează istoricul.
+
+## Verificări
+19 teste Python (SQLite, date simulate), verificare JavaScript și test Chromium cu API simulat, inclusiv 36 estimări, maximum 5 variante, clasament, afișarea biletului, statut pe piață, protecția istoricului, redeschiderea DB și afișarea pe ecran mobil. Nu s-au verificat API-urile live, PostgreSQL live sau acuratețea statistică pe rezultate reale viitoare.
+
+---
+
 # Actualizare 6.1.8 — afișare pronosticuri europene și arhivă comună
 
 Înlocuiește fișierele din repository-ul existent cu cele din arhivă (inclusiv `app.py`, `euro_model.py`, `static/index.html`, `static/sw.js`). Păstrează `DATABASE_URL`, `PITCHAPI_KEY` și celelalte variabile Render. Exportă istoricul înainte de deploy. Render → Manual Deploy → Deploy latest commit. După instalare, Ctrl+F5 și Actualizează înainte de start.
