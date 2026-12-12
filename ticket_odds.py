@@ -1,6 +1,6 @@
 """Pre-match price snapshots; never manufacture market prices from probabilities."""
 from datetime import datetime, timezone, timedelta
-import math
+import math, json
 import asyncio
 collect_lock=asyncio.Lock()
 
@@ -54,8 +54,17 @@ async def _collect(a):
     day,start,end=a.day_bounds();now=datetime.now(timezone.utc)
     if not a.AF_TOKEN:return
     with a.db() as c:
-        if c.execute('SELECT 1 FROM daily_tickets WHERE local_date=?',(day.isoformat(),)).fetchone():return
+        ticket=c.execute('SELECT selections FROM daily_tickets WHERE local_date=?',(day.isoformat(),)).fetchone()
+        saved=json.loads(ticket['selections']) if ticket else []
+        # A saved estimative ticket still needs real odds collected before
+        # kickoff; stop only when it already has odds or a match has started.
+        if saved and (all(p.get('odds') for p in saved) or
+                      any(not a.utc(p.get('kickoff')) or a.utc(p['kickoff'])<=now for p in saved)):return
         candidates=a.regular_ticket_candidates(c,day,start,end,now)+a.european_ticket_candidates(c,day,now)
+        known={(str(p['match_id']),p['selection']) for p in candidates}
+        for p in saved:
+            if (str(p['match_id']),p['selection']) not in known:
+                candidates.append({**p,'eligible':True})
     if not candidates:return
     priorities={}
     for p in candidates:

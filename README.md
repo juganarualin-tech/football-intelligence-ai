@@ -1,3 +1,22 @@
+# Actualizare 6.2.3 — istoricul biletelor și pronosticurilor se salvează
+
+## Ce s-a reparat
+- Biletul zilei se salvează în istoric chiar și fără cote reale de la un operator. Este marcat clar **BILET ESTIMATIV SALVAT ÎN ISTORIC (fără cotă reală confirmată)**; cota teoretică 1/probabilitate nu este o ofertă a unui operator. Înainte, biletul estimativ era doar afișat și dispărea a doua zi.
+- Dacă apar cote reale înainte de startul meciurilor, ele se adaugă aceluiași bilet salvat, fără schimbarea selecțiilor.
+- În secțiunea **Istoric și Rezultate**, pentru ziua aleasă (de exemplu Ieri) se afișează acum și biletul acelei zile, cu starea CÂȘTIGAT / PIERDUT / ÎN AȘTEPTARE, plus numărul de pronosticuri corecte, greșite și neevaluate, inclusiv variantele europene.
+- La deschiderea istoricului sau a biletului se reîncearcă evaluarea rezultatelor rămase în așteptare (cel mult o dată la 5 minute), ca istoricul de ieri să nu rămână neevaluat dacă serviciul a dormit.
+- Istoricul biletelor din pagina Pronosticuri este deschis implicit.
+
+## Instalare
+1. Exportă arhiva existentă din fila Arhivă completă înainte de deploy. Păstrează serviciul Render existent, `DATABASE_URL` și cheile API. Nu șterge tabele.
+2. Înlocuiește în GitHub fișierele `app.py`, `ticket_odds.py`, `static/index.html`, `static/sw.js`, `README.md` și `ACTUALIZARE.md` cu cele din această arhivă, păstrând căile. Celelalte fișiere rămân neschimbate.
+3. Commit changes → în Render: Manual Deploy → Deploy latest commit.
+4. După deploy, deschide `/api/health`: versiunea trebuie să fie `6.2.3`. **Foarte important:** dacă `db` este `sqlite`, istoricul se poate pierde la repornirea Render Free; configurează `DATABASE_URL` PostgreSQL persistent și păstrează aceeași bază. Dacă `db` este `postgresql`, istoricul se păstrează de pe o zi pe alta.
+5. În aplicație apasă Ctrl+F5, apoi Actualizează **înainte de startul meciurilor**. Biletul de azi se salvează atunci; mâine îl vezi în Istoric, la Ieri, cu rezultatul câștigat/pierdut.
+6. Biletul estimativ de ieri, care nu a fost salvat de versiunea veche, nu poate fi recreat retroactiv după meciuri; repararea se aplică de la primul bilet publicat după deploy. Pronosticurile deja salvate în baza de date rămân în istoric și sunt evaluate în continuare.
+
+---
+
 # Actualizare 6.2.2 — praguri actualizate și maximum patru meciuri
 
 - Biletul zilei: `TICKET_MIN_PROBABILITY=0.80`, `TICKET_MIN_STRESS=0.74`, `TICKET_MIN_ODDS=1.40` implicit. Setările deja existente în Render prevalează. Modelul principal și pronosticurile salvate nu se rescriu. Maximum patru meciuri, același operator pentru biletul publicat; eșantionul minim rămâne obligatoriu.

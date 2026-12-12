@@ -26,7 +26,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.2.2"
+APP_VERSION = "6.2.3"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 4
@@ -74,6 +74,7 @@ settle_lock = asyncio.Lock()
 api_lock = asyncio.Lock()
 api_calls = deque()
 last_settlement = None
+last_history_settle_attempt = 0.0
 
 NEWS_CACHE_SECONDS = 900
 NEWS_MAX_AGE_DAYS = 7
@@ -1564,9 +1565,56 @@ def regular_ticket_candidates(con,day,start,end,now):
     return candidates
 
 
+def _ticket_selection_set(items):
+    """Distinct matches/teams, best scenario minimum first, up to the daily cap."""
+    ranked=sorted(items,key=lambda p:(-(p.get('scenario_min') or 0),-p['probability'],p['kickoff'],str(p['match_id'])))
+    selections=[];used=set();team_pairs=set()
+    for p in ranked:
+        pair=tuple(sorted(canonical_team(p[k]) for k in ('home_team','away_team')))
+        if p['match_id'] in used or (all(pair) and pair in team_pairs):continue
+        used.add(p['match_id']);team_pairs.add(pair);selections.append(p)
+        if len(selections)>=DAILY_TICKET_MAX:break
+    return selections
+
+
+def _enrich_ticket_odds(con, day, now):
+    """Add real same-bookmaker odds to today's saved ticket, before kickoff.
+
+    Selections never change; only the price snapshot is completed when real
+    odds become available after an estimative ticket was already saved.
+    """
+    row=con.execute("SELECT selections FROM daily_tickets WHERE local_date=?", (day.isoformat(),)).fetchone()
+    if not row: return False
+    selections=json.loads(row['selections'])
+    if not selections or all(p.get('odds') for p in selections): return False
+    if any(not utc(p.get('kickoff')) or utc(p['kickoff'])<=now for p in selections): return False
+    prices=ticket_odds.read(sys.modules[__name__],day)
+    quotes=[ticket_odds.for_candidate(prices,p,now,TICKET_MIN_ODDS) for p in selections]
+    if not all(quotes): return False
+    common=set.intersection(*({q['bookmaker_id'] for q in qs} for qs in quotes))
+    if not common: return False
+    def product(book):
+        total=1.0
+        for qs in quotes:
+            total*=next(q['odds'] for q in qs if q['bookmaker_id']==book)
+        return total
+    book=max(common,key=product)
+    for p,qs in zip(selections,quotes):
+        p.update(next(q for q in qs if q['bookmaker_id']==book))
+        p['odds_status']='REAL'
+    con.execute("UPDATE daily_tickets SET selections=? WHERE local_date=?",
+                (json.dumps(selections,ensure_ascii=False),day.isoformat()))
+    return True
+
+
 def publish_daily_ticket(now=None):
     """Publish at most one immutable pre-match shortlist per Romanian day.
-    Only forecasts already published before kickoff, with conservative eligibility, qualify.
+
+    Only forecasts already published before kickoff, with conservative
+    eligibility, qualify. The ticket is saved to history even when no real
+    bookmaker odds are available yet; it is then clearly marked estimative
+    (fair odds are theoretical, never presented as a market price) and real
+    odds are added later, before kickoff, without changing the selections.
     No retrospective tickets, no changes to predictions, no external API calls.
     """
     with db() as con:
@@ -1575,30 +1623,30 @@ def publish_daily_ticket(now=None):
         now = now or datetime.now(timezone.utc)
         day, start, end = day_bounds(now)
         if con.execute("SELECT local_date FROM daily_tickets WHERE local_date=?", (day.isoformat(),)).fetchone():
-            return False
+            return _enrich_ticket_odds(con,day,now)
         candidates=[p for p in regular_ticket_candidates(con,day,start,end,now) if p['eligible']]
         for p in european_ticket_candidates(con,day,now):
             if p['eligible']: candidates.append(p)
-        # Actual bookmaker prices, not theoretical fair odds. A ticket is only
-        # published if the same bookmaker quotes all included selections.
+        if not candidates: return False
+        # Prefer a set fully quoted by one bookmaker when real prices exist.
         prices=ticket_odds.read(sys.modules[__name__],day)
         books=defaultdict(list)
         for p in candidates:
             if p.get('scenario_min') is None or p['scenario_min']<TICKET_MIN_STRESS: continue
             for q in ticket_odds.for_candidate(prices,p,now,TICKET_MIN_ODDS):
-                books[q['bookmaker_id']].append({**p,**q})
-        choices=[]
-        for book,items in books.items():
-            items.sort(key=lambda p:(-p['scenario_min'],-p['probability'],p['kickoff'],str(p['match_id'])))
-            selections=[];used=set();team_pairs=set()
-            for p in items:
-                pair=tuple(sorted(canonical_team(p[k]) for k in ('home_team','away_team')))
-                if p['match_id'] in used or (all(pair) and pair in team_pairs):continue
-                used.add(p['match_id']);team_pairs.add(pair);selections.append(p)
-                if len(selections)>=DAILY_TICKET_MAX:break
-            if selections:choices.append(selections)
-        if not choices:return False
-        selections=max(choices,key=lambda ss:(len(ss),min(p['scenario_min'] for p in ss),sum(p['probability'] for p in ss)))
+                books[q['bookmaker_id']].append({**p,**q,'odds_status':'REAL'})
+        choices=[_ticket_selection_set(items) for items in books.values()]
+        choices=[c for c in choices if c]
+        if choices:
+            selections=max(choices,key=lambda ss:(len(ss),min(p['scenario_min'] for p in ss),sum(p['probability'] for p in ss)))
+        else:
+            # Save the estimative ticket too, so tomorrow it is still in
+            # history with its won/lost result instead of disappearing.
+            selections=[{**p,'odds':None,'bookmaker':None,'bookmaker_id':None,
+                         'odds_updated_at':None,'odds_status':'ESTIMATIV_FARA_COTA_REALA',
+                         'fair_odds':round(1/p['probability'],2) if p.get('probability') else None}
+                        for p in _ticket_selection_set(candidates)]
+        if not selections: return False
         selections.sort(key=lambda p:-p['probability'])
         # Publication time is recorded before kickoff; never recreate a previously issued ticket.
         stamp=fixed_now or datetime.now(timezone.utc)
@@ -1646,7 +1694,14 @@ def ticket_views(con, rows):
 
 
 @app.get('/api/tickets')
-def daily_tickets(offset:int=0, limit:int=30):
+async def daily_tickets(offset:int=0, limit:int=30):
+    # Opening the ticket/history also retries settlement (throttled), so a
+    # sleeping free-tier service does not leave yesterday pending forever.
+    await maybe_settle_history()
+    try:
+        publish_daily_ticket()
+    except Exception:
+        logger.exception('Daily ticket publication on view failed')
     offset=max(0,offset); limit=max(1,min(90,limit))
     day,start,end=day_bounds();today=day.isoformat()
     with db() as con:
@@ -1734,6 +1789,8 @@ async def history_results(day: Optional[date]=None, saved_only: bool=False):
     context=supplemental_matches(matches,remembered_pitch_matches(selected))
     if (matches or context) and not sources: sources=['Istoric salvat']
     settle_from_results(matches)
+    if selected < today:
+        await maybe_settle_history(selected)
     with db() as con:
         predictions=[dict(r) for r in con.execute("""SELECT * FROM predictions
             WHERE julianday(kickoff)>=julianday(?) AND julianday(kickoff)<julianday(?)
@@ -1771,17 +1828,65 @@ async def history_results(day: Optional[date]=None, saved_only: bool=False):
         if mid not in seen_euro:
             results.append({**{k:p[k] for k in ('match_id','kickoff','home_team','away_team','competition')},'status':'FINISHED' if p.get('actual_result') else 'UNKNOWN','final_score':p.get('actual_result'),'regulation_score':None,'duration':None,'predictions':[p],'source':'Istoric PitchAPI salvat'})
     results.sort(key=lambda x:(x.get("kickoff") or "",str(x["match_id"])))
-    return {"day":selected.isoformat(),"matches":results,"sources":sources,"notices":notices,"storage":"postgresql" if DATABASE_URL else "sqlite","updated_at":datetime.now(timezone.utc).isoformat()}
+    # Won/lost counts for the selected day, from saved rows only. European
+    # variants are the selections shown to the user, so count those instead
+    # of only the main 1X2 row; regular selections are already separate rows.
+    counted=[]
+    for p in predictions: counted.append(p.get('status'))
+    for p in euro_rows.values():
+        variants=p.get('variants') or []
+        counted.extend(v.get('status') for v in variants) if variants else counted.append(p.get('status'))
+    with db() as con:
+        ticket_row=con.execute('SELECT * FROM daily_tickets WHERE local_date=?',(selected.isoformat(),)).fetchone()
+        day_ticket=ticket_views(con,[ticket_row])[0] if ticket_row else None
+    summary={'matches':len(results),'predictions_total':len(counted),
+             'won':counted.count('WON'),'lost':counted.count('LOST'),
+             'pending':sum(1 for s in counted if s not in ('WON','LOST')),
+             'ticket':day_ticket,
+             'ticket_status':day_ticket['status'] if day_ticket else None,
+             'ticket_selections_won':sum(1 for p in day_ticket['selections'] if p['status']=='WON') if day_ticket else 0,
+             'ticket_selections_lost':sum(1 for p in day_ticket['selections'] if p['status']=='LOST') if day_ticket else 0,
+             'ticket_selections_pending':sum(1 for p in day_ticket['selections'] if p['status'] not in ('WON','LOST')) if day_ticket else 0}
+    return {"day":selected.isoformat(),"matches":results,"summary":summary,"sources":sources,"notices":notices,"storage":"postgresql" if DATABASE_URL else "sqlite","updated_at":datetime.now(timezone.utc).isoformat()}
 
 
-async def settle_pending():
+async def maybe_settle_history(day=None):
+    """Retry settlement when history/tickets are opened, at most every 5 min."""
+    global last_history_settle_attempt
+    if settle_lock.locked():
+        return
+    now_ts=datetime.now(timezone.utc).timestamp()
+    if now_ts-last_history_settle_attempt < SETTLE_INTERVAL:
+        return
+    with db() as con:
+        pending=con.execute("""SELECT COUNT(*) AS n FROM predictions
+            WHERE status='PENDING' AND julianday(kickoff) <= julianday('now')""").fetchone()['n']
+        pending+=con.execute("""SELECT COUNT(*) AS n FROM euro_predictions
+            WHERE status='PENDING' AND julianday(kickoff) <= julianday('now')""").fetchone()['n']
+    if not pending:
+        return
+    last_history_settle_attempt=now_ts
+    try:
+        await asyncio.wait_for(settle_pending(day), timeout=25)
+    except Exception:
+        logger.warning('History settlement retry incomplete; automatic settlement will retry.')
+
+
+async def settle_pending(day=None):
     global last_settlement
     async with settle_lock:
         # Do not query future matches. Keep DB transactions out of network awaits.
         with db() as con:
-            pending = con.execute("""SELECT DISTINCT match_id FROM predictions
-                WHERE status='PENDING' AND julianday(kickoff) <= julianday('now')
-                ORDER BY match_id""").fetchall()
+            if day is None:
+                pending = con.execute("""SELECT DISTINCT match_id FROM predictions
+                    WHERE status='PENDING' AND julianday(kickoff) <= julianday('now')
+                    ORDER BY match_id""").fetchall()
+            else:
+                _, start, end = day_bounds(datetime.combine(day, datetime.min.time(), tzinfo=LOCAL_TZ))
+                pending = con.execute("""SELECT DISTINCT match_id FROM predictions
+                    WHERE status='PENDING' AND julianday(kickoff) <= julianday('now')
+                    AND julianday(kickoff)>=julianday(?) AND julianday(kickoff)<julianday(?)
+                    ORDER BY match_id""", (start.isoformat(), end.isoformat())).fetchall()
         ids = [row["match_id"] for row in pending]
         changed = 0
         errors = 0
