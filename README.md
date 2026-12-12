@@ -1,3 +1,16 @@
+# Actualizare 6.4.0 — cote reale gratuite prin The Odds API
+
+- **Sursă alternativă de cote reale**: dacă API-Football nu dă cote (ex. cont suspendat din cauza IP-ului partajat de pe Render), aplicația colectează cote reale de la **The Odds API** (plan gratuit: 500 credite/lună, fără card), pentru selecțiile biletului zilei, de la același operator pentru tot biletul. API-Football rămâne sursa primară când funcționează; The Odds API completează. În interfață se vede sursa cotei lângă operator, iar `/api/health` arată `odds_api_configured`.
+- **Economie de credite**: costul furnizorului este piețe × regiuni per apel. Aplicația folosește regiunea `eu`, bulk per ligă (`h2h`/`totals`) doar pentru ligile selecțiilor, piețe suplimentare (`btts`, `alternate_team_totals` pentru „gazdele/oaspeții marchează”) doar per meci de pe biletul salvat, maximum 5 meciuri, o colectare la cel mult 3 ore și un **buget local de maximum 10 credite/zi**. Tipic: bilet cu 5 selecții „marchează” în 3 ligi = 3 credite bulk + 5 evenimente = **8 credite în primul ciclu**, apoi doar restul bugetului zilnic; aproximativ 240–300 credite/lună, sub planul gratuit.
+- **Piețe acoperite**: 1/X/2, Peste/Sub 1.5/2.5/3.5 (liniile din model), Ambele marchează Da/Nu, Gazdele/Oaspeții marchează (peste 0.5). Șansa dublă (1X/X2/12) nu are piață echivalentă sigură la acest furnizor și rămâne fără cotă de aici. Ligi mapate: Premier League, Championship, cupele Angliei, La Liga, Segunda, Serie A/B, Bundesliga 1/2, Ligue 1/2, Eredivisie, Primeira Liga, Süper Lig, Belgia, Scoția, Austria, Elveția, Grecia, Danemarca, Norvegia, Suedia, Polonia, România Liga 1, Champions/Europa/Conference League, MLS, Liga MX, Argentina, Libertadores, Cupa Mondială. Potrivirea meciurilor este strictă (echipe + ora de start, fără asocieri ambigue); dacă numele echipelor diferă mult între surse, cota nu se atașează — nu se inventează cote.
+- **Bilet deja publicat**: cota reală se atașează chiar dacă e sub pragul de publicare de 1,40 (de exemplu „marchează” ~1,10), ca să vezi prețul real și valoarea estimată. Pragul rămâne la alegerea inițială a unui bilet cu cote reale.
+
+## Setare gratuită The Odds API (o singură dată)
+1. Creează cont gratuit pe the-odds-api.com (planul gratuit nu cere card) și copiază cheia API primită.
+2. În Render → serviciul `pronosticuri-alin` → Environment adaugă variabila `ODDS_API_KEY` cu cheia copiată. Nu pune cheia în GitHub și nu o trimite în chat.
+3. Save → redeploy. Verifică `/api/health`: versiunea `6.4.0` și `odds_api_configured: true`.
+4. Apasă Actualizează înainte de startul meciurilor; la Biletul zilei apare nota cu sursa cotelor și creditele folosite.
+
 # Actualizare 6.3.1 — biletul zilei cu 5 selecții
 
 - Biletul zilei are maximum **5 selecții** (înainte 4), cu aceleași praguri de eligibilitate. Dacă biletul de azi a fost publicat cu mai puține selecții și niciun meci nu a început, se completează automat cu următoarea selecție eligibilă, fără a schimba selecțiile existente. Varianta „Cotă mare” are 5 selecții.

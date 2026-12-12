@@ -26,7 +26,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.3.1"
+APP_VERSION = "6.4.0"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -46,6 +46,7 @@ FD_TOKEN = os.getenv("FOOTBALL_DATA_TOKEN", "")
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
 AF_TOKEN = os.getenv("API_FOOTBALL_KEY", "").strip() if os.getenv("ENABLE_API_FOOTBALL", "0") == "1" else ""
 AF_BASE = "https://v3.football.api-sports.io"
+ODDS_API_KEY = os.getenv("ODDS_API_KEY", "").strip()  # The Odds API gratuit; cheia doar în Render
 FD_BASE = "https://api.football-data.org/v4"
 logger = logging.getLogger("uvicorn.error")
 SETTLE_INTERVAL = 300
@@ -883,7 +884,7 @@ def health():
         counts=con.execute('SELECT COUNT(*) AS n FROM predictions').fetchone()['n']
         tickets=con.execute('SELECT COUNT(*) AS n FROM daily_tickets').fetchone()['n']
         euro_count=con.execute('SELECT COUNT(*) AS n FROM euro_predictions').fetchone()['n']
-    return {"ok":True,"version":APP_VERSION,"model_version":MODEL_VERSION,"football_data_configured":bool(FD_TOKEN), "api_football_configured":bool(AF_TOKEN), "pitchapi_configured":bool(pitch.KEY),
+    return {"ok":True,"version":APP_VERSION,"model_version":MODEL_VERSION,"football_data_configured":bool(FD_TOKEN), "api_football_configured":bool(AF_TOKEN), "odds_api_configured":bool(ODDS_API_KEY), "pitchapi_configured":bool(pitch.KEY),
             "last_settlement":last_settlement,"settle_interval_seconds":SETTLE_INTERVAL,
             "saved_predictions":counts,"saved_euro_predictions":euro_count,"saved_tickets":tickets,"db": "postgresql" if DATABASE_URL else "sqlite", "storage_note": "PostgreSQL configurat" if DATABASE_URL else "SQLite: pe Render Free istoricul se poate pierde.", "now":datetime.now(timezone.utc).isoformat(),
             "local_date":day_bounds()[0].isoformat(), "refresh_in_progress":refresh_lock.locked(),
@@ -1792,9 +1793,11 @@ def _enrich_ticket_odds(con, day, now):
     if not selections: return False
     if any(not utc(p.get('kickoff')) or utc(p['kickoff'])<=now for p in selections): return False
     prices=ticket_odds.read(sys.modules[__name__],day)
-    # Prima atașare a cotelor cere pragul minim; actualizările ulterioare
-    # (mișcarea cotelor) acceptă orice cotă reală > 1, chiar sub prag.
-    minimum=1.01 if all(p.get('odds') for p in selections) else TICKET_MIN_ODDS
+    # Biletul este deja publicat: cota reală se atașează chiar dacă e sub
+    # pragul de publicare (ex. „marchează” ~1,10), ca utilizatorul să vadă
+    # prețul real și valoarea estimată. Pragul TICKET_MIN_ODDS rămâne la
+    # alegerea inițială a unui bilet cu cote reale.
+    minimum=1.01
     quotes=[ticket_odds.for_candidate(prices,p,now,minimum) for p in selections]
     if not all(quotes): return False
     common=set.intersection(*({q['bookmaker_id'] for q in qs} for qs in quotes))
