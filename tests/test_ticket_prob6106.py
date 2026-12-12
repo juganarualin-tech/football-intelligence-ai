@@ -1,9 +1,9 @@
-"""Teste 6.11.0: selecțiile biletului ca pronosticurile.
+"""Teste 6.11.1: selecțiile biletului ca pronosticurile.
 
 Fiecare selecție din Biletul zilei și biletul din Istoric (același
 ticketCard) arată procentul mare. Rubrica „Variante de bilet din
 selecțiile existente” (Sigur/Echilibrat/Cotă mare) a fost eliminată
-din interfață la cererea utilizatorului (6.11.0); backend-ul păstrează
+din interfață la cererea utilizatorului (6.11.1); backend-ul păstrează
 datele în API pentru compatibilitate, dar UI-ul nu le afișează.
 vizibil (.prob) și dunga verde de progres (.track) sub el, ca în
 Pronosticuri, fără a pierde cota teoretică/reală, operatorul sau
@@ -15,14 +15,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 os.environ.pop('DATABASE_URL', None)
 import app
 
-assert app.APP_VERSION == '6.11.0'
+assert app.APP_VERSION == '6.11.1'
 root = os.path.join(os.path.dirname(__file__), '..')
 html = open(os.path.join(root, 'static/index.html'), encoding='utf-8').read()
 sw = open(os.path.join(root, 'static/sw.js'), encoding='utf-8').read()
-assert 'AI 6.11.0' in html and 'football-offline-v6110' in sw
+assert 'AI 6.11.1' in html and 'football-offline-v6111' in sw
 assert '.ticket-selection-line .track{height:7px}' in html
 assert '.ticket-selection-line .prob{font-size:21px}' in html
-# 6.11.0: rubrica de variante nu mai există în frontend
+# 6.11.1: rubrica de variante nu mai există în frontend
 assert 'ticketVariantsHtml' not in html
 assert 'Variante de bilet din selecțiile existente' not in html
 assert 'd.variants' not in html
@@ -81,4 +81,4 @@ assert '[lineup][weather][fatigue]' in card
 assert 'Probabilitate combinată calibrată' in card and '63.7%' in card
 assert 'nominal 98.7%' in card
 print('PASS bilet/istoric: procent mare + dungă verde; variante eliminate din UI')
-print('TOATE TESTELE 6.11.0 AU TRECUT')
+print('TOATE TESTELE 6.11.1 AU TRECUT')

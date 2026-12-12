@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.11.0"
+APP_VERSION = "6.11.1"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -4029,7 +4029,9 @@ async def _history_results_producer(day: Optional[date]=None, saved_only: bool=F
     """6.9.0: istoricul salvat răspunde imediat; sursele externe și
     evaluarea rulează în fundal și nu pot bloca sau goli pagina."""
     today = day_bounds()[0]
-    selected = day or today-timedelta(days=1)
+    # 6.11.1: Istoricul afișează doar de ieri încoace (datele vechi rămân
+    # în baza de date, doar afișarea e limitată).
+    selected = max(day or today-timedelta(days=1), today-timedelta(days=1))
     if selected > today:
         raise HTTPException(400, "Alege ziua curentă sau o zi anterioară.")
     _, start, end = day_bounds(datetime.combine(selected, datetime.min.time(), tzinfo=LOCAL_TZ))
@@ -4052,7 +4054,8 @@ async def history_results(day: Optional[date]=None, saved_only: bool=False):
     # 6.10.5: istoric ieri/azi din payload precalculat, citire instantă;
     # decontarea și sursele externe rulează în fundal, nu blochează.
     today=day_bounds()[0]
-    selected=day or today-timedelta(days=1)
+    # 6.11.1: doar de ieri încoace în interfață; datele vechi nu se șterg.
+    selected=max(day or today-timedelta(days=1), today-timedelta(days=1))
     if selected>today:
         raise HTTPException(400,'Alege ziua curentă sau o zi anterioară.')
     key=f'history:{selected.isoformat()}'
