@@ -1,4 +1,4 @@
-"""Surse gratuite suplimentare (6.5.0): Highlightly, ClubElo,
+"""Surse gratuite suplimentare (6.5.0, extins 6.7.0): Highlightly, ClubElo,
 football-data.co.uk și TheSportsDB.
 
 Principii:
@@ -288,9 +288,9 @@ async def highlightly_context(a, match):
     """Echipe de start + accidentări pentru un meci din programul zilei."""
     if not highlightly_key(a):
         return None
-    kickoff = a.utc(match.get('utcDate'))
-    home = (match.get('homeTeam') or {}).get('name')
-    away = (match.get('awayTeam') or {}).get('name')
+    kickoff = a.utc(match.get('utcDate') or match.get('kickoff'))
+    home = (match.get('homeTeam') or {}).get('name') or match.get('home_team')
+    away = (match.get('awayTeam') or {}).get('name') or match.get('away_team')
     if not kickoff or not home or not away:
         return None
     day = kickoff.astimezone(a.LOCAL_TZ).date()
@@ -304,7 +304,7 @@ async def highlightly_context(a, match):
         return {'source': 'Highlightly', 'lineups': [], 'injuries': [],
                 'notice': 'Meciul nu a fost asociat unic în Highlightly.'}
     mid = found['id']
-    result = {'source': 'Highlightly', 'lineups': [], 'injuries': [], 'notice': None}
+    result = {'source': 'Highlightly', 'lineups': [], 'injuries': [], 'referee': None, 'notice': None}
     # Echipe de start: disponibile de regulă cu ~40 min înainte de start.
     key = a.cache_key('highlightly-lineups-v1', {'id': mid})
     cached = a.cache_read(key)
@@ -315,7 +315,11 @@ async def highlightly_context(a, match):
                 {'x-rapidapi-key': highlightly_key(a)}))
         except Exception:
             cached = []
-        a.cache_write(key, cached, 900 if cached else 1800)
+        # Ambele echipe publicate: nu se mai schimbă, cache lung. Nicio
+        # echipă încă: re-verificăm peste 10 minute (apar ~T-40), fără
+        # să ardem bugetul zilnic de 60 de cereri.
+        ttl = 21600 if len(cached or []) >= 2 else 900 if cached else 600
+        a.cache_write(key, cached, ttl)
     result['lineups'] = cached or []
     # Accidentări din detaliul meciului, dacă furnizorul le include.
     key = a.cache_key('highlightly-detail-v1', {'id': mid})
@@ -324,15 +328,149 @@ async def highlightly_context(a, match):
         try:
             detail = await _http_json(f'{HIGHLIGHTLY_BASE}/matches/{mid}', {},
                                       {'x-rapidapi-key': highlightly_key(a)})
-            cached = parse_injuries(detail, home, away)
+            cached = {'injuries': parse_injuries(detail, home, away),
+                      'referee': parse_referee(detail)}
         except Exception:
-            cached = []
+            cached = {'injuries': [], 'referee': None}
         a.cache_write(key, cached, 3600)
-    result['injuries'] = cached or []
+    if isinstance(cached, list):  # cache vechi, doar accidentări
+        cached = {'injuries': cached, 'referee': None}
+    result['injuries'] = (cached or {}).get('injuries') or []
+    result['referee'] = (cached or {}).get('referee')
     if not result['lineups'] and not result['injuries']:
         result['notice'] = ('Highlightly: echipele de start/accidentările nu sunt încă '
                             'publicate pentru acest meci.')
     return result
+
+
+# ------------------------------------------------- risc echipe de start (6.7.0)
+LINEUP_WINDOW_MINUTES = 90
+
+
+def _relevant_sides(selection):
+    """Echipele ale căror absențe contează pentru selecție."""
+    sel = str(selection or '').strip()
+    if sel in ('Home Over 0.5', 'Gazdele marchează', '1', '1X'):
+        return ('home',)
+    if sel in ('Away Over 0.5', 'Oaspeții marchează', '2', 'X2'):
+        return ('away',)
+    return ('home', 'away')  # Over/Under, BTTS, X, 12: contează ambele
+
+
+def assess_lineup_risk(a, item, context, now=None):
+    """Nivel de risc din echipele de start/accidentări Highlightly.
+
+    Nu inventează absențe: fără date despre lotul obișnuit nu putem spune
+    cine lipsește din primul 11, deci semnalul este echipe publicate sau
+    nu + accidentările raportate explicit de furnizor. Selecțiile nu se
+    schimbă; doar se marchează riscul, cu motiv în română.
+    """
+    now = now or datetime.now(timezone.utc)
+    kickoff = a.utc(item.get('kickoff'))
+    base = {'source': 'Highlightly', 'checked_at': now.isoformat(),
+            'window_minutes': LINEUP_WINDOW_MINUTES}
+    if not kickoff:
+        return {**base, 'level': 'necunoscut', 'label': 'Risc necunoscut',
+                'reason': 'Ora de start nu este cunoscută; verificarea echipelor nu se poate face.',
+                'minutes_to_kickoff': None, 'lineups_published': 0, 'injuries': []}
+    minutes = (kickoff - now).total_seconds() / 60
+    base['minutes_to_kickoff'] = round(minutes)
+    if minutes <= 0:
+        return {**base, 'level': 'necunoscut', 'label': 'Meci început',
+                'reason': 'Meciul a început; verificarea echipelor de start nu mai este relevantă.',
+                'lineups_published': 0, 'injuries': []}
+    if minutes > LINEUP_WINDOW_MINUTES:
+        return {**base, 'level': 'in_asteptare', 'label': 'Verificare în așteptare',
+                'reason': (f'Echipele de start se verifică în ultimele '
+                           f'{LINEUP_WINDOW_MINUTES} de minute înainte de start '
+                           f'(mai sunt circa {round(minutes)} minute).'),
+                'lineups_published': 0, 'injuries': []}
+    if context is None:
+        return {**base, 'level': 'necunoscut', 'label': 'Risc necunoscut',
+                'reason': 'Highlightly nu este configurat; echipele de start nu pot fi verificate.',
+                'lineups_published': 0, 'injuries': []}
+    home, away = item.get('home_team'), item.get('away_team')
+    lineups = context.get('lineups') or []
+    published = {}
+    for side, team in (('home', home), ('away', away)):
+        for row in lineups:
+            if team_key(a, row.get('team')) and team_key(a, row.get('team')) == team_key(a, team):
+                published[side] = row
+    injuries = context.get('injuries') or []
+    sides = _relevant_sides(item.get('selection'))
+    relevant, unknown_team = [], 0
+    for inj in injuries:
+        team = inj.get('team')
+        if not team:
+            unknown_team += 1
+            continue
+        for side, name in (('home', home), ('away', away)):
+            if side in sides and team_key(a, team) == team_key(a, name):
+                relevant.append(inj)
+    names = [f"{x.get('player')} ({x.get('team')})" for x in relevant if x.get('player')]
+    incomplete = [side for side, row in published.items()
+                  if len(row.get('players') or []) < 11]
+    result = {**base, 'lineups_published': len(published),
+              'injuries': relevant, 'injury_names': names}
+    if not published and not injuries and context.get('notice'):
+        level = 'ridicat' if minutes <= 45 else 'mediu'
+        return {**result, 'level': level,
+                'label': 'Risc ridicat' if level == 'ridicat' else 'Risc mediu',
+                'reason': (f'Echipele de start nu sunt încă publicate cu '
+                           f'{round(minutes)} minute înainte de start; '
+                           f'selecția rămâne, dar prudență crescută.')}
+    if len(relevant) >= 3:
+        return {**result, 'level': 'ridicat', 'label': 'Risc ridicat',
+                'reason': (f'{len(relevant)} accidentări raportate la echipa '
+                           f'relevantă pentru selecție: {", ".join(names)}.')}
+    if len(published) < 2 or incomplete or relevant or unknown_team:
+        bits = []
+        if len(published) < 2:
+            bits.append('doar o echipă de start este publicată' if published
+                        else 'echipele de start nu sunt încă publicate')
+        if incomplete:
+            bits.append('o formație publicată pare incompletă')
+        if relevant:
+            bits.append(f'accidentări raportate: {", ".join(names)}')
+        if unknown_team:
+            bits.append(f'{unknown_team} accidentări fără echipă precizată')
+        return {**result, 'level': 'mediu', 'label': 'Risc mediu',
+                'reason': ('; '.join(bits))[:1].upper() + ('; '.join(bits))[1:] + '.'}
+    return {**result, 'level': 'scazut', 'label': 'Risc scăzut',
+            'reason': ('Ambele echipe de start sunt publicate și nu sunt '
+                       'raportate accidentări la echipele relevante.')}
+
+
+async def annotate_lineup_risk(a, items, now=None, max_matches=20):
+    """Adaugă `lineup_risk` selecțiilor/pronosticurilor de azi.
+
+    Apeluri Highlightly doar pentru meciuri distincte din fereastra de
+    90 de minute, în bugetul existent de 60/zi și cu cache-ul existent;
+    în afara ferestrei nu se face niciun apel. Nu schimbă selecțiile.
+    """
+    now = now or datetime.now(timezone.utc)
+    contexts = {}
+    for item in items or []:
+        kickoff = a.utc(item.get('kickoff'))
+        minutes = (kickoff - now).total_seconds() / 60 if kickoff else None
+        if minutes is None or minutes <= 0 or minutes > LINEUP_WINDOW_MINUTES:
+            item['lineup_risk'] = assess_lineup_risk(a, item, None, now)
+            continue
+        key = (team_key(a, item.get('home_team')),
+               team_key(a, item.get('away_team')),
+               kickoff.isoformat())
+        if key not in contexts:
+            if len(contexts) >= max_matches or not highlightly_key(a):
+                contexts[key] = None
+            else:
+                try:
+                    contexts[key] = await highlightly_context(a, item)
+                except Exception:
+                    contexts[key] = {'source': 'Highlightly', 'lineups': [],
+                                     'injuries': [],
+                                     'notice': 'Highlightly momentan indisponibil.'}
+        item['lineup_risk'] = assess_lineup_risk(a, item, contexts[key], now)
+    return items
 
 
 async def highlightly_settle(a):
@@ -504,6 +642,9 @@ def fdco_market_stats(rows):
         'Victorie oaspeți (2)': lambda h, v: h < v,
     }
     counts = {k: [0, 0] for k in markets}       # [n, reușite]
+    # Backtest praguri (6.6.0): selecții după probabilitatea implicită din
+    # cotele medii de închidere (fără marjă), la praguri crescânde.
+    threshold_rows = {t: [0, 0] for t in (0.70, 0.75, 0.80, 0.82, 0.85)}
     brier = {'1X2': [0, 0.0], 'Over 2.5': [0, 0.0]}
     favourite = [0, 0]
     matches = 0
@@ -532,6 +673,11 @@ def fdco_market_stats(rows):
             brier['1X2'][1] += sum((p - float(y)) ** 2 for p, y in zip(probs, actual))
             favourite[0] += 1
             favourite[1] += actual[probs.index(max(probs))]
+            for prob, won in zip(probs, actual):
+                for t in threshold_rows:
+                    if prob >= t:
+                        threshold_rows[t][0] += 1
+                        threshold_rows[t][1] += bool(won)
         try:
             over_odds = float(r.get('AvgC>2.5') or r.get('Avg>2.5'))
         except (TypeError, ValueError):
@@ -545,6 +691,11 @@ def fdco_market_stats(rows):
                 p_over = (1 / over_odds) / (1 / over_odds + 1 / under_odds)
                 brier['Over 2.5'][0] += 1
                 brier['Over 2.5'][1] += (p_over - float(hg + ag >= 3)) ** 2
+                for prob, won in ((p_over, hg + ag >= 3), (1 - p_over, hg + ag <= 2)):
+                    for t in threshold_rows:
+                        if prob >= t:
+                            threshold_rows[t][0] += 1
+                            threshold_rows[t][1] += bool(won)
     return {
         'matches': matches,
         'markets': [{'market': name, 'n': n, 'yes': yes,
@@ -553,43 +704,93 @@ def fdco_market_stats(rows):
         'closing_odds_calibration': {
             k: {'n': n, 'brier': round(total / n, 4) if n else None}
             for k, (n, total) in brier.items()},
+        'threshold_backtest': [
+            {'threshold': t, 'n': n, 'won': won,
+             'hit_rate': round(won / n, 4) if n else None}
+            for t, (n, won) in sorted(threshold_rows.items())],
+        'threshold_note': ('Selecții istorice după probabilitatea implicită '
+                           'din cotele de închidere; arată efectul pragului, '
+                           'nu performanța modelului propriu.'),
         'favourite_1x2': {'n': favourite[0],
                           'rate': round(favourite[1] / favourite[0], 4)
                           if favourite[0] else None},
     }
 
 
-async def fdco_backtest(a):
-    """Calibrare istorică pe ultimele 3 sezoane, cache săptămânal."""
-    seasons = fdco_seasons()
-    key = a.cache_key('fdco-backtest-v1', {'seasons': ','.join(seasons)})
-    cached = a.cache_read(key)
-    if cached is not None:
-        return cached
-    per_league, all_rows, failures = [], [], []
-    for code, name in FDCO_LEAGUES.items():
-        rows = []
-        for season in seasons:
+_fdco_refreshing = set()
+
+
+async def _fdco_compute(a, seasons):
+    semaphore = asyncio.Semaphore(6)
+
+    async def fetch(code, name, season):
+        async with semaphore:
             try:
                 text = await _http_text(f'{FDCO_BASE}/{season}/{code}.csv')
-                rows.extend(csv.DictReader(io.StringIO(text)))
+                return code, name, list(csv.DictReader(io.StringIO(text))), None
             except Exception:
-                failures.append(f'{name} {season}')
+                return code, name, [], f'{name} {season}'
+
+    jobs = [fetch(code, name, season)
+            for code, name in FDCO_LEAGUES.items() for season in seasons]
+    per_league_rows, failures = {}, []
+    for code, name, rows, failure in await asyncio.gather(*jobs):
+        per_league_rows.setdefault((code, name), []).extend(rows)
+        if failure:
+            failures.append(failure)
+    per_league, all_rows = [], []
+    for (code, name), rows in per_league_rows.items():
         stats = fdco_market_stats(rows)
         if stats['matches']:
             per_league.append({'code': code, 'league': name, **stats})
             all_rows.extend(rows)
-    result = {'source': 'football-data.co.uk', 'seasons': seasons,
-              'leagues': per_league, 'total': fdco_market_stats(all_rows),
-              'failures': failures,
-              'updated_at': datetime.now(timezone.utc).isoformat(),
-              'note': ('Calibrare pe rezultate istorice (CSV gratuite), separat de '
-                       'istoricul real al pronosticurilor publicate. Rata pieței = '
-                       'frecvența istorică; Brier față de cotele medii de închidere '
-                       'arată cât de bine erau calibrate cotele (mai mic = mai bine). '
-                       'Nu dovedește performanța viitoare.')}
-    # Cache săptămânal doar dacă am obținut date; altfel reîncercăm mai devreme.
-    a.cache_write(key, result, 7 * 86400 if all_rows else 3600)
+    return {'source': 'football-data.co.uk', 'seasons': seasons,
+            'leagues': per_league, 'total': fdco_market_stats(all_rows),
+            'failures': failures,
+            'updated_at': datetime.now(timezone.utc).isoformat(),
+            'note': ('Calibrare pe rezultate istorice (CSV gratuite), separat de '
+                     'istoricul real al pronosticurilor publicate. Rata pieței = '
+                     'frecvența istorică; Brier față de cotele medii de închidere '
+                     'arată cât de bine erau calibrate cotele (mai mic = mai bine). '
+                     'Nu dovedește performanța viitoare.')}, bool(all_rows)
+
+
+async def fdco_backtest(a):
+    """Calibrare istorică, cache săptămânal, stale-while-revalidate (6.8.0).
+
+    Dacă există o versiune expirată în cache, o întoarcem imediat și
+    reîmprospătăm în fundal, ca prima deschidere să nu mai dea timeout.
+    Prima calculare (fără nimic în cache) descarcă CSV-urile în paralel.
+    """
+    seasons = fdco_seasons()
+    key = a.cache_key('fdco-backtest-v2', {'seasons': ','.join(seasons)})
+    cached = a.cache_read(key)
+    if cached is not None:
+        return cached
+    stale = a.cache_read_stale(key) if hasattr(a, 'cache_read_stale') else None
+    if stale is not None:
+        if key not in _fdco_refreshing:
+            _fdco_refreshing.add(key)
+
+            async def refresh():
+                try:
+                    result, ok = await _fdco_compute(a, seasons)
+                    a.cache_write(key, result, 7 * 86400 if ok else 3600)
+                except Exception:
+                    pass
+                finally:
+                    _fdco_refreshing.discard(key)
+
+            try:
+                asyncio.get_running_loop().create_task(refresh())
+            except RuntimeError:
+                _fdco_refreshing.discard(key)
+        return {**stale, 'stale': True,
+                'note': (stale.get('note') or '') +
+                        ' Se afișează ultima versiune din cache; '
+                        'reîmprospătarea rulează în fundal.'}
+    result, ok = await _fdco_compute(a, seasons)
+    a.cache_write(key, result, 7 * 86400 if ok else 3600)
     return result
 
 
@@ -603,7 +804,15 @@ def _badge_url(value):
     return value.strip()
 
 
-def parse_badge(a, data, wanted):
+def _colour(value):
+    text = str(value or '').strip()
+    if re.fullmatch(r'#?[0-9a-fA-F]{6}', text):
+        return '#' + text.lstrip('#').upper()
+    return None
+
+
+def parse_team_profile(a, data, wanted):
+    """Profil TheSportsDB: siglă, culori, stadion, localitate (dacă există)."""
     teams = data.get('teams') if isinstance(data, dict) else None
     for team in teams or []:
         if not isinstance(team, dict):
@@ -612,30 +821,46 @@ def parse_badge(a, data, wanted):
             continue
         names = [team.get('strTeam')] + str(team.get('strTeamAlternate') or '').split(',')
         if any(team_key(a, n) == team_key(a, wanted) for n in names if n):
-            return _badge_url(team.get('strBadge'))
+            return {'badge': _badge_url(team.get('strBadge')),
+                    'colour1': _colour(team.get('strColour1')),
+                    'colour2': _colour(team.get('strColour2')),
+                    'stadium': (team.get('strStadium') or None),
+                    'stadium_location': (team.get('strStadiumLocation') or None),
+                    'country': (team.get('strCountry') or None),
+                    'source': 'TheSportsDB'}
     return None
 
 
-async def team_badge(a, name):
-    """Sigla echipei, cache 30 zile (negativ 7 zile), buget zilnic propriu."""
+def parse_badge(a, data, wanted):
+    profile = parse_team_profile(a, data, wanted)
+    return profile.get('badge') if profile else None
+
+
+async def team_profile(a, name):
+    """Profil echipă, cache 30 zile (negativ 7 zile), buget zilnic propriu."""
     clean = ' '.join(str(name or '').split())[:80]
     if not clean:
         return None
-    key = a.cache_key('thesportsdb-badge-v1', {'team': team_key(a, clean)})
+    key = a.cache_key('thesportsdb-profile-v1', {'team': team_key(a, clean)})
     cached = a.cache_read(key)
     if cached is not None:
-        return cached.get('badge')
+        return cached.get('profile')
     if not _budget_take(a, 'thesportsdb', THESPORTSDB_DAILY_LIMIT):
         return None
-    badge = None
+    profile = None
     try:
         data = await _http_json(
             f'{THESPORTSDB_BASE}/{thesportsdb_key(a)}/searchteams.php', {'t': clean})
-        badge = parse_badge(a, data, clean)
+        profile = parse_team_profile(a, data, clean)
     except Exception:
-        badge = None
-    a.cache_write(key, {'badge': badge}, 30 * 86400 if badge else 7 * 86400)
-    return badge
+        profile = None
+    a.cache_write(key, {'profile': profile}, 30 * 86400 if profile else 7 * 86400)
+    return profile
+
+
+async def team_badge(a, name):
+    profile = await team_profile(a, name)
+    return profile.get('badge') if profile else None
 
 
 async def badges(a, names):
@@ -643,6 +868,259 @@ async def badges(a, names):
     for name in list(dict.fromkeys(names or []))[:40]:
         out[name] = await team_badge(a, name)
     return out
+
+
+async def team_profiles(a, names):
+    """Profile în paralel (max 6 simultan), din cache unde există."""
+    unique = list(dict.fromkeys(names or []))[:40]
+    semaphore = asyncio.Semaphore(6)
+
+    async def one(name):
+        async with semaphore:
+            return name, await team_profile(a, name)
+
+    return dict(await asyncio.gather(*(one(n) for n in unique))) if unique else {}
+
+
+# ================================================================ vreme (6.8.0)
+OPEN_METEO_FORECAST = 'https://api.open-meteo.com/v1/forecast'
+OPEN_METEO_GEOCODE = 'https://geocoding-api.open-meteo.com/v1/search'
+
+
+def weather_risk(selection, weather):
+    """Risc meteo pentru selecție, doar din valori reale Open-Meteo."""
+    if not weather:
+        return None
+    rain = weather.get('precipitation_mm') or 0
+    prob = weather.get('precipitation_probability') or 0
+    wind = weather.get('wind_kmh') or 0
+    gust = weather.get('wind_gusts_kmh') or 0
+    sel = str(selection or '')
+    goals_market = sel.startswith('Over') or sel in (
+        'BTTS Yes', 'Home Over 0.5', 'Away Over 0.5')
+    under_market = sel.startswith('Under') or sel == 'BTTS No'
+    severity = 0
+    if rain >= 5 or wind >= 40 or gust >= 60:
+        severity = 2
+    elif rain >= 1 or prob >= 70 or wind >= 25 or gust >= 45:
+        severity = 1
+    if goals_market and severity:
+        level = 'ridicat' if severity == 2 else 'mediu'
+        adjustment = -0.012 if severity == 2 else -0.006
+        reason = ('Ploaie/vânt puternic la ora meciului pot reduce ritmul '
+                  'și calitatea ocaziilor; prudență pentru piețele de goluri.'
+                  if severity == 2 else
+                  'Precipitații sau vânt moderat la ora meciului; '
+                  'prudență ușoară pentru piețele de goluri.')
+    elif under_market and severity:
+        level, adjustment = 'scazut', 0.004
+        reason = 'Vremea grea poate ajuta piețele Under, dar nu garantează nimic.'
+    else:
+        level, adjustment = 'scazut', 0.0
+        reason = 'Vreme fără semnal de risc pentru această selecție.'
+    return {'level': level, 'label': f'Risc meteo {level}',
+            'reason': reason, 'adjustment': adjustment}
+
+
+async def _geocode_city(a, city):
+    """Oraș -> coordonate prin Open-Meteo Geocoding (gratuit, fără cheie).
+
+    Acceptăm doar potrivire de nume normalizat; altfel nu deducem locația.
+    """
+    clean = ' '.join(str(city or '').split())[:80]
+    if not clean:
+        return None
+    key = a.cache_key('open-meteo-geocode-v1', {'city': clean.casefold()})
+    cached = a.cache_read(key)
+    if cached is not None:
+        return cached.get('coords')
+    coords = None
+    try:
+        data = await _http_json(OPEN_METEO_GEOCODE,
+                                {'name': clean, 'count': 5, 'language': 'ro',
+                                 'format': 'json'})
+        wanted = team_key(a, clean)
+        for row in (data or {}).get('results') or []:
+            if team_key(a, row.get('name')) == wanted:
+                lat, lon = float(row['latitude']), float(row['longitude'])
+                if -90 <= lat <= 90 and -180 <= lon <= 180:
+                    coords = [lat, lon]
+                break
+    except Exception:
+        coords = None
+    a.cache_write(key, {'coords': coords}, 30 * 86400 if coords else 7 * 86400)
+    return coords
+
+
+async def weather_for_item(a, item, venue_coords=None):
+    """Vremea la ora meciului pentru o selecție/pronostic de azi.
+
+    Locația vine, în ordine, din coordonate verificate ale stadionului,
+    din câmpuri lat/lon ale meciului sau din localitatea stadionului
+    echipei gazdă (TheSportsDB) geocodată prin Open-Meteo. Fără locație
+    sigură întoarcem None — nu ghicim orașul.
+    """
+    kickoff = a.utc(item.get('kickoff'))
+    if not kickoff:
+        return None
+    match_key = a.cache_key('weather-match-v1', {
+        'home': team_key(a, item.get('home_team')),
+        'away': team_key(a, item.get('away_team')),
+        'kickoff': kickoff.isoformat()})
+    cached = a.cache_read(match_key)
+    if cached is not None:
+        return cached.get('weather')
+    coords, location = None, None
+    if venue_coords:
+        coords = venue_coords.get(item.get('venue')) if item.get('venue') else None
+        location = item.get('venue')
+    if not coords and item.get('latitude') is not None and item.get('longitude') is not None:
+        coords = [item['latitude'], item['longitude']]
+        location = item.get('venue') or item.get('stadium_location')
+    if not coords:
+        profile = await team_profile(a, item.get('home_team'))
+        raw_location = (profile or {}).get('stadium_location')
+        if raw_location:
+            city = str(raw_location).split(',')[0].strip()
+            coords = await _geocode_city(a, city)
+            location = raw_location if coords else None
+    weather = None
+    if coords:
+        try:
+            lat, lon = float(coords[0]), float(coords[1])
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                raise ValueError('coordonate invalide')
+            fkey = a.cache_key('open-meteo-forecast-v1', {
+                'lat': round(lat, 3), 'lon': round(lon, 3),
+                'hour': kickoff.strftime('%Y-%m-%dT%H')})
+            weather = a.cache_read(fkey)
+            if weather is None:
+                data = await _http_json(OPEN_METEO_FORECAST, {
+                    'latitude': lat, 'longitude': lon, 'timezone': 'GMT',
+                    'forecast_days': 3,
+                    'hourly': ('temperature_2m,precipitation,'
+                               'precipitation_probability,wind_speed_10m,'
+                               'wind_gusts_10m')})
+                hourly = data['hourly']
+                hour = kickoff.replace(minute=0, second=0,
+                                       microsecond=0).strftime('%Y-%m-%dT%H:%M')
+                i = hourly['time'].index(hour)
+                weather = {
+                    'source': 'Open-Meteo',
+                    'location': location,
+                    'temperature_c': hourly['temperature_2m'][i],
+                    'precipitation_mm': hourly['precipitation'][i],
+                    'precipitation_probability':
+                        hourly['precipitation_probability'][i],
+                    'wind_kmh': hourly['wind_speed_10m'][i],
+                    'wind_gusts_kmh': hourly['wind_gusts_10m'][i],
+                    'attribution': 'Weather data by Open-Meteo (CC BY 4.0).',
+                }
+                if any(weather[k] is None for k in
+                       ('temperature_c', 'precipitation_mm', 'wind_kmh')):
+                    weather = None
+                else:
+                    a.cache_write(fkey, weather, 3600)
+        except Exception:
+            weather = None
+    a.cache_write(match_key, {'weather': weather}, 3600 if weather else 1800)
+    return weather
+
+
+async def annotate_weather(a, items, venue_coords=None, max_matches=20):
+    """Adaugă `weather` + risc per selecție, dedupe per meci, cu cache.
+
+    Meciurile distincte se verifică în paralel (max 6 simultan), ca prima
+    deschidere a zilei să nu aștepte secvențial după fiecare stadion.
+    """
+    contexts, representatives = {}, {}
+    for item in items or []:
+        kickoff = a.utc(item.get('kickoff'))
+        if not kickoff:
+            item['weather'] = None
+            item['weather_risk'] = None
+            continue
+        key = (team_key(a, item.get('home_team')),
+               team_key(a, item.get('away_team')), kickoff.isoformat())
+        representatives.setdefault(key, item)
+    keys = list(representatives)[:max_matches]
+    semaphore = asyncio.Semaphore(6)
+
+    async def one(key):
+        async with semaphore:
+            try:
+                return key, await weather_for_item(
+                    a, representatives[key], venue_coords)
+            except Exception:
+                return key, None
+
+    if keys:
+        contexts = dict(await asyncio.gather(*(one(k) for k in keys)))
+    for item in items or []:
+        kickoff = a.utc(item.get('kickoff'))
+        if not kickoff:
+            continue
+        key = (team_key(a, item.get('home_team')),
+               team_key(a, item.get('away_team')), kickoff.isoformat())
+        weather = contexts.get(key)
+        item['weather'] = weather
+        item['weather_risk'] = weather_risk(item.get('selection'), weather)
+    return items
+
+
+# ================================================================ arbitru (6.8.0)
+def parse_referee(data):
+    """Arbitru + statistici, defensiv, doar dacă furnizorul le dă.
+
+    Sursele gratuite actuale dau cel mult numele arbitrului (PitchAPI
+    summary, API-Football fixture). Tendința de cartonașe/penalty-uri se
+    afișează doar dacă payload-ul conține cifre verificabile cu eșantion;
+    altfel spunem clar că statisticile lipsesc, nu inventăm.
+    """
+    found = {'name': None, 'stats': None,
+             'note': 'Statisticile arbitrului (cartonașe/penalty-uri) nu sunt '
+                     'disponibile în sursele gratuite conectate.'}
+
+    def num(value):
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return None
+        return value if math.isfinite(value) and value >= 0 else None
+
+    def walk(node):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                lk = str(k).casefold()
+                if lk in ('referee', 'official', 'match_referee'):
+                    if isinstance(v, str) and v.strip() and not found['name']:
+                        found['name'] = v.strip()
+                    elif isinstance(v, dict):
+                        if v.get('name') and not found['name']:
+                            found['name'] = str(v['name']).strip()
+                        matches = num(v.get('matches') or v.get('games') or
+                                      v.get('matches_officiated'))
+                        cards = num(v.get('yellow_cards_per_match') or
+                                    v.get('cards_per_match') or
+                                    v.get('avg_yellow_cards'))
+                        penalties = num(v.get('penalties_per_match') or
+                                        v.get('avg_penalties'))
+                        if matches and (cards is not None or penalties is not None):
+                            found['stats'] = {
+                                'matches': int(matches),
+                                'yellow_cards_per_match': cards,
+                                'penalties_per_match': penalties}
+                            found['note'] = ('Tendință din datele furnizorului, '
+                                             'pe eșantionul afișat; context, '
+                                             'nu factor validat.')
+                else:
+                    walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(data)
+    return found if (found['name'] or found['stats']) else None
 
 
 def quota(a):

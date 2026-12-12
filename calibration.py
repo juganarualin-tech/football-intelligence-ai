@@ -127,6 +127,63 @@ def _valid_odds(value):
     return odds if math.isfinite(odds) and odds > 1 else None
 
 
+def _relevant_sides(selection):
+    sel = str(selection or '').strip()
+    if sel in ('Home Over 0.5', '1', '1X'):
+        return ('home',)
+    if sel in ('Away Over 0.5', '2', 'X2'):
+        return ('away',)
+    return ('home', 'away')
+
+
+def fatigue_penalty(p):
+    """Prudență oboseală (6.8.0): repaus scurt / aglomerare în 7 zile.
+
+    Doar din date existente în payload (`fatigue` din analiza salvată:
+    rest_days, games_7d per echipă). Fără date = 0, nu inventăm.
+    Plafon 1 pp, doar pe echipa relevantă selecției.
+    """
+    fatigue = p.get('fatigue')
+    if not isinstance(fatigue, dict):
+        return 0.0
+    penalty = 0.0
+    for side in _relevant_sides(p.get('selection')):
+        row = fatigue.get(side)
+        if not isinstance(row, dict):
+            continue
+        rest = row.get('rest_days')
+        games7 = row.get('games_7d')
+        try:
+            if rest is not None and float(rest) < 3:
+                penalty += 0.005 if float(rest) < 2 else 0.003
+        except (TypeError, ValueError):
+            pass
+        try:
+            if games7 is not None and float(games7) >= 3:
+                penalty += 0.004
+            elif games7 is not None and float(games7) == 2:
+                penalty += 0.002
+        except (TypeError, ValueError):
+            pass
+    return round(min(0.01, penalty), 4)
+
+
+def weather_adjustment(p):
+    """Ajustare meteo mică (6.8.0), doar cu date reale Open-Meteo în
+    payload (`weather_risk.adjustment`, calculat din precipitații/vânt).
+    Plafonată la [-1,2 pp, +0,4 pp]; fără date = 0."""
+    risk = p.get('weather_risk')
+    if not isinstance(risk, dict):
+        return 0.0
+    try:
+        value = float(risk.get('adjustment') or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(value):
+        return 0.0
+    return round(max(-0.012, min(0.004, value)), 4)
+
+
 def selection_score(p):
     """Scor compozit de rang: 65% probabilitate calibrată + 35% stress
     calibrat + siguranța pieței + ClubElo + valoare - prudență."""
@@ -139,7 +196,9 @@ def selection_score(p):
              + market_safety(p.get('selection'))
              + elo_adjustment(p.get('selection'), p.get('clubelo_difference'))
              + value_adjustment(p, cal)
-             - caution_penalty(p))
+             + weather_adjustment(p)
+             - caution_penalty(p)
+             - fatigue_penalty(p))
     return round(score, 4)
 
 
@@ -166,6 +225,12 @@ def selection_reasons(p):
         reasons.append('ClubElo nefavorabil, luat în calcul')
     if caution_penalty(p) > 0:
         reasons.append('prudență: accidentări/echipe de start Highlightly')
+    if fatigue_penalty(p) > 0:
+        reasons.append('prudență: oboseală (repaus scurt / meciuri dese)')
+    if weather_adjustment(p) < 0:
+        reasons.append('prudență: vreme grea la ora meciului (Open-Meteo)')
+    elif weather_adjustment(p) > 0:
+        reasons.append('vremea grea poate ajuta piața Under (Open-Meteo)')
     odds = _valid_odds(p.get('odds'))
     if odds and cal and cal * odds - 1 > 0.02:
         reasons.append('cotă reală peste valoarea estimată')

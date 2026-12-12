@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.6.0"
+APP_VERSION = "6.8.0"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -233,6 +233,12 @@ def cache_read(key):
     if row and utc(row['expires_at']) > datetime.now(timezone.utc):
         return json.loads(row['payload'])
     return None
+
+def cache_read_stale(key):
+    """Payload din cache chiar dacă a expirat (stale-while-revalidate)."""
+    with db() as con:
+        row=con.execute("SELECT payload FROM provider_cache WHERE cache_key=?",(key,)).fetchone()
+    return json.loads(row['payload']) if row else None
 
 def cache_write(key, data, ttl):
     now=datetime.now(timezone.utc)
@@ -1495,7 +1501,7 @@ def manual_refresh_status():
     return {'running':False,'result':None}
 
 @app.get("/api/predictions")
-def predictions(status: Optional[str]=None):
+async def predictions(status: Optional[str]=None):
     today, start, end = day_bounds()
     bounds = (start.isoformat(), end.isoformat(), MODEL_VERSION, MIN_PROBABILITY)
     with db() as con:
@@ -1539,6 +1545,14 @@ def predictions(status: Optional[str]=None):
                             if isinstance(context,dict) and isinstance(context.get('teams'),list) and all(isinstance(t,dict) for t in context['teams']): snapshots[r['match_id']]=context
                         except (ValueError,TypeError): pass
         for p in result: p['analysis_context']=snapshots.get(p['match_id'])
+    if status in ("PENDING", "TODAY") and result:
+        # 6.7.0: risc din echipele de start, doar în fereastra de 90 min,
+        # în bugetul Highlightly existent; selecțiile nu se schimbă.
+        try:
+            await free_sources.annotate_lineup_risk(sys.modules[__name__], result)
+        except Exception:
+            logger.warning('Lineup risk annotation failed; predictions unchanged.')
+        await annotate_today_signals(result)
     return {"predictions":result, "local_date":today.isoformat(), "refresh":latest_refresh(today) if status=="TODAY" else None, "refresh_in_progress":refresh_lock.locked()}
 
 
@@ -1588,8 +1602,122 @@ def decorate_selection_value(p):
         p.setdefault('last_odds', None)
         p['odds_movement'] = None
         p['odds_movement_percent'] = None
+    decorate_clv(p)
     return p
 
+
+def _valid_odds(value):
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) and 1 < value <= 100 else None
+
+
+def decorate_clv(p, now=None):
+    """Cotă de închidere + CLV (6.7.0), doar din cote reale.
+
+    CLV = cota de la publicare / cota de închidere - 1. Pozitiv înseamnă
+    că am prins o cotă mai bună decât cea de la start (am bătut piața).
+    Cota de închidere este ultima cotă reală observată înainte de start;
+    după start nu se mai actualizează. Fără cotă reală (estimativ) nu
+    există CLV — nu se inventează din cota teoretică.
+    """
+    now = now or datetime.now(timezone.utc)
+    kickoff = utc(p.get('kickoff'))
+    first = _valid_odds(p.get('first_odds')) or _valid_odds(p.get('odds'))
+    closing = _valid_odds(p.get('closing_odds'))
+    closing_at = p.get('closing_odds_at')
+    updated = utc(p.get('odds_updated_at'))
+    last = _valid_odds(p.get('last_odds')) or _valid_odds(p.get('odds'))
+    started = bool(kickoff and kickoff <= now)
+    if closing is None and last and updated and kickoff and updated < kickoff:
+        if started:
+            closing, closing_at = last, p.get('odds_updated_at')
+        else:
+            p['closing_odds_provisional'] = last
+            p['closing_odds_provisional_at'] = p.get('odds_updated_at')
+    p['closing_odds'] = closing
+    p['closing_odds_at'] = closing_at if closing else None
+    if first and closing:
+        clv = first / closing - 1
+        p['clv'] = round(clv, 4)
+        p['clv_percent'] = round(clv * 100, 2)
+        p['beat_closing'] = clv > 0
+        p['clv_label'] = ('A bătut cota de închidere' if clv > 0 else
+                          'Cotă de închidere egală cu cea de la publicare' if clv == 0
+                          else 'Sub cota de închidere')
+    elif first and not started and _valid_odds(p.get('closing_odds_provisional')):
+        prov = _valid_odds(p.get('closing_odds_provisional'))
+        p['clv'] = None
+        p['clv_percent'] = None
+        p['beat_closing'] = None
+        p['clv_provisional_percent'] = round((first / prov - 1) * 100, 2)
+        p['clv_label'] = 'CLV provizoriu, cota de închidere se fixează la start'
+    else:
+        p['clv'] = None
+        p['clv_percent'] = None
+        p['beat_closing'] = None
+        p['clv_label'] = ('Fără CLV: selecție estimativă, fără cotă reală'
+                          if not first else
+                          'Fără CLV: nu există cotă reală verificată înainte de start')
+    return p
+
+
+def clv_summary(selections, now=None):
+    """Agregat CLV doar pe selecții cu cotă reală de închidere fixată."""
+    now = now or datetime.now(timezone.utc)
+    rows = []
+    estimative = 0
+    for p in selections or []:
+        item = decorate_clv(dict(p), now)
+        if item.get('clv') is not None:
+            rows.append(item)
+        elif not _valid_odds(item.get('first_odds')) and not _valid_odds(item.get('odds')):
+            estimative += 1
+    values = sorted(r['clv_percent'] for r in rows)
+    median = None
+    if values:
+        mid = len(values) // 2
+        median = values[mid] if len(values) % 2 else round((values[mid-1] + values[mid]) / 2, 2)
+    return {
+        'count': len(rows),
+        'beat_closing': sum(1 for r in rows if r['clv'] > 0),
+        'equal_closing': sum(1 for r in rows if r['clv'] == 0),
+        'below_closing': sum(1 for r in rows if r['clv'] < 0),
+        'beat_rate': round(sum(1 for r in rows if r['clv'] > 0) / len(rows), 4) if rows else None,
+        'average_clv_percent': round(sum(values) / len(values), 2) if values else None,
+        'median_clv_percent': median,
+        'estimative_excluded': estimative,
+        'note': ('CLV compară cota reală de la publicare cu ultima cotă reală '
+                 'înainte de start. Selecțiile estimative, fără cotă reală, '
+                 'sunt excluse — nu se inventează CLV din cota teoretică.'),
+    }
+
+
+
+async def annotate_today_signals(items):
+    """6.8.0: vreme + oboseală pentru selecțiile de azi neîncepute.
+
+    Se calculează la deschidere/actualizare, fără rescrierea selecțiilor
+    și fără atingerea istoricului; meciurile începute nu primesc semnale
+    noi. Revizuirea biletului rămâne regula 6.6.0.
+    """
+    now=datetime.now(timezone.utc)
+    pending=[p for p in items or [] if utc(p.get('kickoff')) and utc(p['kickoff'])>now]
+    if not pending:
+        return items
+    try:
+        attach_cached_signals(pending)  # oboseală + vreme din cache, fără apeluri
+    except Exception:
+        logger.warning('Fatigue signal attach failed; selections unchanged.')
+    try:
+        await free_sources.annotate_weather(sys.modules[__name__],pending,VENUE_COORDS)
+    except Exception:
+        logger.warning('Weather annotation failed; selections unchanged.')
+    for p in pending:
+        decorate_selection_value(p) if 'probability' in p else calibration.decorate(p)
+    return items
 
 def ticket_variant(name, label, selections, note):
     selections = [decorate_selection_value(dict(x)) for x in selections]
@@ -1759,7 +1887,46 @@ def attach_cached_signals(candidates):
                 ratings = snap['ratings']; break
     except Exception:
         ratings = {}
+    # 6.8.0: oboseală din analiza salvată + vreme din cache (fără apeluri
+    # noi la publicare; vremea se calculează la deschidere/actualizare și
+    # rămâne în cache pentru selecțiile următoare).
+    fatigue_by_match={}
+    try:
+        mids=list({p.get('match_id') for p in candidates if p.get('match_id') is not None})
+        if mids:
+            with db() as con:
+                for table in ('match_analysis','match_analysis_extra'):
+                    for i in range(0,len(mids),200):
+                        batch=mids[i:i+200]
+                        for r in con.execute('SELECT match_id,payload FROM '+table+' WHERE match_id IN ('+','.join('?' for _ in batch)+')',batch):
+                            if r['match_id'] in fatigue_by_match: continue
+                            try:
+                                teams=json.loads(r['payload']).get('teams') or []
+                            except (ValueError,TypeError,AttributeError):
+                                continue
+                            if len(teams)==2:
+                                fatigue_by_match[r['match_id']]={
+                                    side:{'team':t.get('name'),'rest_days':t.get('rest_days'),
+                                          'games_7d':t.get('games_7d'),'games_14d':t.get('games_14d')}
+                                    for side,t in zip(('home','away'),teams)}
+    except Exception:
+        fatigue_by_match={}
     for p in candidates:
+        if p.get('fatigue') is None and fatigue_by_match.get(p.get('match_id')):
+            p['fatigue']=fatigue_by_match[p['match_id']]
+        if p.get('weather') is None:
+            try:
+                kickoff=utc(p.get('kickoff'))
+                if kickoff:
+                    cached_weather=cache_read(cache_key('weather-match-v1',{
+                        'home':free_sources.team_key(sys.modules[__name__],p.get('home_team')),
+                        'away':free_sources.team_key(sys.modules[__name__],p.get('away_team')),
+                        'kickoff':kickoff.isoformat()}))
+                    if cached_weather and cached_weather.get('weather'):
+                        p['weather']=cached_weather['weather']
+                        p['weather_risk']=free_sources.weather_risk(p.get('selection'),p['weather'])
+            except Exception:
+                pass
         if ratings and p.get('clubelo_difference') is None:
             h = ratings.get(free_sources.team_key(sys.modules[__name__], p.get('home_team')))
             v = ratings.get(free_sources.team_key(sys.modules[__name__], p.get('away_team')))
@@ -1853,30 +2020,48 @@ def _enrich_ticket_odds(con, day, now):
     if not row: return False
     selections=json.loads(row['selections'])
     if not selections: return False
-    if any(not utc(p.get('kickoff')) or utc(p['kickoff'])<=now for p in selections): return False
     prices=ticket_odds.read(sys.modules[__name__],day)
     # Biletul este deja publicat: cota reală se atașează chiar dacă e sub
     # pragul de publicare (ex. „marchează” ~1,10), ca utilizatorul să vadă
     # prețul real și valoarea estimată. Pragul TICKET_MIN_ODDS rămâne la
     # alegerea inițială a unui bilet cu cote reale.
     minimum=1.01
-    quotes=[ticket_odds.for_candidate(prices,p,now,minimum) for p in selections]
-    if not any(quotes): return False
+    # 6.7.0: per selecție. Meciurile începute își îngheață cota de
+    # închidere (ultima cotă reală dinainte de start); cele neîncepute
+    # continuă să primească cote reale chiar dacă altele au început.
+    quotes=[ticket_odds.for_candidate(prices,p,now,minimum)
+            if utc(p.get('kickoff')) and utc(p['kickoff'])>now else []
+            for p in selections]
+    frozen=False
+    for p in selections:
+        kickoff=utc(p.get('kickoff'))
+        updated=utc(p.get('odds_updated_at'))
+        last=_valid_odds(p.get('last_odds')) or _valid_odds(p.get('odds'))
+        if (kickoff and kickoff<=now and not _valid_odds(p.get('closing_odds'))
+                and last and updated and updated<kickoff):
+            p['closing_odds']=last; p['closing_odds_at']=p.get('odds_updated_at')
+            decorate_selection_value(p); frozen=True
+    if not any(quotes):
+        if frozen:
+            con.execute("UPDATE daily_tickets SET selections=? WHERE local_date=?",
+                        (json.dumps(selections,ensure_ascii=False),day.isoformat()))
+        return frozen
     # Preferăm același operator pentru tot biletul; dacă niciun operator nu
     # acoperă toate selecțiile (frecvent la piețele „marchează”), atașăm cea
     # mai bună cotă reală per selecție, cu operatorul afișat la fiecare, și
     # cotele reale parțiale unde există. Nimic nu se inventează.
-    common=set.intersection(*({q['bookmaker_id'] for q in qs} for qs in quotes)) if all(quotes) else set()
+    quoted=[qs for qs in quotes if qs]
+    common=set.intersection(*({q['bookmaker_id'] for q in qs} for qs in quoted)) if quoted and len(quoted)==len([p for p in selections if utc(p.get('kickoff')) and utc(p['kickoff'])>now]) else set()
     def product(book):
         total=1.0
-        for qs in quotes:
+        for qs in quoted:
             total*=next(q['odds'] for q in qs if q['bookmaker_id']==book)
         return total
     existing_book=selections[0].get('bookmaker_id')
     book=None
     if common:
-        book=existing_book if existing_book in common and all(p.get('bookmaker_id')==existing_book for p in selections) else max(common,key=product)
-    changed=False
+        book=existing_book if existing_book in common and all(p.get('bookmaker_id')==existing_book for p,q_ in zip(selections,quotes) if q_) else max(common,key=product)
+    changed=frozen
     for p,qs in zip(selections,quotes):
         if not qs: continue
         q=dict(next(q for q in qs if q['bookmaker_id']==book)) if book else dict(max(qs,key=lambda x:x['odds']))
@@ -2135,6 +2320,16 @@ async def daily_tickets(offset:int=0, limit:int=30):
     preview=[p for p in alternatives if p['model_eligible']]
     alternatives=[p for p in alternatives if not p['model_eligible']] if preview else alternatives
     summary={k:sum(r['status']==k for r in rows+([current] if current else [])) for k in ('WON','LOST','PENDING')}
+    # 6.7.0: risc echipe de start pe biletul de azi + preview/alternative,
+    # doar în fereastra de 90 min; istoricul nu se atinge.
+    try:
+        await free_sources.annotate_lineup_risk(
+            sys.modules[__name__],
+            (current['selections'] if current else []) + preview + alternatives)
+    except Exception:
+        logger.warning('Lineup risk annotation failed; ticket unchanged.')
+    await annotate_today_signals(
+        (current['selections'] if current else []) + preview + alternatives)
     variants,variants_note=ticket_variants(current['selections'] if current else preview)
     schedule_ticket_notifications()
     return {'local_date':today,'today':current,'alternatives':alternatives,'preview':preview,'ticket_max_matches':DAILY_TICKET_MAX,'ticket_min_probability':TICKET_MIN_PROBABILITY,'ticket_min_stress':TICKET_MIN_STRESS,'odds_notice':price_info['notice'],'variants':variants,'variants_note':variants_note,'min_odds':TICKET_MIN_ODDS,'history':rows[offset:offset+limit], 'total':len(rows),'offset':offset,'limit':limit,'summary':summary,'refresh_in_progress':refresh_lock.locked(),'refresh':latest_refresh()}
@@ -2529,6 +2724,24 @@ def history_stats():
     Calibrarea este descriptivă: nu schimbă automat pragurile modelului.
     """
     today = day_bounds()[0]
+    # 6.8.0: cache 5 minute, invalidat automat când se schimbă numărul
+    # de pronosticuri/bilete/evaluate; prima deschidere nu mai recalculează.
+    try:
+        with db() as con:
+            signature = con.execute(
+                "SELECT (SELECT COUNT(*) FROM predictions),"
+                "(SELECT COUNT(*) FROM predictions WHERE status IN ('WON','LOST')),"
+                "(SELECT COUNT(*) FROM euro_predictions),"
+                "(SELECT COUNT(*) FROM euro_predictions WHERE status IN ('WON','LOST')),"
+                "(SELECT COUNT(*) FROM daily_tickets)").fetchone()
+        stats_key = cache_key('history-stats-v1',
+                              {'day': today.isoformat(),
+                               'sig': '-'.join(str(x) for x in signature)})
+        cached_stats = cache_read(stats_key)
+        if cached_stats is not None:
+            return cached_stats
+    except Exception:
+        stats_key = None
     with db() as con:
         rows = unified_prediction_rows(con)
         ticket_rows = con.execute(
@@ -2546,6 +2759,8 @@ def history_stats():
         ticket_summary = _status_summary(period_tickets)
         ticket_summary['selections'] = _status_summary(
             [p for t in period_tickets for p in t['selections']])
+        ticket_summary['clv'] = clv_summary(
+            [p for t in period_tickets for p in t['selections']])
         periods[str(days)] = {
             'days': days, 'from': cutoff.isoformat(), 'to': today.isoformat(),
             'predictions': _status_summary(period_rows),
@@ -2555,8 +2770,14 @@ def history_stats():
             'tickets': ticket_summary,
             'calibration': calibration_buckets(period_rows),
         }
-    return {'local_date': today.isoformat(), 'periods': periods,
+    result = {'local_date': today.isoformat(), 'periods': periods,
             'note': 'Ratele sunt descriptive, pe eșantioane uneori mici și selecții corelate din același meci; calibrarea nu ajustează automat pragurile modelului și nu garantează rezultate viitoare.'}
+    if stats_key:
+        try:
+            cache_write(stats_key, result, 300)
+        except Exception:
+            pass
+    return result
 
 
 def _csv_safe(value):
@@ -2568,6 +2789,24 @@ def _csv_safe(value):
 def history_export_csv():
     """Export CSV descărcabil: pronosticuri + selecțiile biletelor, fără secrete."""
     today = day_bounds()[0]
+    # 6.8.0: cache 5 minute, invalidat automat când se schimbă numărul
+    # de pronosticuri/bilete/evaluate; prima deschidere nu mai recalculează.
+    try:
+        with db() as con:
+            signature = con.execute(
+                "SELECT (SELECT COUNT(*) FROM predictions),"
+                "(SELECT COUNT(*) FROM predictions WHERE status IN ('WON','LOST')),"
+                "(SELECT COUNT(*) FROM euro_predictions),"
+                "(SELECT COUNT(*) FROM euro_predictions WHERE status IN ('WON','LOST')),"
+                "(SELECT COUNT(*) FROM daily_tickets)").fetchone()
+        stats_key = cache_key('history-stats-v1',
+                              {'day': today.isoformat(),
+                               'sig': '-'.join(str(x) for x in signature)})
+        cached_stats = cache_read(stats_key)
+        if cached_stats is not None:
+            return cached_stats
+    except Exception:
+        stats_key = None
     with db() as con:
         rows = unified_prediction_rows(con)
         tickets = ticket_views(con, con.execute(
@@ -2578,13 +2817,14 @@ def history_export_csv():
     writer.writerow(['record_type', 'local_date', 'kickoff', 'competition', 'home_team',
                      'away_team', 'market', 'selection', 'probability', 'status',
                      'actual_result', 'model_version', 'source', 'odds', 'bookmaker',
-                     'fair_odds', 'edge_percent', 'first_odds', 'last_odds'])
+                     'fair_odds', 'edge_percent', 'first_odds', 'last_odds',
+                     'closing_odds', 'clv_percent', 'beat_closing'])
     for r in sorted(rows, key=lambda x: (x['local_date'], str(x['kickoff']))):
         writer.writerow([_csv_safe(v) for v in (
             'prediction', r['local_date'].isoformat(), r['kickoff'], r['competition'],
             r['home_team'], r['away_team'], r['market'], r['selection'],
             r['probability'], r['status'], r['actual_result'], r['model_version'],
-            r['source'], '', '', '', '', '', '')])
+            r['source'], '', '', '', '', '', '', '', '', '')])
     for t in tickets:
         for x in t['selections']:
             writer.writerow([_csv_safe(v) for v in (
@@ -2593,7 +2833,8 @@ def history_export_csv():
                 x.get('probability'), x.get('status'), x.get('actual_result'),
                 x.get('model_version'), x.get('source') or 'Biletul zilei',
                 x.get('odds'), x.get('bookmaker'), x.get('fair_odds'),
-                x.get('edge_percent'), x.get('first_odds'), x.get('last_odds'))])
+                x.get('edge_percent'), x.get('first_odds'), x.get('last_odds'),
+                x.get('closing_odds'), x.get('clv_percent'), x.get('beat_closing'))])
     return Response(output.getvalue(), media_type='text/csv; charset=utf-8',
                     headers={'Content-Disposition':
                              'attachment; filename="istoric-football-intelligence.csv"'})
@@ -2822,6 +3063,7 @@ def analysis_summary(m,games,mixed,national,now):
                       'home':split(tid,1),'away':split(tid,2),'all':split(tid),
                       'windows':{str(n):split(tid,limit=n) for n in (5,10,20)},'form':team_form(games,tid)[1],
                       'rest_days':round((kickoff-rows[-1][0]).total_seconds()/86400,1) if rows and kickoff else None,
+                      'games_7d':sum(bool(kickoff) and 0<(kickoff-g[0]).total_seconds()<=7*86400 for g in rows),
                       'games_14d':sum(0<=(now-g[0]).total_seconds()<14*86400 for g in rows)})
     return {'teams':teams,'sample':len(games),'mixed':mixed,'national':national,'as_of':now.isoformat(),
             'h2h_count':sum({g[1],g[2]}=={h,a} for g in games),'note':'ELO local orientativ: 1500 inițial, K=20, avantaj acasă 60 (0 pentru naționale). Nu este clasament global și nu modifică probabilitățile.'}
@@ -2955,6 +3197,10 @@ async def add_free_context(m, out):
         hl=None
     if hl:
         out['highlightly']={'source':hl['source'],'notice':hl.get('notice')}
+        if hl.get('referee') and not out.get('referee_info'):
+            out['referee_info']=hl['referee']
+            if hl['referee'].get('name') and not out.get('referee'):
+                out['referee']=hl['referee']['name']
         if hl.get('lineups') and not out.get('lineups'):
             out['lineups']=hl['lineups']
         if hl.get('injuries'):
@@ -2964,9 +3210,18 @@ async def add_free_context(m, out):
         if hl.get('notice'):
             out.setdefault('notices',[]).append(hl['notice'])
     try:
-        out['badges']=await free_sources.badges(sys.modules[__name__],[home,away])
+        profiles=await free_sources.team_profiles(sys.modules[__name__],[home,away])
+        out['team_profiles']=profiles
+        out['badges']={k:(v or {}).get('badge') for k,v in profiles.items()}
     except Exception:
         out['badges']={}
+    if not out.get('referee_info'):
+        # Doar numele, dacă o sursă îl dă; statisticile lipsesc gratuit.
+        out['referee_info']=free_sources.parse_referee(
+            {'referee':out.get('referee')}) or {
+            'name':None,'stats':None,
+            'note':'Arbitrul și statisticile lui (cartonașe/penalty-uri) nu '
+                   'sunt disponibile în sursele gratuite conectate.'}
     return out
 
 
@@ -2975,13 +3230,17 @@ async def team_badges(teams: str = ''):
     names=[x.strip() for x in teams.split(',') if x.strip()][:40]
     if any(len(x)>80 for x in names):
         raise HTTPException(400,'Nume de echipă prea lung.')
-    return {'badges':await free_sources.badges(sys.modules[__name__],names),
-            'source':'TheSportsDB'}
+    profiles=await free_sources.team_profiles(sys.modules[__name__],names)
+    return JSONResponse(
+        {'badges':{k:(v or {}).get('badge') for k,v in profiles.items()},
+         'profiles':profiles,'source':'TheSportsDB'},
+        headers={'Cache-Control':'public, max-age=86400'})
 
 
 @app.get('/api/history/backtest')
 async def history_backtest():
-    return await free_sources.fdco_backtest(sys.modules[__name__])
+    return JSONResponse(await free_sources.fdco_backtest(sys.modules[__name__]),
+                        headers={'Cache-Control':'public, max-age=3600, stale-while-revalidate=86400'})
 
 @app.get('/api/analysis/{mid}')
 async def advanced_analysis(mid: str):
@@ -3163,6 +3422,61 @@ def export_archive():
         tickets=ticket_views(con,con.execute('SELECT * FROM daily_tickets ORDER BY local_date').fetchall())
         euro=[{**json.loads(r['payload']),'status':r['status'],'actual_result':r['actual_result']} for r in con.execute('SELECT * FROM euro_predictions ORDER BY kickoff')]
     return JSONResponse({'format':'football-predictions-v1','euro_predictions':euro,'exported_at':datetime.now(timezone.utc).isoformat(),'predictions':rows,'daily_tickets':tickets},headers={'Content-Disposition':'attachment; filename="istoric-pronosticuri.json"','Cache-Control':'no-store'})
+
+
+@app.get('/api/history/backup.json')
+def history_backup():
+    """Copie completă descărcabilă a istoricului (6.8.0).
+
+    Pronosticuri, euro, bilete cu selecții și revizuiri, fără secrete,
+    fără cache și fără chei API. Programarea săptămânală se face separat;
+    aici e doar exportul, oricând, dintr-un click.
+    """
+    with db() as con:
+        predictions_rows=[dict(r) for r in con.execute('SELECT * FROM predictions ORDER BY id')]
+        euro_rows=[]
+        for r in con.execute('SELECT * FROM euro_predictions ORDER BY kickoff'):
+            row=dict(r)
+            try:
+                row['payload']=json.loads(row['payload'])
+            except (ValueError,TypeError):
+                pass
+            euro_rows.append(row)
+        ticket_rows=[]
+        for r in con.execute('SELECT * FROM daily_tickets ORDER BY local_date'):
+            row=dict(r)
+            for field in ('selections','revision'):
+                try:
+                    row[field]=json.loads(row[field]) if row.get(field) else None
+                except (ValueError,TypeError):
+                    pass
+            ticket_rows.append(row)
+        try:
+            tickets=ticket_views(con,con.execute(
+                'SELECT * FROM daily_tickets ORDER BY local_date').fetchall())
+        except Exception:
+            tickets=[]  # tabelele brute de mai sus sunt copia completă
+    tables={'predictions':predictions_rows,'euro_predictions':euro_rows,
+            'daily_tickets':ticket_rows}
+    checksum=hashlib.sha256(json.dumps(
+        tables,ensure_ascii=False,sort_keys=True,default=str).encode()).hexdigest()
+    return JSONResponse({
+        'format':'football-history-backup-v2',
+        'app_version':APP_VERSION,
+        'exported_at':datetime.now(timezone.utc).isoformat(),
+        'counts':{k:len(v) for k,v in tables.items()},
+        'checksum_sha256':checksum,
+        'instructions':('Păstrează fișierul într-un loc sigur (ex. Google Drive). '
+                        'Conține tot istoricul: pronosticuri, estimări europene, '
+                        'bilete cu selecții și revizuiri. Nu conține parole sau '
+                        'chei API. Pentru restaurare, datele se reimportă în '
+                        'aceleași tabele (predictions, euro_predictions, '
+                        'daily_tickets); verifică checksum-ul SHA-256 al '
+                        'câmpului tables înainte de import.'),
+        'tables':tables,
+        'daily_tickets_view':tickets,
+    },headers={'Content-Disposition':'attachment; filename="istoric-complet-football.json"',
+               'Cache-Control':'no-store'})
 
 @app.get('/api/admin/backup')
 def admin_backup(x_admin_token:Optional[str]=Header(default=None)):
