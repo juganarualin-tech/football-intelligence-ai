@@ -35,36 +35,51 @@ def take():
         row=c.execute('INSERT INTO api_usage(usage_key,requests) VALUES(?,1) ON CONFLICT(usage_key) DO UPDATE SET requests=api_usage.requests+1 WHERE api_usage.requests<? RETURNING requests',(quota_key(),LIMIT)).fetchone()
         if row is None: raise HTTPException(429,'Limita zilnică locală PitchAPI a fost atinsă.')
 
-async def get(path,params=None,ttl=900):
+inflight={}
+
+async def _fetch(path,params,ttl,k):
+    """Un singur apel per cheie; fără lock global pe rețea (6.10.0)."""
     global blocked_until
-    if not KEY: raise HTTPException(503,'Configurează PITCHAPI_KEY în Render.')
-    a=api_module(); params=params or {}; k=a.cache_key('pitch:'+hashlib.sha256(KEY.encode()).hexdigest()+path,params)
-    cached=a.cache_read(k)
+    a=api_module()
+    cached=await asyncio.to_thread(a.cache_read,k)
     if cached is not None: return cached
     async with lock:
-        cached=a.cache_read(k)
-        if cached is not None: return cached
         now=time.monotonic()
-        if now<blocked_until: raise HTTPException(429,'PitchAPI temporar în pauză; încearcă mai târziu.')
+        if now<blocked_until: raise HTTPException(429,'PitchAPI temporar în pauză; se folosesc datele salvate.')
         while calls and calls[0]<=now-60: calls.popleft()
-        if len(calls)>=45: raise HTTPException(429,'Limita locală pe minut a fost atinsă.')
-        take(); calls.append(now)
-        try:
-            async with httpx.AsyncClient(timeout=12,follow_redirects=False) as client:
-                r=await client.get(BASE+path,params=params,headers={'X-API-KEY':KEY})
-        except httpx.HTTPError: raise HTTPException(503,'PitchAPI momentan indisponibil.')
-        if r.status_code==429:
-            try: delay=int(r.headers.get('Retry-After','60'))
-            except ValueError: delay=60
-            blocked_until=time.monotonic()+max(60,min(delay,86400))
-        if r.status_code!=200:
-            messages={401:'Cheie PitchAPI invalidă sau cont suspendat.',403:'Date în afara planului gratuit sau acces refuzat.',404:'Date nepublicate sau indisponibile pentru acest meci.',429:'Limita PitchAPI a fost atinsă.'}
-            if r.status_code==401: blocked_until=time.monotonic()+900
-            raise HTTPException(r.status_code if r.status_code in messages else 503,messages.get(r.status_code,'PitchAPI momentan indisponibil.'))
-        try: data=r.json()['data']
-        except (ValueError,KeyError,TypeError): raise HTTPException(502,'Răspuns PitchAPI nevalid.')
-        if not isinstance(data,(dict,list)): raise HTTPException(502,'Format PitchAPI nevalid.')
-        a.cache_write(k,data,ttl); return data
+        if len(calls)>=45: raise HTTPException(429,'Limita locală PitchAPI pe minut a fost atinsă; se folosesc datele salvate.')
+        calls.append(now)
+    await asyncio.to_thread(take)
+    try:
+        async with httpx.AsyncClient(timeout=6,follow_redirects=False) as client:
+            r=await client.get(BASE+path,params=params,headers={'X-API-KEY':KEY})
+    except httpx.HTTPError: raise HTTPException(503,'PitchAPI nu a răspuns la timp; se folosesc datele salvate.')
+    if r.status_code==429:
+        try: delay=int(r.headers.get('Retry-After','60'))
+        except ValueError: delay=60
+        blocked_until=time.monotonic()+max(60,min(delay,86400))
+    if r.status_code!=200:
+        messages={401:'Cheie PitchAPI invalidă sau cont suspendat.',403:'Date în afara planului gratuit sau acces refuzat.',404:'Date nepublicate sau indisponibile pentru acest meci.',429:'Limita PitchAPI a fost atinsă.'}
+        if r.status_code==401: blocked_until=time.monotonic()+900
+        raise HTTPException(r.status_code if r.status_code in messages else 503,messages.get(r.status_code,'PitchAPI momentan indisponibil.'))
+    try: data=r.json()['data']
+    except (ValueError,KeyError,TypeError): raise HTTPException(502,'Răspuns PitchAPI nevalid.')
+    if not isinstance(data,(dict,list)): raise HTTPException(502,'Format PitchAPI nevalid.')
+    await asyncio.to_thread(a.cache_write,k,data,ttl)
+    return data
+
+async def get(path,params=None,ttl=900):
+    if not KEY: raise HTTPException(503,'Configurează PITCHAPI_KEY în Render.')
+    a=api_module(); params=params or {}
+    k=a.cache_key('pitch:'+hashlib.sha256(KEY.encode()).hexdigest()+path,params)
+    cached=await asyncio.to_thread(a.cache_read,k)
+    if cached is not None: return cached
+    job=inflight.get(k)
+    if job is None or job.done():
+        job=asyncio.create_task(_fetch(path,params,ttl,k))
+        inflight[k]=job
+        job.add_done_callback(lambda _j,kk=k: inflight.pop(kk,None))
+    return await asyncio.wait_for(asyncio.shield(job),timeout=10)
 
 async def section(mid,part):
     valid_id(mid,'m')
@@ -266,9 +281,11 @@ async def recent(match):
             if not t or t>=cutoff or r.get('status')!='finished': continue
             if tid and any((r.get(s+'_team') or {}).get('id')==tid for s in ('home','away')): games.append(r)
         games=sorted(games,key=lambda r:a.utc(r['time_utc']),reverse=True)[:5]; values=defaultdict(list); n=0
-        for r in games:
-            try: blocks=stats_blocks(await section(r['id'],'stats'))
-            except HTTPException: continue
+        async def _blocks(r):
+            try: return r,stats_blocks(await asyncio.wait_for(section(r['id'],'stats'),timeout=8))
+            except Exception: return r,None
+        for r,blocks in await asyncio.gather(*(_blocks(r) for r in games)):
+            if blocks is None: continue
             if len(blocks)!=2: continue
             idx=0 if (r.get('home_team') or {}).get('id')==tid else 1
             own=blocks[idx]['values']; other=blocks[1-idx]['values']; n+=bool(own)
@@ -288,13 +305,17 @@ async def enrich(m,out):
         out['notices'].append(report.get('reason','Asociere PitchAPI indisponibilă.')+''); return out
     out['notices'].append(report['reason']+' · diferență de oră '+str(report['difference_minutes'])+' min.')
     mid=match['id']; out['pitch_id']=mid
-    for part in ('summary','lineups','stats'):
-        try:
-            d=await section(mid,part)
-            if part=='summary': out.update(venue=d.get('stadium'),referee=d.get('referee'))
-            elif part=='lineups': out['lineups']=lineups(d)
-            else: out['statistics']=stats_blocks(d)
-        except HTTPException as e: out['notices'].append(part+': '+str(e.detail))
-    try: out['recent_statistics']=await recent(match)
-    except HTTPException as e: out['notices'].append('Medii istorice PitchAPI: '+str(e.detail))
+    # 6.10.0: secțiunile în paralel, cu deadline; o secțiune lentă nu
+    # mai blochează analiza întreagă.
+    async def _part(part):
+        try: return part,await asyncio.wait_for(section(mid,part),timeout=8),None
+        except Exception as e: return part,None,e
+    for part,d,e in await asyncio.gather(*(_part(p) for p in ('summary','lineups','stats'))):
+        if e is not None:
+            out['notices'].append(part+': '+(str(e.detail) if isinstance(e,HTTPException) else 'indisponibil momentan'))
+        elif part=='summary': out.update(venue=d.get('stadium'),referee=d.get('referee'))
+        elif part=='lineups': out['lineups']=lineups(d)
+        else: out['statistics']=stats_blocks(d)
+    try: out['recent_statistics']=await asyncio.wait_for(recent(match),timeout=12)
+    except Exception as e: out['notices'].append('Medii istorice PitchAPI: '+(str(e.detail) if isinstance(e,HTTPException) else 'indisponibile momentan'))
     out['quota']=quota(); return out

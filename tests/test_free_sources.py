@@ -191,7 +191,17 @@ async def fdco_text(url, params=None, headers=None):
             '12/12/2026,A,B,2,1,2.0,3.4,3.8\n')
 fs._http_text = fdco_text
 app.cache.clear()
-backtest = asyncio.run(fs.fdco_backtest(app))
+async def fdco_first():
+    # 6.10.0: primul calcul rulează în fundal, răspunsul e placeholder rapid
+    first = await fs.fdco_backtest(app)
+    assert first.get('refreshing'), first
+    for _ in range(50):
+        await asyncio.sleep(0.1)
+        out = await fs.fdco_backtest(app)
+        if out['total']['matches'] == 33:
+            return out
+    return out
+backtest = asyncio.run(fdco_first())
 assert backtest['total']['matches'] == 33 and len(fetches) == 33
 asyncio.run(fs.fdco_backtest(app))
 assert len(fetches) == 33, 'al doilea apel trebuie servit din cache-ul săptămânal'

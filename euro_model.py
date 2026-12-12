@@ -29,7 +29,11 @@ def extended_probabilities(a,scores):
 
 def options(a,p):
     """Use immutable saved probabilities, never re-fit old forecasts with later outcomes."""
-    if isinstance(p.get('variants'),list): return [dict(v) for v in p['variants']]
+    if isinstance(p.get('variants'),list):
+        out=[dict(v) for v in p['variants']]
+        for v in out:
+            if hasattr(a,'calibration'): a.calibration.decorate(v)
+        return out
     q=p.get('probabilities') or {}; q=dict(q)
     if all(isinstance(q.get(k),(float,int)) for k in ('1','X','2')):
         for k in ('1X','X2','12'): q.setdefault(k,sum(q[c] for c in k))
@@ -54,7 +58,9 @@ def options(a,p):
         if not eligible: continue
         k=max(eligible,key=lambda k:(q[k],k)); prob=min(1.,q[k]); low=stress.get(k)
         candidates.append({'market':market_name(family),'selection':k,'probability':prob,'scenario_min':min(prob,low) if isinstance(low,(int,float)) else None})
-    return sorted(candidates,key=lambda x:(-x['probability'],x['selection']))[:5]
+    for v in candidates:
+        if hasattr(a,'calibration'): a.calibration.decorate(v)
+    return sorted(candidates,key=lambda x:(-(x.get('selection_score') or x['probability']),x['selection']))[:5]
 
 
 def scenario_min(a,lh,la,rhos,additional=()):

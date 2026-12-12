@@ -114,7 +114,7 @@ def _same_match(a, home1, away1, home2, away2):
 
 
 # ---------------------------------------------------------------- HTTP (injectabil în teste)
-async def _http_get(url, params=None, headers=None, timeout=20):
+async def _http_get(url, params=None, headers=None, timeout=6):
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
         r = await client.get(url, params=params or {}, headers=headers or {})
     r.raise_for_status()
@@ -738,12 +738,15 @@ async def _fdco_compute(a, seasons):
         per_league_rows.setdefault((code, name), []).extend(rows)
         if failure:
             failures.append(failure)
-    per_league, all_rows = [], []
-    for (code, name), rows in per_league_rows.items():
-        stats = fdco_market_stats(rows)
-        if stats['matches']:
-            per_league.append({'code': code, 'league': name, **stats})
-            all_rows.extend(rows)
+    def _stats():
+        per_league, all_rows = [], []
+        for (code, name), rows in per_league_rows.items():
+            stats = fdco_market_stats(rows)
+            if stats['matches']:
+                per_league.append({'code': code, 'league': name, **stats})
+                all_rows.extend(rows)
+        return per_league, all_rows
+    per_league, all_rows = await asyncio.to_thread(_stats)
     return {'source': 'football-data.co.uk', 'seasons': seasons,
             'leagues': per_league, 'total': fdco_market_stats(all_rows),
             'failures': failures,
@@ -789,9 +792,27 @@ async def fdco_backtest(a):
                 'note': (stale.get('note') or '') +
                         ' Se afișează ultima versiune din cache; '
                         'reîmprospătarea rulează în fundal.'}
-    result, ok = await _fdco_compute(a, seasons)
-    a.cache_write(key, result, 7 * 86400 if ok else 3600)
-    return result
+    # 6.10.0: nici prima calculare nu blochează tab-ul Istoric.
+    if key not in _fdco_refreshing:
+        _fdco_refreshing.add(key)
+        async def compute():
+            try:
+                result, ok = await _fdco_compute(a, seasons)
+                a.cache_write(key, result, 7 * 86400 if ok else 3600)
+            except Exception:
+                pass
+            finally:
+                _fdco_refreshing.discard(key)
+        try:
+            asyncio.get_running_loop().create_task(compute())
+        except RuntimeError:
+            _fdco_refreshing.discard(key)
+    return {'source': 'football-data.co.uk', 'seasons': seasons,
+            'leagues': [], 'total': {'matches': 0, 'markets': []},
+            'failures': [], 'refreshing': True, 'stale': True,
+            'updated_at': datetime.now(timezone.utc).isoformat(),
+            'note': 'Calibrarea istorică se calculează în fundal; '
+                    'reîncarcă tab-ul peste câteva secunde.'}
 
 
 # ================================================================ TheSportsDB

@@ -159,7 +159,17 @@ async def fdco_text(url, params=None, headers=None):
 
 fs._http_text = fdco_text
 fake2 = FakeApp()
-result = asyncio.run(fs.fdco_backtest(fake2))
+async def fdco_first():
+    # 6.10.0: primul calcul rulează în fundal, răspunsul e placeholder rapid
+    first = await fs.fdco_backtest(fake2)
+    assert first.get('refreshing'), first
+    for _ in range(50):
+        await asyncio.sleep(0.1)
+        out = await fs.fdco_backtest(fake2)
+        if out['total']['matches'] == 33:
+            return out
+    return out
+result = asyncio.run(fdco_first())
 assert result['total']['matches'] == 33, result['total']
 key = fake2.cache_key('fdco-backtest-v2',
                       {'seasons': ','.join(fs.fdco_seasons())})
@@ -179,7 +189,7 @@ print('PASS viteză: backtest paralel + stale-while-revalidate')
 # --- app: versiune, backup complet, stats cache, badges profiles
 import app
 
-assert app.APP_VERSION == '6.9.0'
+assert app.APP_VERSION == '6.10.0'
 app.init_db()
 with app.db() as con:
     con.execute("INSERT INTO daily_tickets(local_date,created_at,selections) "
@@ -189,7 +199,7 @@ from fastapi.testclient import TestClient
 
 with TestClient(app.app) as client:
     health = client.get('/api/health').json()
-    assert health['version'] == '6.9.0'
+    assert health['version'] == '6.10.0'
     backup = client.get('/api/history/backup.json')
     assert backup.status_code == 200
     data = backup.json()
@@ -201,7 +211,7 @@ with TestClient(app.app) as client:
     stats2 = client.get('/api/history/stats').json()
     assert stats1 == stats2 and 'clv' in stats1['periods']['90']['tickets']
     home = client.get('/').text
-    assert '6.9.0' in home and 'backup.json' in home
+    assert '6.10.0' in home and 'backup.json' in home
     assert 'weatherHtml' in home and 'team-colour' in home
 print('PASS backup istoric complet + stats cache + UI 6.8.0')
 print('TOATE TESTELE 6.8.0 AU TRECUT')

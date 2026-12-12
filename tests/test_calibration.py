@@ -58,7 +58,7 @@ print('PASS backtest praguri fdco (mock):', stats['threshold_backtest'])
 
 # 4) Aplicația: praguri stricte + revizuire unică înainte de start, cu audit
 import app
-assert app.APP_VERSION == '6.9.0'
+assert app.APP_VERSION == '6.10.0'
 assert app.TICKET_MIN_PROBABILITY >= 0.82 and app.TICKET_MIN_STRESS >= 0.76
 # 0.81 nominal / 0.78 stress trecea vechiul prag, nu trece calibrat strict
 assert not app.ticket_eligible({'probability': 0.81, 'scenario_min': 0.78})
