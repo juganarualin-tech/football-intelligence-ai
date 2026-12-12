@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.10.1"
+APP_VERSION = "6.10.2"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -82,10 +82,17 @@ background_tasks = set()
 # externă lentă: răspuns din cache/date salvate (stale-while-revalidate),
 # reîmprospătare deduplicată în fundal, un singur job greu odată.
 EXTERNAL_TIMEOUT = 6.0
-TAB_WAIT_SECONDS = 3.0
-TAB_PRODUCER_TIMEOUT = 90.0
-REFRESH_DEADLINE_SECONDS = 360.0
-heavy_semaphore = asyncio.Semaphore(1)
+TAB_WAIT_SECONDS = 2.0
+TAB_PRODUCER_TIMEOUT = 40.0
+# 6.10.2: deadline mult mai scurt; pașii opționali sunt abandonați la timp,
+# iar repetarea în aceeași zi sare munca deja făcută (vezi _refresh_once).
+REFRESH_DEADLINE_SECONDS = 150.0
+REFRESH_ATTEMPT_TTL = 7200      # meci analizat azi: nu-l reanalizăm 2 ore
+REFRESH_MAX_COMPETITIONS = 16
+REFRESH_MAX_MATCHES = 60
+# Producătorii de tab sunt mai ales I/O; 3 în paralel nu mai lasă taburile
+# să aștepte în coadă unul după altul pe serverul gratuit.
+heavy_semaphore = asyncio.Semaphore(3)
 _tab_mem = {}
 _tab_jobs = {}
 _tab_errors = {}
@@ -305,18 +312,24 @@ def _tab_expire_all():
     for key, (fetched, payload) in list(_tab_mem.items()):
         _tab_mem[key] = (fetched - timedelta(days=3650), payload)
 
-async def _tab_run(key, producer, validate=None):
+async def _tab_run(key, producer, validate=None, heavy=True):
     try:
-        # Un singur job greu odată; refresh-ul are prioritate.
-        while refresh_lock.locked():
-            await asyncio.sleep(2)
-        await asyncio.wait_for(heavy_semaphore.acquire(), timeout=120)
+        if heavy:
+            # Producătorul rulează în fundal; răspunsul a fost deja servit
+            # din date salvate, deci coada nu blochează citirea. Așteptăm
+            # cel mult deadline-ul refresh-ului, apoi rulăm oricum.
+            waited = 0.0
+            while refresh_lock.locked() and waited < REFRESH_DEADLINE_SECONDS:
+                await asyncio.sleep(1)
+                waited += 1
+            await asyncio.wait_for(heavy_semaphore.acquire(), timeout=60)
         try:
             payload = await asyncio.wait_for(producer(),
                                              timeout=TAB_PRODUCER_TIMEOUT)
         finally:
-            heavy_semaphore.release()
-        if validate is not None and not validate(payload):
+            if heavy:
+                heavy_semaphore.release()
+        if validate is not None and not await _tab_valid(validate, payload):
             # 6.10.1: un placeholder/răspuns incomplet nu devine niciodată
             # cache „bun” și nu înlocuiește datele reale anterioare.
             raise ValueError('incomplete tab payload')
@@ -339,7 +352,16 @@ async def _tab_run(key, producer, validate=None):
     finally:
         _tab_jobs.pop(key, None)
 
-def _schedule_tab_refresh(key, producer, validate=None):
+async def _tab_valid(validate, payload):
+    # Validarea poate interoga DB (date salvate): niciodată pe bucla de
+    # evenimente, altfel un tab blochează toate celelalte răspunsuri.
+    try:
+        return bool(await asyncio.wait_for(
+            asyncio.to_thread(validate, payload), timeout=5))
+    except Exception:
+        return False
+
+def _schedule_tab_refresh(key, producer, validate=None, heavy=True):
     job = _tab_jobs.get(key)
     if job and not job.done():
         return job
@@ -347,13 +369,14 @@ def _schedule_tab_refresh(key, producer, validate=None):
     failed = _tab_errors.get(key)
     if failed and (datetime.now(timezone.utc) - failed[0]).total_seconds() < 60:
         return None
-    job = asyncio.create_task(_tab_run(key, producer, validate))
+    job = asyncio.create_task(_tab_run(key, producer, validate, heavy))
     _tab_jobs[key] = job
     background_tasks.add(job)
     job.add_done_callback(background_tasks.discard)
     return job
 
-async def tab_response(name, params, ttl, producer, fallback, validate=None):
+async def tab_response(name, params, ttl, producer, fallback, validate=None,
+                       heavy=True):
     """Stale-while-revalidate pentru taburi (6.10.0).
 
     - cache proaspăt: răspuns instant;
@@ -365,7 +388,7 @@ async def tab_response(name, params, ttl, producer, fallback, validate=None):
     """
     key = _tab_key(name, params)
     entry = await _tab_load(key)
-    if entry and validate is not None and not validate(entry[1]):
+    if entry and validate is not None and not await _tab_valid(validate, entry[1]):
         # Cache vechi/incomplet (ex. placeholder fără summary): îl ignorăm,
         # nu îl servim ca adevăr și nu îl lăsăm să acopere datele salvate.
         _tab_mem.pop(key, None)
@@ -374,18 +397,20 @@ async def tab_response(name, params, ttl, producer, fallback, validate=None):
     if entry:
         fetched, payload = entry
         fresh = (now - fetched).total_seconds() < ttl
-        job = None if fresh else _schedule_tab_refresh(key, producer, validate)
+        job = None if fresh else _schedule_tab_refresh(key, producer, validate, heavy)
         return _tab_decorate(payload, fetched.isoformat(), fresh,
                              bool(job and not job.done()))
-    job = _schedule_tab_refresh(key, producer, validate)
+    job = _schedule_tab_refresh(key, producer, validate, heavy)
     if job:
+        # În timpul refresh-ului răspundem imediat din date salvate;
+        # producătorul continuă în fundal fără să blocheze citirea.
+        wait = 0.0 if (heavy and refresh_lock.locked()) else TAB_WAIT_SECONDS
         try:
-            await asyncio.wait_for(asyncio.shield(job),
-                                   timeout=TAB_WAIT_SECONDS)
+            await asyncio.wait_for(asyncio.shield(job), timeout=wait)
         except (asyncio.TimeoutError, TimeoutError):
             pass
         entry = _tab_mem.get(key)
-        if entry and validate is not None and not validate(entry[1]):
+        if entry and validate is not None and not await _tab_valid(validate, entry[1]):
             entry = None
         if entry:
             return _tab_decorate(entry[1], entry[0].isoformat(), True,
@@ -393,7 +418,7 @@ async def tab_response(name, params, ttl, producer, fallback, validate=None):
     try:
         data = fallback() if callable(fallback) else fallback
         if asyncio.iscoroutine(data):
-            data = await asyncio.wait_for(data, timeout=max(TAB_WAIT_SECONDS, 8))  # fallback DB salvat: termen propriu, nu placeholder gol
+            data = await asyncio.wait_for(data, timeout=6)  # fallback DB salvat: termen propriu, nu placeholder gol
     except HTTPException:
         raise
     except Exception:
@@ -1426,7 +1451,7 @@ async def fetch_team_headlines(client, team, now, limit=NEWS_MAX_PER_TEAM):
 
 async def _daily_news_producer():
     today, start, end = day_bounds()
-    teams = todays_news_teams(start, end)
+    teams = await asyncio.to_thread(todays_news_teams, start, end)
     if not teams:
         return {"local_date": today.isoformat(), "teams": [], "source": "Google News RSS",
                 "updated_at": datetime.now(timezone.utc).isoformat()}
@@ -1534,7 +1559,7 @@ def standings_tables(data, target_ids):
 
 async def _daily_standings_producer():
     today, start, end = day_bounds()
-    picks = todays_standings_picks(start, end)
+    picks = await asyncio.to_thread(todays_standings_picks, start, end)
     result = {"local_date": today.isoformat(), "source": "football-data.org / API-Football",
               "competitions": [], "unresolved_matches": [], "match_count": len(picks)}
     try:
@@ -1613,9 +1638,35 @@ async def _daily_standings_producer():
 @app.get("/api/standings/today")
 async def daily_standings():
     today=day_bounds()[0]
+    def _standings_fallback():
+        # 6.10.2: fallback din meciurile salvate, nu placeholder gol.
+        _,start,end=day_bounds()
+        picks=todays_standings_picks(start,end)
+        groups={}
+        for pick in picks.values():
+            fixture={k:pick[k] for k in
+                     ('home_team','away_team','kickoff','competition')}
+            group=groups.setdefault(pick['competition'] or 'Competiție',
+                {'name':pick['competition'],'code':None,'matches':[],
+                 'target_teams':[],'tables':[],
+                 'error':'Clasamentul se încarcă în fundal; se afișează '
+                         'meciurile salvate.'})
+            group['matches'].append(fixture)
+            for name in (pick['home_team'],pick['away_team']):
+                if name not in group['target_teams']:
+                    group['target_teams'].append(name)
+        return {'local_date':today.isoformat(),
+                'competitions':list(groups.values()),
+                'unresolved_matches':[],'match_count':len(picks),
+                'source':'Date salvate',
+                'updated_at':datetime.now(timezone.utc).isoformat()}
     return await tab_response('standings',{'day':today.isoformat()},900,
         _daily_standings_producer,
-        {'local_date':today.isoformat(),'competitions':[],'unresolved_matches':[],'match_count':0})
+        lambda: asyncio.to_thread(_standings_fallback),
+        validate=lambda d:isinstance(d,dict)
+            and isinstance(d.get('competitions'),list)
+            and 'updated_at' in d
+            and (bool(d['competitions']) or not _saved_today_pick_matches()))
 
 async def _weather_producer(latitude: float, longitude: float, kickoff: Optional[str]=None):
     params={"latitude":latitude,"longitude":longitude,
@@ -1683,114 +1734,265 @@ async def refresh(x_admin_token=None):
         # Deadline total: lock-ul se eliberează mereu, starea devine error
         # cu motiv, iar datele salvate rămân intacte.
         raise HTTPException(503, 'Actualizarea a depășit timpul maxim ('
-                            + str(int(REFRESH_DEADLINE_SECONDS // 60))
-                            + ' minute) și a fost oprită. Datele salvate sunt păstrate; poți reîncerca.')
+                            + str(int(REFRESH_DEADLINE_SECONDS))
+                            + ' secunde) și a fost oprită. Datele salvate sunt păstrate; poți reîncerca.')
     finally:
         _tab_expire_all()
 
-async def _refresh_once():
-    now=datetime.now(timezone.utc)
-    today, day_start, day_end=day_bounds(now)
-    data=await combined_schedule(today,day_start,day_end)
-    settled=await asyncio.to_thread(settle_from_results,data['matches'])
-    fixtures=[m for m in data['matches'] if m.get('status') in ('TIMED','SCHEDULED') and utc(m.get('utcDate')) and utc(m['utcDate'])>now]
-    context=data.get('context_matches',[])
-    status_counts=defaultdict(int)
-    for m in data['matches']+context:
-        status_counts[str(m.get('status') or 'NECUNOSCUT')]+=1
-    groups=defaultdict(list)
-    for m in fixtures:
-        comp=m.get('competition') or {}; code=comp.get('code') or comp.get('id')
-        if code: groups[code].append(m)
-    updated=0; errors=list(data['notices']); below_threshold=0; mixed_matches=0
-    skipped=len(fixtures)-sum(map(len,groups.values())); rejection_counts=defaultdict(int); already_published=0
-    euro={'new':0,'insufficient':0,'notices':[]}
+def _refresh_attempted_key(today):
+    return cache_key('refresh-attempted-v6102',
+                     {'day': today.isoformat(), 'model': MODEL_VERSION})
+
+def _refresh_state_sync(today, day_start, day_end):
+    """Ce e deja făcut azi: meciuri publicate + meciuri deja analizate.
+
+    6.10.2: înainte, fiecare apăsare Actualizează reanaliza toate
+    meciurile nepublicate (istoric competiție + fit + vreme per meci),
+    deci depășea 6 minute pe serverul gratuit. Acum repetarea sare
+    munca deja făcută și rămâne verificare ușoară + decontare.
+    """
+    with db() as con:
+        published = {r['match_id'] for r in con.execute(
+            "SELECT DISTINCT match_id FROM predictions "
+            "WHERE julianday(kickoff)>=julianday(?) "
+            "AND julianday(kickoff)<julianday(?)",
+            (day_start.isoformat(), day_end.isoformat()))}
+        euro_saved = con.execute(
+            'SELECT COUNT(*) AS n FROM euro_predictions WHERE local_date=?',
+            (today.isoformat(),)).fetchone()['n']
+        ticket = con.execute(
+            'SELECT local_date FROM daily_tickets WHERE local_date=?',
+            (today.isoformat(),)).fetchone()
+    attempted = set()
     try:
-        pitch_matches=await asyncio.to_thread(remembered_pitch_matches,today)
-        await asyncio.to_thread(euro_model.settle,sys.modules[__name__],pitch_matches)
-        euro=await asyncio.wait_for(euro_model.generate(sys.modules[__name__],pitch_matches,today,datetime.now(timezone.utc)),timeout=120)
-        errors.extend(euro['notices'])
+        marker = cache_read(_refresh_attempted_key(today))
+        if isinstance(marker, dict):
+            attempted = {int(x) for x in marker.get('ids') or []}
+    except Exception:
+        attempted = set()
+    return published, attempted, euro_saved, bool(ticket)
+
+async def _refresh_once():
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    # Rezervăm timp pentru jurnal + cote + bilet la final.
+    budget_end = started + max(30.0, REFRESH_DEADLINE_SECONDS - 25)
+    def remaining():
+        return budget_end - loop.time()
+    now = datetime.now(timezone.utc)
+    today, day_start, day_end = day_bounds(now)
+    data = await combined_schedule(today, day_start, day_end)
+    settled = await asyncio.to_thread(settle_from_results, data['matches'])
+    fixtures = [m for m in data['matches']
+                if m.get('status') in ('TIMED', 'SCHEDULED')
+                and utc(m.get('utcDate')) and utc(m['utcDate']) > now]
+    context = data.get('context_matches', [])
+    status_counts = defaultdict(int)
+    for m in data['matches'] + context:
+        status_counts[str(m.get('status') or 'NECUNOSCUT')] += 1
+    published, attempted, euro_saved, ticket_saved = await asyncio.to_thread(
+        _refresh_state_sync, today, day_start, day_end)
+    already_published = sum(1 for m in fixtures if m.get('id') in published)
+    already_attempted = sum(1 for m in fixtures
+                            if m.get('id') in attempted
+                            and m.get('id') not in published)
+    groups = defaultdict(list)
+    for m in fixtures:
+        if m.get('id') in published or m.get('id') in attempted:
+            continue  # deja publicat/analizat azi: fără recalculare
+        comp = m.get('competition') or {}
+        code = comp.get('code') or comp.get('id')
+        if code:
+            groups[code].append(m)
+    # Competițiile cu startul cel mai apropiat întâi; plafon de siguranță
+    # pentru serverul slab, restul se amână cu mesaj clar.
+    ordered = sorted(groups.items(),
+                     key=lambda kv: min(str(m.get('utcDate') or '')
+                                        for m in kv[1]))
+    deferred = 0
+    if len(ordered) > REFRESH_MAX_COMPETITIONS:
+        deferred += sum(len(ms) for _, ms in ordered[REFRESH_MAX_COMPETITIONS:])
+        ordered = ordered[:REFRESH_MAX_COMPETITIONS]
+    updated = 0; errors = list(data['notices']); below_threshold = 0
+    mixed_matches = 0; rejection_counts = defaultdict(int)
+    skipped = len(fixtures) - already_published - already_attempted \
+        - sum(len(ms) for _, ms in groups.items())
+    newly_attempted = set()
+    euro = {'new': 0, 'insufficient': 0, 'notices': [],
+            'already_saved': euro_saved}
+    try:
+        pitch_matches = await asyncio.to_thread(remembered_pitch_matches, today)
+        await asyncio.to_thread(euro_model.settle, sys.modules[__name__],
+                                pitch_matches)
+        if euro_saved and ticket_saved:
+            # Generarea europeană de azi e deja făcută; nu descărcăm din
+            # nou istoricele PitchAPI la fiecare apăsare.
+            euro['skipped'] = 'deja generat azi'
+        elif remaining() > 45:
+            euro = await asyncio.wait_for(
+                euro_model.generate(sys.modules[__name__], pitch_matches,
+                                    today, datetime.now(timezone.utc)),
+                timeout=min(40.0, remaining() - 20))
+            errors.extend(euro['notices'])
+        else:
+            euro['notices'].append(
+                'Pronosticuri europene amânate: timp insuficient în '
+                'această actualizare.')
     except Exception:
         logger.exception('European forecasts')
         errors.append('Pronosticuri europene: calcul indisponibil.')
         euro['notices'].append('Calcul indisponibil; verifică logurile Render.')
-    for code, matches in groups.items():
-        await asyncio.sleep(0)  # 6.9.0: nu blocăm health/istoric/bilet
-        # Cups/national fixtures cannot qualify under 4.4.0; analysis remains available on demand.
-        if all(str((m.get('competition') or {}).get('type') or '').casefold() not in ('league','league competition') for m in matches):
-            below_threshold+=len(matches)
-            rejection_counts['competiție exclusă de model']+=len(matches)
+    processed = 0
+    weather_cache = {}
+    for code, matches in ordered:
+        await asyncio.sleep(0)  # nu blocăm health/istoric/bilet
+        if remaining() < 15 or processed >= REFRESH_MAX_MATCHES:
+            deferred += len(matches)
             continue
-        history=[]; history_failed=False
+        matches = matches[:REFRESH_MAX_MATCHES - processed]
+        # Cups/national fixtures cannot qualify under 4.4.0; analysis remains available on demand.
+        if all(str((m.get('competition') or {}).get('type') or '').casefold()
+               not in ('league', 'league competition') for m in matches):
+            below_threshold += len(matches)
+            rejection_counts['competiție exclusă de model'] += len(matches)
+            newly_attempted.update(m['id'] for m in matches
+                                   if type(m.get('id')) is int)
+            processed += len(matches)
+            continue
+        history = []; history_failed = False
         try:
-            history=await asyncio.wait_for(competition_history(code,today),timeout=15)
+            history = await asyncio.wait_for(
+                competition_history(code, today),
+                timeout=max(3.0, min(8.0, remaining())))
         except Exception as exc:
-            history_failed=True; logger.warning('History %s: %s',code,type(exc).__name__)
-            errors.append(str(code)+': istoric competiție indisponibil')
-        games,fit,recent_fit=await asyncio.to_thread(_fit_competition,history,now)
+            history_failed = True
+            logger.warning('History %s: %s', code, type(exc).__name__)
+            errors.append(str(code) + ': istoric competiție indisponibil')
+        games, fit, recent_fit = await asyncio.to_thread(
+            _fit_competition, history, now)
         for m in matches:
+            processed += 1
             try:
-                h,a=team_id(m,'home'),team_id(m,'away')
-                comp=m.get('competition') or {}; n=str(comp.get('name') or '').casefold()
-                national=bool(comp.get('national')) or str(code) in {'WC','EC','UNL','CA'} or any(x in n for x in ('nations league','european championship','world cup qualification','world cup qualifiers','copa america','africa cup of nations'))
-                if 'club' in n: national=False
-                selected_games,selected_fit=games,fit; mixed=False
+                h, a = team_id(m, 'home'), team_id(m, 'away')
+                comp = m.get('competition') or {}
+                n = str(comp.get('name') or '').casefold()
+                national = bool(comp.get('national')) or str(code) in {'WC', 'EC', 'UNL', 'CA'} or any(x in n for x in ('nations league', 'european championship', 'world cup qualification', 'world cup qualifiers', 'copa america', 'africa cup of nations'))
+                if 'club' in n:
+                    national = False
+                selected_games, selected_fit = games, fit; mixed = False
                 if not h or not a or not (m.get('homeTeam') or {}).get('name') or not (m.get('awayTeam') or {}).get('name'):
-                    skipped+=1; continue
-                if national or not fit or any(len(team_form(games,t)[0])<MIN_TEAM_MATCHES for t in (h,a)):
+                    skipped += 1; continue
+                if national or not fit or any(len(team_form(games, t)[0]) < MIN_TEAM_MATCHES for t in (h, a)):
                     try:
-                        hh,aa=await asyncio.wait_for(asyncio.gather(team_history(h,today,national),team_history(a,today,national)),timeout=15)
-                        selected_games,selected_fit=await asyncio.to_thread(_fit_mixed,history+hh+aa,now,national); mixed=True
-                    except Exception as exc:
-                        # Istoricul vechi nu este șters la o eroare temporară de furnizor.
-                        if not fit or any(len(team_form(games,t)[0])<MIN_TEAM_MATCHES for t in (h,a)):
-                            skipped+=1
-                            msg=str(code)+': istoric echipe indisponibil'
-                            if msg not in errors: errors.append(msg)
-                            continue
+                        hh, aa = await asyncio.wait_for(
+                            asyncio.gather(team_history(h, today, national),
+                                           team_history(a, today, national)),
+                            timeout=max(3.0, min(8.0, remaining())))
+                        selected_games, selected_fit = await asyncio.to_thread(
+                            _fit_mixed, history + hh + aa, now, national)
+                        mixed = True
+                    except Exception:
+                        # Istoricul vechi nu este șters la o eroare temporară.
+                        if not fit or any(len(team_form(games, t)[0]) < MIN_TEAM_MATCHES for t in (h, a)):
+                            skipped += 1
+                            msg = str(code) + ': istoric echipe indisponibil'
+                            if msg not in errors:
+                                errors.append(msg)
+                            continue  # nemarcat: se reîncearcă la următoarea apăsare
                 try:
-                    await asyncio.to_thread(save_analysis,m,selected_games,mixed,national,now)
+                    await asyncio.to_thread(save_analysis, m, selected_games,
+                                            mixed, national, now)
                 except Exception as exc:
-                    logger.warning('Analysis snapshot: %s',type(exc).__name__)
-                if not selected_fit or any(len(team_form(selected_games,t)[0])<MIN_TEAM_MATCHES for t in (h,a)):
-                    skipped+=1
-                    if not history_failed: save_forecast(m,[])
+                    logger.warning('Analysis snapshot: %s', type(exc).__name__)
+                if not selected_fit or any(len(team_form(selected_games, t)[0]) < MIN_TEAM_MATCHES for t in (h, a)):
+                    skipped += 1
+                    if not history_failed and type(m.get('id')) is int:
+                        newly_attempted.add(m['id'])
                     continue
-                weather_note=await asyncio.wait_for(weather_for_match(m),timeout=8)
-                reasons=[]
-                picks=await asyncio.to_thread(choose_picks,m,selected_games,selected_fit,weather_note,mixed=mixed,national=national,recent_fit=recent_fit,rejection=reasons)
-                if mixed: mixed_matches+=1
+                venue = m.get('venue')
+                if venue in weather_cache:
+                    weather_note = weather_cache[venue]
+                elif venue in VENUE_COORDS and remaining() > 25:
+                    weather_note = await asyncio.wait_for(
+                        weather_for_match(m), timeout=5)
+                    weather_cache[venue] = weather_note
+                else:
+                    weather_note = 'Meteo: coordonate stadion indisponibile'
+                reasons = []
+                picks = await asyncio.to_thread(
+                    choose_picks, m, selected_games, selected_fit,
+                    weather_note, mixed=mixed, national=national,
+                    recent_fit=recent_fit, rejection=reasons)
+                if mixed:
+                    mixed_matches += 1
                 if not picks:
-                    below_threshold+=1
-                    for reason in reasons: rejection_counts[reason]+=1
-                saved=await asyncio.to_thread(save_forecast,m,picks)
-                if picks and not saved:
-                    with db() as con:
-                        if con.execute('SELECT id FROM predictions WHERE match_id=?',(m['id'],)).fetchone(): already_published+=1
-                updated+=saved
+                    below_threshold += 1
+                    for reason in reasons:
+                        rejection_counts[reason] += 1
+                saved = await asyncio.to_thread(save_forecast, m, picks)
+                updated += saved
+                if type(m.get('id')) is int:
+                    newly_attempted.add(m['id'])
             except Exception:
-                skipped+=1
-                msg=str(code)+': eroare la analiza unui meci'
-                if msg not in errors: errors.append(msg)
-                logger.exception('Refresh match %s',m.get('id'))
-    stamp=datetime.now(timezone.utc).isoformat()
-    details={"euro":euro,"settled":settled,"fixtures":len(fixtures),"schedule_total":len(data["matches"])+len(context),"context_only_matches":len(context),"schedule_statuses":dict(status_counts),
-             "source_counts":data.get("source_counts",{}),"new_predictions":updated,"skipped_matches":skipped,
-             "competition_errors":errors,"below_threshold_matches":below_threshold,
-             "mixed_history_matches":mixed_matches,"rejection_reasons":dict(rejection_counts),"already_published_matches":already_published,"sources":data["sources"],
-             "min_probability":MIN_PROBABILITY,"min_stress_probability":MIN_STRESS_PROBABILITY,"min_team_matches":MIN_TEAM_MATCHES,
-             "model":MODEL_VERSION,"app_version":APP_VERSION,"local_date":today.isoformat()}
-    with db() as con:
-        con.execute("INSERT INTO refresh_log(refreshed_at,status,details) VALUES(?,?,?)",
-                    (stamp,"PARTIAL" if skipped or errors or euro.get("insufficient") else "EMPTY" if not fixtures and not euro.get("new") and not euro.get("already_saved") else "OK",json.dumps(details)))
+                skipped += 1
+                msg = str(code) + ': eroare la analiza unui meci'
+                if msg not in errors:
+                    errors.append(msg)
+                logger.exception('Refresh match %s', m.get('id'))
+    if deferred:
+        errors.append(f'{deferred} meciuri amânate pentru următoarea '
+                      'actualizare (plafon de timp pe serverul gratuit).')
+    if newly_attempted:
+        try:
+            await asyncio.to_thread(
+                cache_write, _refresh_attempted_key(today),
+                {'ids': sorted(attempted | newly_attempted),
+                 'at': datetime.now(timezone.utc).isoformat()},
+                REFRESH_ATTEMPT_TTL)
+        except Exception:
+            pass
+    stamp = datetime.now(timezone.utc).isoformat()
+    details = {"euro": euro, "settled": settled, "fixtures": len(fixtures),
+               "schedule_total": len(data["matches"]) + len(context),
+               "context_only_matches": len(context),
+               "schedule_statuses": dict(status_counts),
+               "source_counts": data.get("source_counts", {}),
+               "new_predictions": updated, "skipped_matches": skipped,
+               "competition_errors": errors,
+               "below_threshold_matches": below_threshold,
+               "mixed_history_matches": mixed_matches,
+               "rejection_reasons": dict(rejection_counts),
+               "already_published_matches": already_published,
+               "already_attempted_matches": already_attempted,
+               "deferred_matches": deferred,
+               "light_repeat": bool(already_published or already_attempted)
+                               and not ordered,
+               "duration_seconds": round(loop.time() - started, 1),
+               "sources": data["sources"],
+               "min_probability": MIN_PROBABILITY,
+               "min_stress_probability": MIN_STRESS_PROBABILITY,
+               "min_team_matches": MIN_TEAM_MATCHES,
+               "model": MODEL_VERSION, "app_version": APP_VERSION,
+               "local_date": today.isoformat()}
+    def _log_refresh():
+        with db() as con:
+            con.execute(
+                "INSERT INTO refresh_log(refreshed_at,status,details) "
+                "VALUES(?,?,?)",
+                (stamp, "PARTIAL" if skipped or errors or euro.get("insufficient")
+                 else "EMPTY" if not fixtures and not euro.get("new")
+                 and not euro.get("already_saved") else "OK",
+                 json.dumps(details)))
+    await asyncio.to_thread(_log_refresh)
     try:
-        await asyncio.wait_for(ticket_odds.collect(sys.modules[__name__]),timeout=45)
-        await asyncio.to_thread(publish_daily_ticket)
+        await asyncio.wait_for(ticket_odds.collect(sys.modules[__name__]),
+                               timeout=25)
+        await asyncio.wait_for(asyncio.to_thread(publish_daily_ticket),
+                               timeout=15)
     except Exception:
         logger.exception("Daily ticket publication failed")
-    return {"ok":True,**details,"updated_at":stamp,
-            "note":"Maximum cinci selecții noi per meci; 85% nominal, 80% în scenariile testate, minimum 14 meciuri per echipă. Pronosticurile publicate rămân neschimbate."}
-
+    return {"ok": True, **details, "updated_at": stamp,
+            "note": "Maximum cinci selecții noi per meci; 85% nominal, 80% în scenariile testate, minimum 14 meciuri per echipă. Pronosticurile publicate rămân neschimbate."}
 
 def require_admin(token):
     if not ADMIN_TOKEN or not compare_digest((token or "").encode(), ADMIN_TOKEN.encode()):
@@ -1825,14 +2027,16 @@ def _refresh_state_payload():
 async def run_manual_refresh():
     global manual_refresh_result
     _set_refresh_state('running','Actualizare în curs. Datele salvate rămân vizibile.')
+    succeeded = False
     try:
         manual_refresh_result = await refresh()
         try:
             if not settle_lock.locked():
-                settlement = await asyncio.wait_for(settle_pending(), timeout=20)
+                settlement = await asyncio.wait_for(settle_pending(), timeout=12)
                 manual_refresh_result['settled'] = manual_refresh_result.get('settled',0) + settlement['settled']
         except Exception:
             logger.warning('Manual settlement incomplete; automatic settlement will retry.')
+        succeeded = True
         _set_refresh_state('done','Actualizare finalizată.',result=manual_refresh_result)
     except HTTPException as exc:
         log_refresh_failure(exc)
@@ -1844,15 +2048,17 @@ async def run_manual_refresh():
         manual_refresh_result = {'ok':False,'error':'Actualizare nereușită. Verifică logurile Render.','updated_at':datetime.now(timezone.utc).isoformat()}
         _set_refresh_state('error','Actualizare nereușită. Datele salvate sunt păstrate; poți reîncerca.',result=manual_refresh_result,error=manual_refresh_result['error'])
     finally:
-        try:
-            await asyncio.wait_for(ticket_odds.collect(sys.modules[__name__]),timeout=30)
-            await asyncio.wait_for(asyncio.to_thread(publish_daily_ticket),timeout=20)
-        except Exception:
-            logger.exception('Ticket recovery after manual refresh failed')
-        finally:
-            if refresh_state.get('state')=='running':
-                _set_refresh_state('error','Actualizarea s-a încheiat fără rezultat; datele salvate sunt păstrate.',result=manual_refresh_result,error='Fără rezultat de la actualizare.')
-            _tab_expire_all()
+        # 6.10.2: la succes cotele+biletul sunt deja făcute în refresh;
+        # recuperarea rulează doar după eroare/timeout, cu termene scurte.
+        if not succeeded:
+            try:
+                await asyncio.wait_for(ticket_odds.collect(sys.modules[__name__]),timeout=20)
+                await asyncio.wait_for(asyncio.to_thread(publish_daily_ticket),timeout=10)
+            except Exception:
+                logger.exception('Ticket recovery after manual refresh failed')
+        if refresh_state.get('state')=='running':
+            _set_refresh_state('error','Actualizarea s-a încheiat fără rezultat; datele salvate sunt păstrate.',result=manual_refresh_result,error='Fără rezultat de la actualizare.')
+        _tab_expire_all()
 
 def claim_public_refresh(now=None):
     # Limită globală persistentă, inclusiv după restart; rezervare atomică.
@@ -3530,7 +3736,7 @@ async def _daily_context_producer(view: str = 'form'):
     if view not in ('form','h2h','stats'):
         raise HTTPException(400, 'Tip de analiză necunoscut.')
     today, start, end = day_bounds()
-    picks = todays_standings_picks(start, end)
+    picks = await asyncio.to_thread(todays_standings_picks, start, end)
     out = {'local_date': today.isoformat(), 'matches': [], 'source':'football-data.org / API-Football',
            'history_days': HISTORY_DAYS}
     fixtures, errors = {}, {}
@@ -3858,7 +4064,7 @@ async def team_badges(teams: str = ''):
         profiles={}
         for n in names:
             try:
-                cached=cache_read(cache_key('thesportsdb-profile-v2',
+                cached=cache_read_stale(cache_key('thesportsdb-profile-v2',
                     {'team':free_sources.team_key(sys.modules[__name__],n)}))
             except Exception:
                 cached=None
@@ -3868,7 +4074,8 @@ async def team_badges(teams: str = ''):
     payload=await tab_response('badges',{'teams':','.join(names)},3600,producer,
         lambda: asyncio.to_thread(_badges_fallback),
         validate=lambda d:isinstance(d,dict) and isinstance(d.get('profiles'),dict)
-            and set(names)<=set(d['profiles']))
+            and set(names)<=set(d['profiles']),
+        heavy=False)
     return JSONResponse(payload,headers={'Cache-Control':'public, max-age=3600'})
 
 

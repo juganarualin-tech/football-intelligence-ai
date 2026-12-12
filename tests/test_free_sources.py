@@ -192,7 +192,7 @@ async def fdco_text(url, params=None, headers=None):
 fs._http_text = fdco_text
 app.cache.clear()
 async def fdco_first():
-    # 6.10.1: primul calcul rulează în fundal, răspunsul e placeholder rapid
+    # 6.10.2: primul calcul rulează în fundal, răspunsul e placeholder rapid
     first = await fs.fdco_backtest(app)
     assert first.get('refreshing'), first
     for _ in range(50):

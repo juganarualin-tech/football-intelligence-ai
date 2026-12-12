@@ -84,6 +84,17 @@ ALIASES = {
     'atletico': 'atletico madrid', 'atletico de madrid': 'atletico madrid',
     'athletic club': 'athletic bilbao', 'athletic': 'athletic bilbao',
     'betis': 'real betis', 'real betis balompie': 'real betis',
+    'barcelona': 'barcelona', 'fc barcelona': 'barcelona',
+    'barca': 'barcelona',
+    'racing santander': 'racing santander',
+    'real racing santander': 'racing santander',
+    'real racing de santander': 'racing santander',
+    'racing de santander': 'racing santander',
+    'real madrid': 'real madrid', 'sevilla': 'sevilla',
+    'malaga': 'malaga', 'heerenveen': 'heerenveen',
+    'go ahead eagles': 'go ahead eagles',
+    'utrecht': 'utrecht', 'fortuna sittard': 'fortuna sittard',
+    'chelsea': 'chelsea', 'arsenal': 'arsenal', 'liverpool': 'liverpool',
     'sociedad': 'real sociedad', 'celta': 'celta vigo',
     'inter': 'internazionale', 'inter milan': 'internazionale',
     'milan': 'milan', 'roma': 'roma', 'napoli': 'napoli',
@@ -721,7 +732,7 @@ _fdco_refreshing = set()
 
 
 async def _fdco_compute(a, seasons):
-    semaphore = asyncio.Semaphore(6)
+    semaphore = asyncio.Semaphore(8)
 
     async def fetch(code, name, season):
         async with semaphore:
@@ -869,11 +880,15 @@ async def team_profile(a, name):
     if not clean:
         return None
     key = a.cache_key('thesportsdb-profile-v2', {'team': team_key(a, clean)})
-    cached = a.cache_read(key)
+    cached = await asyncio.to_thread(a.cache_read, key)
     if cached is not None:
         return cached.get('profile')
-    if not _budget_take(a, 'thesportsdb', THESPORTSDB_DAILY_LIMIT):
-        return None
+    if not await asyncio.to_thread(_budget_take, a, 'thesportsdb',
+                                   THESPORTSDB_DAILY_LIMIT):
+        # Buget epuizat: siglă expirată din cache e mai bună decât nimic.
+        stale = await asyncio.to_thread(a.cache_read_stale, key) \
+            if hasattr(a, 'cache_read_stale') else None
+        return (stale or {}).get('profile') if isinstance(stale, dict) else None
     # 6.10.1: eroarea de rețea NU se cache-uiește negativ (otrăvea siglele
     # 7 zile); încercăm și variantele fără sufix FC/CF/SC.
     variants = [clean]
@@ -881,6 +896,14 @@ async def team_profile(a, name):
     stripped = re.sub(r'\s+(FC|CF|SC|AFC)$', '', stripped, flags=re.I)
     if stripped and stripped != clean:
         variants.append(stripped)
+    # 6.10.2: TheSportsDB indexează numele canonic (ex. „Barcelona”,
+    # „Real Betis”, „Racing Santander”), nu denumirea legală completă
+    # din program („FC Barcelona”, „Real Betis Balompié”,
+    # „Real Racing Club de Santander”). Încercăm și forma canonică.
+    canonical = team_key(a, clean)
+    for variant in (canonical, canonical.title()):
+        if variant and variant not in variants:
+            variants.append(variant)
     profile = None
     responded = False
     for variant in variants:
@@ -895,9 +918,10 @@ async def team_profile(a, name):
         if profile:
             break
     if profile:
-        a.cache_write(key, {'profile': profile}, 30 * 86400)
+        await asyncio.to_thread(a.cache_write, key, {'profile': profile},
+                                30 * 86400)
     elif responded:
-        a.cache_write(key, {'profile': None}, 86400)
+        await asyncio.to_thread(a.cache_write, key, {'profile': None}, 86400)
     return profile
 
 
