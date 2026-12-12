@@ -1,3 +1,13 @@
+# Actualizare 6.10.4 — Payload-uri precalculate, citiri instant, sigle cu datele
+
+Repară ce a rămas live după 6.10.3 pe serverul gratuit Render (PostgreSQL). Fără push din această etapă, fără chei noi, fără ștergerea datelor/istoricului.
+
+- **Arhitectură citiri**: payload-urile taburilor (Formă/H2H/Statistici & Live, Istoric ieri+azi, Analiză per meci de azi, Program, Estimări europene, Sigle echipe azi) se precalculează în fundal — la pornire, după „Actualizează”, periodic și la lipsă — și se salvează în tabela nouă `tab_payloads`. Endpoint-urile de citire servesc payload-ul salvat instant, fără interogări grele, fără validări care reconstruiesc datele și fără apeluri externe la cerere. Construcția pune întâi payload-ul din date salvate, apoi îmbogățirea externă opțională, în același job de fundal deduplicat.
+- **Cauze concrete reparate**: validarea contextului reconstruia tot contextul salvat la fiecare citire (scanare rezultate 220 zile + normalizare nume per meci); rezultatele salvate se rescana/re-parsau la fiecare context/analiză (acum cache în memorie + index pe echipă construit o dată); siglele se rezolvau la cerere cu până la ~6 căutări secvențiale per echipă.
+- **Data veche nu mai blochează**: frontend-ul nu mai aruncă „Data serverului nu corespunde zilei curente”; datele salvate din altă zi se randează cu notă clară și se reîmprospătează în fundal (bilet, pronosticuri, program, euro, știri, clasament, context). Estimările europene/programul păstrează datele afișate și reîncearcă automat, fără mesaj de timeout ca stare finală.
+- **Sigle**: profilele echipelor de azi vin odată cu datele taburilor (`profiles`/`badges` în payload, ingerate central în frontend), fără cereri separate care timeoutează. Căutare cu numele canonic întâi (Barcelona, Racing Santander), maximum 3 variante + o reîncercare la eroare de rețea, potrivire strictă pe numele complet (Barcelona SC nu se mai potrivește cu FC Barcelona), URL-uri badge `http` de pe gazde thesportsdb.com ridicate la `https`, cheie de cache nouă (`thesportsdb-profile-v4`). Când sigla chiar lipsește, se afișează inițiale colorate curate, niciodată spațiu gol.
+- **Teste**: `tests/test_precompute6104.py` (precalculare cu surse căzute, payload-uri în DB, citiri instant context/analiză/istoric/euro/program/sigle, istoric ieri/azi, inițiale, sigle Barcelona/Racing din răspunsuri plauzibile, frontend fără blocare pe dată) plus regresia completă, `py_compile` și verificare JS. Service worker `football-offline-v6104`, insignă AI 6.10.4.
+
 # Actualizare 6.10.3 — Prima actualizare reușește, taburi cu date salvate, sigle complete
 
 Repară ce a rămas live după 6.10.2 pe serverul gratuit Render. Fără push din această etapă, fără chei noi, fără ștergerea datelor/istoricului.

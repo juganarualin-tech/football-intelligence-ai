@@ -9,7 +9,9 @@ from types import SimpleNamespace
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 import ticket_odds as to
 
-NOW = datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc)
+# 6.10.4: NOW dinamic — cu ora fixă, cotele mock depășeau fereastra
+# de prospețime după-amiaza și testul cădea dependent de ceas.
+NOW = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
 KICK = (NOW + timedelta(hours=8)).isoformat()
 
 def canonical(name):
@@ -180,7 +182,7 @@ os.environ.pop('DATABASE_URL', None)
 os.environ['ODDS_API_KEY'] = 'cheie-falsa-de-test'
 os.chdir(os.path.join(os.path.dirname(__file__), '..'))
 import app
-assert app.APP_VERSION == '6.10.3' and app.ODDS_API_KEY
+assert app.APP_VERSION == '6.10.4' and app.ODDS_API_KEY
 app.init_db()
 day, start, end = app.day_bounds(NOW)
 kick = KICK if datetime.fromisoformat(KICK) > datetime.now(timezone.utc) else (datetime.now(timezone.utc) + timedelta(hours=8)).isoformat()  # aliniat cu evenimentele mock

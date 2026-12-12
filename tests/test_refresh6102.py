@@ -1,4 +1,4 @@
-"""Teste mock 6.10.3: refresh rapid la repetare + taburi în timpul lui.
+"""Teste mock 6.10.4: refresh rapid la repetare + taburi în timpul lui.
 
 Fără rețea, fără chei reale: meciurile deja publicate/analizate azi nu
 se recalculează, taburile răspund din date salvate chiar în timpul
@@ -18,7 +18,7 @@ import app
 import free_sources as fs
 import ticket_odds
 
-assert app.APP_VERSION == '6.10.3'
+assert app.APP_VERSION == '6.10.4'
 assert app.REFRESH_DEADLINE_SECONDS <= 180, app.REFRESH_DEADLINE_SECONDS
 app.init_db()
 app.TAB_WAIT_SECONDS = 0.3
@@ -191,13 +191,13 @@ with TestClient(app.app) as client:
     print('PASS Clasament fallback din meciuri salvate')
 
     home = client.get('/').text
-    assert '6.10.3' in home
+    assert '6.10.4' in home
     for snippet in ('badgeSpan(g.team)', 'badgeSpan(m.home_team)',
                     'badgeSpan(p.home_team)'):
         assert snippet in home, snippet
     sw = client.get('/sw.js').text
-    assert 'football-offline-v6103' in sw
-    print('PASS frontend 6.10.3 + sigle în taburi + service worker nou')
+    assert 'football-offline-v6104' in sw
+    print('PASS frontend 6.10.4 + sigle în taburi + service worker nou')
 
 # --- sigle alias: căutarea canonică găsește Barcelona/Betis/Racing
 SEARCHED = []
@@ -223,4 +223,4 @@ for wanted in ('FC Barcelona', 'Real Betis Balompié',
     profile = asyncio.run(fs.team_profile(app, wanted))
     assert profile and profile['badge'], (wanted, profile, SEARCHED)
 print('PASS sigle alias Barcelona/Betis/Racing Santander:', SEARCHED)
-print('TOATE TESTELE 6.10.3 AU TRECUT')
+print('TOATE TESTELE 6.10.4 AU TRECUT')

@@ -1,4 +1,4 @@
-"""Teste mock 6.10.3: prima actualizare, context salvat, analiză, sigle.
+"""Teste mock 6.10.4: prima actualizare, context salvat, analiză, sigle.
 
 Fără rețea/chei: estimările opționale se amână (nu eșec) când
 pronosticurile+biletul există; Formă/H2H/Statistici și Analiză avansată
@@ -17,7 +17,7 @@ import app
 import free_sources as fs
 import ticket_odds
 
-assert app.APP_VERSION == '6.10.3'
+assert app.APP_VERSION == '6.10.4'
 app.init_db()
 app.TAB_WAIT_SECONDS = 0.3
 today = app.day_bounds()[0]
@@ -104,7 +104,7 @@ app.cache_write(app.cache_key('clubelo-v1', {'day': today.isoformat()}),
                                            'elo': 1900},
                              'malaga': {'team': 'Malaga', 'elo': 1500}}},
                 86400)
-app.cache_write(app.cache_key('thesportsdb-profile-v3',
+app.cache_write(app.cache_key('thesportsdb-profile-v4',
                               {'team': 'barcelona'}),
                 {'profile': {'badge': 'https://www.thesportsdb.com/'
                                       'images/media/team/badge/b.png',
@@ -177,7 +177,7 @@ with TestClient(app.app) as client:
     print('PASS /api/context/today fallback salvat pentru toate vederile')
 
     home = client.get('/').text
-    assert '6.10.3' in home and 'AI 6.10.3' in home
+    assert '6.10.4' in home and 'AI 6.10.4' in home
     assert 'AI 6.10.1' not in home and 'AI 6.10.2' not in home
     for snippet in ('badgeSpan(r.team)', 'badgeSpan(t.team)',
                     'badgeSpan(m.homeTeam?.name)', 'În așteptare',
@@ -186,8 +186,8 @@ with TestClient(app.app) as client:
         assert snippet in home, snippet
     assert 'Server indisponibil' not in home
     sw = client.get('/sw.js').text
-    assert 'football-offline-v6103' in sw
-    print('PASS frontend 6.10.3: versiune, sigle, reîncercări, etichete')
+    assert 'football-offline-v6104' in sw
+    print('PASS frontend 6.10.4: versiune, sigle, reîncercări, etichete')
 
 # --- prima apăsare: estimări lente + esențial existent -> amânare, nu eșec
 def fixture(mid, code):
@@ -290,4 +290,4 @@ first = len(SEARCHED)
 profile = asyncio.run(fs.team_profile(app, 'Echipă Necunoscută XYZ'))
 assert len(SEARCHED) > first, SEARCHED
 print('PASS sigle Racing Santander + negativul gol nu otrăvește cache-ul')
-print('TOATE TESTELE 6.10.3 AU TRECUT')
+print('TOATE TESTELE 6.10.4 AU TRECUT')

@@ -837,9 +837,12 @@ def _badge_url(value):
     if not isinstance(value, str):
         return None
     parts = urlsplit(value.strip())
-    if parts.scheme != 'https' or not (parts.netloc.endswith('thesportsdb.com')):
+    # 6.10.4: badge-urile pot veni de pe www/r2.thesportsdb.com, uneori
+    # cu http; acceptăm doar gazde thesportsdb.com și forțăm https.
+    if parts.scheme not in ('https', 'http') or \
+            not (parts.netloc.endswith('thesportsdb.com')):
         return None
-    return value.strip()
+    return 'https://' + parts.netloc + parts.path
 
 
 def _colour(value):
@@ -849,16 +852,37 @@ def _colour(value):
     return None
 
 
+def _profile_name_key(a, name):
+    text = unicodedata.normalize('NFKD', str(name or '').casefold())
+    text = ''.join(c for c in text if not unicodedata.combining(c))
+    return ' '.join(re.findall(r'[^\W_]+', text.replace('&', ' and '),
+                               flags=re.UNICODE))
+
+
 def parse_team_profile(a, data, wanted):
-    """Profil TheSportsDB: siglă, culori, stadion, localitate (dacă există)."""
+    """Profil TheSportsDB: siglă, culori, stadion, localitate (dacă există).
+
+    6.10.4: potrivire strictă pe numele complet normalizat. Înainte,
+    canonicalizarea scotea sufixul SC/FC, deci „Barcelona SC" (Ecuador)
+    se potrivea cu „FC Barcelona" și putea da sigla greșită / bloca
+    varianta corectă din același răspuns.
+    """
     teams = data.get('teams') if isinstance(data, dict) else None
+    stripped = re.sub(r'^(FC|CF|SC|AC)\s+', '', str(wanted or ''),
+                      flags=re.I)
+    stripped = re.sub(r'\s+(FC|CF|SC|AFC)$', '', stripped, flags=re.I)
+    acceptable = {_profile_name_key(a, wanted),
+                  _profile_name_key(a, stripped),
+                  team_key(a, wanted)}
+    acceptable.discard('')
     for team in teams or []:
         if not isinstance(team, dict):
             continue
         if str(team.get('strSport') or 'Soccer').casefold() not in ('soccer', 'football'):
             continue
-        names = [team.get('strTeam')] + str(team.get('strTeamAlternate') or '').split(',')
-        if any(team_key(a, n) == team_key(a, wanted) for n in names if n):
+        names = [team.get('strTeam')] + re.split(
+            r'[,/]', str(team.get('strTeamAlternate') or ''))
+        if any(_profile_name_key(a, n) in acceptable for n in names if n):
             return {'badge': _badge_url(team.get('strBadge')),
                     'colour1': _colour(team.get('strColour1')),
                     'colour2': _colour(team.get('strColour2')),
@@ -880,7 +904,7 @@ async def team_profile(a, name):
     if not clean:
         return None
     # 6.10.3: cheie nouă — negativele vechi otrăveau Barcelona/Racing.
-    key = a.cache_key('thesportsdb-profile-v3', {'team': team_key(a, clean)})
+    key = a.cache_key('thesportsdb-profile-v4', {'team': team_key(a, clean)})
     cached = await asyncio.to_thread(a.cache_read, key)
     if cached is not None:
         return cached.get('profile')
@@ -892,11 +916,9 @@ async def team_profile(a, name):
         return (stale or {}).get('profile') if isinstance(stale, dict) else None
     # 6.10.1: eroarea de rețea NU se cache-uiește negativ (otrăvea siglele
     # 7 zile); încercăm și variantele fără sufix FC/CF/SC.
-    variants = [clean]
+    variants = []
     stripped = re.sub(r'^(FC|CF|SC|AC)\s+', '', clean, flags=re.I)
     stripped = re.sub(r'\s+(FC|CF|SC|AFC)$', '', stripped, flags=re.I)
-    if stripped and stripped != clean:
-        variants.append(stripped)
     # 6.10.2: TheSportsDB indexează numele canonic (ex. „Barcelona”,
     # „Real Betis”, „Racing Santander”), nu denumirea legală completă
     # din program („FC Barcelona”, „Real Betis Balompié”,
@@ -911,17 +933,26 @@ async def team_profile(a, name):
         'real betis': ['Real Betis', 'Betis'],
         'malaga': ['Malaga', 'Málaga'],
     }.get(canonical, [])
-    for variant in search_names + [canonical, canonical.title()]:
+    # 6.10.4: numele canonic de căutare întâi (Barcelona, Racing
+    # Santander), apoi denumirea din program; maximum 3 încercări,
+    # ca rezolvarea în fundal să nu țină minute pe serverul slab.
+    for variant in search_names + [canonical.title(), stripped, clean]:
         if variant and variant not in variants:
             variants.append(variant)
+    variants = variants[:3]
     profile = None
     saw_teams = False
     for variant in variants:
-        try:
-            data = await _http_json(
-                f'{THESPORTSDB_BASE}/{thesportsdb_key(a)}/searchteams.php',
-                {'t': variant})
-        except Exception:
+        data = None
+        for _attempt in range(2):  # o reîncercare la eroare de rețea
+            try:
+                data = await _http_json(
+                    f'{THESPORTSDB_BASE}/{thesportsdb_key(a)}/searchteams.php',
+                    {'t': variant})
+                break
+            except Exception:
+                continue
+        if data is None:
             continue
         if isinstance(data, dict) and data.get('teams'):
             saw_teams = True

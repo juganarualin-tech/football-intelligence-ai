@@ -134,7 +134,7 @@ print('PASS adnotare: fereastră 90 min, dedupe, cache, fără cheie = 0 apeluri
 # --- CLV: calcul, provizoriu, estimativ exclus, agregat
 import app
 
-assert app.APP_VERSION == '6.10.3'
+assert app.APP_VERSION == '6.10.4'
 past = (NOW - timedelta(hours=2)).isoformat()
 before = (NOW - timedelta(hours=3)).isoformat()
 sel = {'kickoff': past, 'probability': 0.9, 'odds': 1.20,

@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.10.3"
+APP_VERSION = "6.10.4"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -142,6 +142,9 @@ async def lifespan(app):
     init_db()
     # Recover tickets from already saved forecasts even when provider keys are absent.
     tasks = [asyncio.create_task(automatic_daily_refresh())]
+    # 6.10.4: payload-urile taburilor se precalculează la pornire, în
+    # fundal, ca prima deschidere să fie instantă din DB.
+    schedule_precompute(force=True)
     if FD_TOKEN or AF_TOKEN or pitch.KEY or HIGHLIGHTLY_API_KEY:
         tasks.append(asyncio.create_task(automatic_settlement()))
     try:
@@ -251,6 +254,11 @@ def init_db():
         con.execute("CREATE INDEX IF NOT EXISTS idx_saved_pitch_day ON saved_pitch_matches(local_date)")
         con.execute("CREATE TABLE IF NOT EXISTS ticket_verified_scores (af_fixture_id BIGINT PRIMARY KEY, actual_result TEXT NOT NULL, checked_at TEXT NOT NULL)")
         con.execute("CREATE TABLE IF NOT EXISTS notification_log (event_key TEXT PRIMARY KEY, sent_at TEXT NOT NULL)")
+        # 6.10.4: payload-uri de tab precalculate (citire instantă, fără
+        # muncă grea/apeluri externe la cerere pe serverul gratuit).
+        con.execute("""CREATE TABLE IF NOT EXISTS tab_payloads (
+            payload_key TEXT PRIMARY KEY, local_date TEXT NOT NULL,
+            updated_at TEXT NOT NULL, payload TEXT NOT NULL)""")
         euro_model.init(con)
 
 # Cache permanent și cotă API independentă de restartul Render.
@@ -435,6 +443,399 @@ async def tab_response(name, params, ttl, producer, fallback, validate=None,
                         'salvat. Reîncarcă tab-ul peste câteva secunde.')
         return _tab_decorate(data, None, False, bool(job and not job.done()))
     return data
+
+# --- 6.10.4: payload-uri precalculate, citiri instant -------------------
+# Cauze concrete găsite live la 6.10.3: validarea la fiecare citire
+# (_context_has_data) reconstruia contextul salvat (scanare rezultate
+# 220 zile + team_key per meci), fallback-urile făceau aceeași muncă
+# grea la cerere, producătorii externi concurau pe serverul slab, iar
+# siglele se rezolvau la cerere (până la ~6 căutări secvențiale/echipă).
+# Acum payload-urile se construiesc o dată în fundal (la pornire, după
+# refresh, la lipsă) și se salvează în DB; citirea servește payload-ul
+# salvat instant, fără validări grele și fără apeluri externe.
+PRECOMP_TTL_SECONDS = 900
+_precomp_mem = {}
+_precomp_jobs = {}
+_precomp_last_run = 0.0
+_profiles_mem = {'at': 0.0, 'profiles': {}}
+
+
+def _payload_store_sync(key, payload, day=None):
+    day = day or day_bounds()[0]
+    stamp = datetime.now(timezone.utc).isoformat()
+    with db() as con:
+        con.execute(
+            'INSERT INTO tab_payloads(payload_key,local_date,updated_at,'
+            'payload) VALUES(?,?,?,?) ON CONFLICT(payload_key) DO UPDATE '
+            'SET local_date=excluded.local_date,'
+            'updated_at=excluded.updated_at,payload=excluded.payload',
+            (key, day.isoformat(), stamp,
+             json.dumps(payload, ensure_ascii=False)))
+    _precomp_mem[key] = (datetime.now(timezone.utc), payload)
+    return payload
+
+
+def _payload_read_sync(key):
+    entry = _precomp_mem.get(key)
+    if entry:
+        return entry
+    try:
+        with db() as con:
+            row = con.execute(
+                'SELECT updated_at,payload FROM tab_payloads '
+                'WHERE payload_key=?', (key,)).fetchone()
+    except Exception:
+        return None
+    if not row:
+        return None
+    try:
+        payload = json.loads(row['payload'])
+    except Exception:
+        return None
+    entry = (utc(row['updated_at']) or datetime.now(timezone.utc), payload)
+    _precomp_mem[key] = entry
+    return entry
+
+
+def _initials_profile(name):
+    words = [w for w in re.findall(r'[^\W_]+', str(name or ''),
+                                   flags=re.UNICODE)
+             if w.casefold() not in ('fc', 'cf', 'sc', 'ac', 'afc', 'club')]
+    initials = ''.join(w[0].upper() for w in words[:3]) or '?'
+    hue = int(hashlib.sha256(str(name).encode()).hexdigest()[:4], 16) % 360
+    return {'badge': None, 'initials': initials,
+            'colour1': f'hsl({hue} 55% 38%)', 'colour2': None,
+            'source': 'Inițiale (siglă indisponibilă la sursă)'}
+
+
+def _profiles_sync():
+    now = datetime.now(timezone.utc).timestamp()
+    if _profiles_mem['profiles'] and now - _profiles_mem['at'] < 60:
+        return _profiles_mem['profiles']
+    entry = _payload_read_sync('badges:today')
+    profiles = {}
+    if entry and isinstance(entry[1], dict):
+        profiles = entry[1].get('profiles') or {}
+    _profiles_mem.update(at=now, profiles=profiles)
+    return profiles
+
+
+async def _attach_profiles(payload):
+    """Siglele echipelor de azi vin odată cu datele tabului."""
+    if not isinstance(payload, dict):
+        return payload
+    try:
+        profiles = await asyncio.to_thread(_profiles_sync)
+    except Exception:
+        profiles = {}
+    if profiles:
+        out = dict(payload)
+        merged = dict(profiles)
+        merged.update(out.get('profiles') or {})
+        out['profiles'] = merged
+        out['badges'] = {k: (v or {}).get('badge')
+                         for k, v in merged.items()}
+        return out
+    return payload
+
+
+def _schedule_payload_build(key, builder):
+    job = _precomp_jobs.get(key)
+    if job and not job.done():
+        return job
+    async def _run():
+        try:
+            await builder()
+        except Exception:
+            logger.warning('Precompute failed (%s)', key)
+        finally:
+            _precomp_jobs.pop(key, None)
+    job = asyncio.create_task(_run())
+    _precomp_jobs[key] = job
+    background_tasks.add(job)
+    job.add_done_callback(background_tasks.discard)
+    return job
+
+
+async def precomputed_response(key, builder, skeleton, ttl=None):
+    """Citire instantă din payload precalculat.
+
+    - payload existent: servit imediat (chiar expirat), reconstrucție
+      deduplicată în fundal dacă e vechi;
+    - payload lipsă: construcție în fundal, așteptăm cel mult
+      TAB_WAIT_SECONDS, apoi schelet clar cu refreshing=True (frontend-ul
+      reîncearcă automat) — niciodată muncă grea pe calea citirii.
+    """
+    ttl = PRECOMP_TTL_SECONDS if ttl is None else ttl
+    entry = await asyncio.to_thread(_payload_read_sync, key)
+    now = datetime.now(timezone.utc)
+    if entry:
+        fetched, payload = entry
+        fresh = (now - fetched).total_seconds() < ttl
+        job = None if fresh else _schedule_payload_build(key, builder)
+        return await _attach_profiles(_tab_decorate(
+            payload, fetched.isoformat(), fresh,
+            bool(job and not job.done())))
+    job = _schedule_payload_build(key, builder)
+    try:
+        await asyncio.wait_for(asyncio.shield(job),
+                               timeout=TAB_WAIT_SECONDS)
+    except (asyncio.TimeoutError, TimeoutError):
+        pass
+    entry = _precomp_mem.get(key)
+    if entry:
+        return await _attach_profiles(_tab_decorate(
+            entry[1], entry[0].isoformat(), True,
+            bool(job and not job.done())))
+    data = dict(skeleton() if callable(skeleton) else skeleton)
+    data.setdefault('notice', 'Datele se construiesc în fundal din '
+                    'datele salvate; se reîncearcă automat.')
+    return await _attach_profiles(
+        _tab_decorate(data, None, False, bool(job and not job.done())))
+
+
+async def _build_context_payload(view):
+    today = day_bounds()[0]
+    key = f'context:{today.isoformat()}:{view}'
+    saved = await asyncio.to_thread(_saved_context_sync, view)
+    await asyncio.to_thread(_payload_store_sync, key, saved, today)
+    # Îmbogățire externă opțională, după ce payload-ul salvat există.
+    try:
+        data = await asyncio.wait_for(_daily_context_producer(view),
+                                      timeout=25)
+        if isinstance(data, dict) and data.get('matches') and \
+                _context_payload_has_data(data):
+            await asyncio.to_thread(_payload_store_sync, key, data, today)
+    except Exception:
+        pass
+
+
+def _context_payload_has_data(payload):
+    """Validare ușoară, doar pe payload (fără DB, fără reconstrucție)."""
+    if not isinstance(payload, dict):
+        return False
+    matches = payload.get('matches')
+    if not isinstance(matches, list) or 'updated_at' not in payload:
+        return False
+    if not matches:
+        return True
+    return any(m.get('h2h') or any(
+        t.get('games') or (t.get('summary') or {}).get('n')
+        for t in m.get('teams') or []) for m in matches)
+
+
+async def _build_history_payload(selected):
+    today = day_bounds()[0]
+    _, start, end = day_bounds(datetime.combine(
+        selected, datetime.min.time(), tzinfo=LOCAL_TZ))
+    payload = await asyncio.to_thread(
+        _history_saved_payload, selected, start, end,
+        ['Istoric salvat'],
+        ['Se verifică sursele de rezultate în fundal; datele salvate '
+         'sunt afișate imediat.'])
+    payload['settlement_running'] = bool(
+        schedule_history_background(selected, start, end)) \
+        if selected >= today - timedelta(days=365) else False
+    payload['refresh_in_progress'] = refresh_lock.locked()
+    await asyncio.to_thread(_payload_store_sync,
+                            f'history:{selected.isoformat()}',
+                            payload, selected)
+    try:
+        enriched = await asyncio.wait_for(
+            _history_results_producer(selected), timeout=25)
+        if isinstance(enriched, dict) and enriched.get('matches') is not None \
+                and isinstance(enriched.get('summary'), dict):
+            await asyncio.to_thread(_payload_store_sync,
+                                    f'history:{selected.isoformat()}',
+                                    enriched, selected)
+    except Exception:
+        pass
+
+
+async def _build_euro_payload():
+    today = day_bounds()[0]
+    payload = await asyncio.to_thread(_euro_predictions_sync, today)
+    await asyncio.to_thread(_payload_store_sync,
+                            f'euro:{today.isoformat()}', payload, today)
+
+
+async def _build_matches_payload():
+    today = day_bounds()[0]
+    saved = await _saved_schedule_payload()
+    await asyncio.to_thread(_payload_store_sync,
+                            f'matches:{today.isoformat()}', saved, today)
+    try:
+        data = await asyncio.wait_for(_matches_producer(), timeout=25)
+        if isinstance(data, dict) and data.get('matches'):
+            await asyncio.to_thread(_payload_store_sync,
+                                    f'matches:{today.isoformat()}',
+                                    data, today)
+    except Exception:
+        pass
+
+
+def _today_team_names_sync():
+    today = day_bounds()[0]
+    names = []
+    try:
+        for m in remembered_matches(today) + \
+                remembered_pitch_matches(today):
+            for side in ('homeTeam', 'awayTeam'):
+                name = (m.get(side) or {}).get('name')
+                if name and name not in names:
+                    names.append(name)
+    except Exception:
+        pass
+    for pick in _saved_today_pick_matches():
+        for name in (pick.get('home_team'), pick.get('away_team')):
+            if name and name not in names:
+                names.append(name)
+    return names[:80]
+
+
+async def _build_badges_payload():
+    today = day_bounds()[0]
+    names = await asyncio.to_thread(_today_team_names_sync)
+    # Întâi ce există în cache, servit imediat; rezolvarea lipsurilor
+    # (rețea) se face după, în același job de fundal.
+    profiles = {}
+    for name in names:
+        try:
+            cached = await asyncio.to_thread(
+                cache_read_stale,
+                cache_key('thesportsdb-profile-v4',
+                          {'team': free_sources.team_key(
+                              sys.modules[__name__], name)}))
+            profiles[name] = (cached or {}).get('profile') \
+                if isinstance(cached, dict) else None
+        except Exception:
+            profiles[name] = None
+    def _store(profs):
+        full = {n: (p if p and p.get('badge') else
+                    {**_initials_profile(n), **(p or {})}
+                    if not (p or {}).get('badge') else p)
+                for n, p in profs.items()}
+        return {'profiles': full,
+                'badges': {k: (v or {}).get('badge')
+                           for k, v in full.items()},
+                'source': 'TheSportsDB',
+                'local_date': today.isoformat(),
+                'updated_at': datetime.now(timezone.utc).isoformat()}
+    await asyncio.to_thread(_payload_store_sync, 'badges:today',
+                            _store(profiles), today)
+    _profiles_mem.update(at=0.0, profiles={})
+    missing = [n for n, p in profiles.items()
+               if not (p or {}).get('badge')]
+    if missing:
+        try:
+            resolved = await asyncio.wait_for(
+                free_sources.team_profiles(sys.modules[__name__],
+                                           missing[:40]),
+                timeout=60)
+            profiles.update({k: v for k, v in resolved.items() if v})
+            await asyncio.to_thread(_payload_store_sync, 'badges:today',
+                                    _store(profiles), today)
+            _profiles_mem.update(at=0.0, profiles={})
+        except Exception:
+            pass
+
+
+async def _build_analysis_payload(mid):
+    today = day_bounds()[0]
+    saved = await asyncio.to_thread(remembered_matches, today)
+    saved += await asyncio.to_thread(remembered_pitch_matches, today)
+    m = next((x for x in saved if str(x.get('id')) == str(mid)), None)
+    if not m:
+        return
+    payload = await asyncio.to_thread(_saved_analysis_payload, m)
+    payload.setdefault('notices', []).append(
+        'Analiza completă se încarcă în fundal; se afișează datele '
+        'salvate și sursele gratuite din cache.')
+    await asyncio.to_thread(_payload_store_sync,
+                            f'analysis:{today.isoformat()}:{mid}',
+                            payload, today)
+    try:
+        data = await asyncio.wait_for(_advanced_analysis_producer(str(mid)),
+                                      timeout=30)
+        if isinstance(data, dict) and data.get('match'):
+            await asyncio.to_thread(_payload_store_sync,
+                                    f'analysis:{today.isoformat()}:{mid}',
+                                    data, today)
+    except Exception:
+        pass
+
+
+async def precompute_tabs():
+    """Construiește payload-urile taburilor, secvențial, în fundal."""
+    today = day_bounds()[0]
+    steps = [
+        ('context:' + today.isoformat() + ':form',
+         lambda: _build_context_payload('form')),
+        ('context:' + today.isoformat() + ':h2h',
+         lambda: _build_context_payload('h2h')),
+        ('context:' + today.isoformat() + ':stats',
+         lambda: _build_context_payload('stats')),
+        (f'history:{(today - timedelta(days=1)).isoformat()}',
+         lambda: _build_history_payload(today - timedelta(days=1))),
+        (f'history:{today.isoformat()}',
+         lambda: _build_history_payload(today)),
+        (f'euro:{today.isoformat()}', _build_euro_payload),
+        (f'matches:{today.isoformat()}', _build_matches_payload),
+        ('badges:today', _build_badges_payload),
+    ]
+    for key, builder in steps:
+        # Job înregistrat pe cheie: citirile văd refreshing=True și nu
+        # pornesc o a doua construcție peste cea din precalculare.
+        job = _schedule_payload_build(key, builder)
+        try:
+            await asyncio.shield(job)
+        except Exception:
+            logger.warning('Precompute step failed (%s)', key)
+    # Analiză salvată pentru fiecare meci de azi (fără rețea), apoi
+    # îmbogățire externă doar pentru meciurile cu pronosticuri.
+    try:
+        saved = await asyncio.to_thread(remembered_matches, today)
+        saved += await asyncio.to_thread(remembered_pitch_matches, today)
+        finished = await asyncio.to_thread(_saved_finished_matches)
+        index = await asyncio.to_thread(_finished_index, finished)
+        for m in saved[:80]:
+            try:
+                payload = await asyncio.to_thread(
+                    _saved_analysis_payload, m, finished, index)
+                await asyncio.to_thread(
+                    _payload_store_sync,
+                    f"analysis:{today.isoformat()}:{m.get('id')}",
+                    payload, today)
+            except Exception:
+                continue
+        pick_ids = {str(p.get('match_id'))
+                    for p in _saved_today_pick_matches()
+                    if p.get('match_id') is not None}
+        for mid in list(pick_ids)[:10]:
+            job = _schedule_payload_build(
+                f'analysis:{today.isoformat()}:{mid}',
+                lambda mid=mid: _build_analysis_payload(mid))
+            await asyncio.shield(job)
+    except Exception:
+        logger.warning('Precompute analysis failed')
+
+
+def schedule_precompute(force=False):
+    """Precalculare deduplicată; cel mult o dată la 3 minute fără force."""
+    global _precomp_last_run
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    now = datetime.now(timezone.utc).timestamp()
+    job = _precomp_jobs.get('all')
+    if job and not job.done():
+        return job
+    if not force and now - _precomp_last_run < 180:
+        return None
+    _precomp_last_run = now
+    return _schedule_payload_build('all', precompute_tabs)
+
 
 def quota_key():
     return datetime.now(timezone.utc).date().isoformat()+':'+hashlib.sha256(AF_TOKEN.encode()).hexdigest()[:20]
@@ -1238,15 +1639,20 @@ def _saved_today_pick_matches():
 
 @app.get("/api/euro/predictions")
 async def euro_predictions(day: Optional[date]=None):
+    # 6.10.4: citire instantă din payload precalculat; construcția
+    # (interogări DB + decorare) rulează în fundal, nu la cerere.
     selected=day or day_bounds()[0]
-    return await tab_response('euro',{'day':selected.isoformat()},60,
-        lambda: asyncio.to_thread(_euro_predictions_sync,day),
-        lambda: asyncio.to_thread(_euro_predictions_sync,day),
-        validate=lambda d:isinstance(d,dict) and isinstance(d.get('predictions'),list)
-            and 'model_version' in d
-            and (bool(d['predictions']) or not _saved_count(
-                'SELECT COUNT(*) FROM euro_predictions WHERE local_date=?',
-                (selected.isoformat(),))))
+    async def builder():
+        payload=await asyncio.to_thread(_euro_predictions_sync,selected)
+        await asyncio.to_thread(_payload_store_sync,
+                                f'euro:{selected.isoformat()}',
+                                payload,selected)
+    return await precomputed_response(
+        f'euro:{selected.isoformat()}', builder,
+        {'day':selected.isoformat(),'predictions':[],
+         'model_version':euro_model.VERSION,'running':True,
+         'diagnostics':{}}, ttl=300)
+
 
 async def _matches_producer(date_from: Optional[str]=None, date_to: Optional[str]=None):
     today, start, end = day_bounds()
@@ -1276,10 +1682,19 @@ async def _matches_producer(date_from: Optional[str]=None, date_to: Optional[str
 @app.get("/api/matches")
 async def matches(date_from: Optional[str]=None, date_to: Optional[str]=None):
     today=day_bounds()[0]
-    return await tab_response('matches',
-        {'day':today.isoformat(),'from':date_from or '','to':date_to or ''},120,
-        lambda: _matches_producer(date_from,date_to),
-        _saved_schedule_payload)
+    if date_from or date_to:
+        return await tab_response('matches',
+            {'day':today.isoformat(),'from':date_from or '',
+             'to':date_to or ''},120,
+            lambda: _matches_producer(date_from,date_to),
+            _saved_schedule_payload)
+    return await precomputed_response(
+        f'matches:{today.isoformat()}', _build_matches_payload,
+        {'matches':[],'context_matches':[],'count':0,
+         'local_date':today.isoformat(),'source':'Date salvate',
+         'notices':['Programul salvat se construiește în fundal.'],
+         'updated_at':datetime.now(timezone.utc).isoformat()}, ttl=300)
+
 
 async def _news_producer(team: str):
     # Păstrează endpointul individual compatibil cu integrările existente.
@@ -2122,6 +2537,8 @@ async def run_manual_refresh():
         if refresh_state.get('state')=='running':
             _set_refresh_state('error','Actualizarea s-a încheiat fără rezultat; datele salvate sunt păstrate.',result=manual_refresh_result,error='Fără rezultat de la actualizare.')
         _tab_expire_all()
+        _finished_cache.update(at=0.0, rows=None)
+        schedule_precompute(force=True)
 
 def claim_public_refresh(now=None):
     # Limită globală persistentă, inclusiv după restart; rezervare atomică.
@@ -3158,21 +3575,28 @@ async def _history_results_producer(day: Optional[date]=None, saved_only: bool=F
 
 @app.get("/api/history/results")
 async def history_results(day: Optional[date]=None, saved_only: bool=False):
+    # 6.10.4: istoric ieri/azi din payload precalculat, citire instantă;
+    # decontarea și sursele externe rulează în fundal, nu blochează.
     today=day_bounds()[0]
     selected=day or today-timedelta(days=1)
     if selected>today:
         raise HTTPException(400,'Alege ziua curentă sau o zi anterioară.')
-    async def fallback():
-        _,start,end=day_bounds(datetime.combine(selected,datetime.min.time(),tzinfo=LOCAL_TZ))
-        return await asyncio.to_thread(_history_saved_payload,selected,start,end,
-                                       ['Istoric salvat'],[])
-    return await tab_response('history',
-        {'day':selected.isoformat(),'saved_only':str(saved_only)},20,
-        lambda: _history_results_producer(day,saved_only),fallback,
-        validate=lambda d:isinstance(d,dict)
-            and isinstance(d.get('matches'),list)
-            and isinstance(d.get('summary'),dict)
-            and 'won' in d['summary'] and 'ticket' in d['summary'])
+    skeleton={'day':selected.isoformat(),'matches':[],
+              'summary':{'matches':0,'predictions_total':0,'won':0,
+                         'lost':0,'pending':0,'ticket':None,
+                         'ticket_status':None,
+                         'ticket_selections_won':0,
+                         'ticket_selections_lost':0,
+                         'ticket_selections_pending':0},
+              'sources':['Istoric salvat'],'notices':[],
+              'storage':'postgresql' if DATABASE_URL else 'sqlite',
+              'updated_at':datetime.now(timezone.utc).isoformat(),
+              'settlement_running':True,
+              'refresh_in_progress':refresh_lock.locked()}
+    return await precomputed_response(
+        f'history:{selected.isoformat()}',
+        lambda: _build_history_payload(selected), skeleton, ttl=300)
+
 
 def schedule_history_background(selected,start,end):
     key=selected.isoformat()
@@ -3420,6 +3844,7 @@ async def automatic_daily_refresh():
         except Exception:
             logger.exception('Automatic refresh/ticket maintenance failed')
         schedule_ticket_notifications()
+        schedule_precompute()
         await asyncio.sleep(60)
 
 
@@ -3887,8 +4312,19 @@ async def _daily_context_producer(view: str = 'form'):
 
 
 # --- 6.10.3: formă/H2H/statistici din date salvate, afișate imediat ---
+_finished_cache = {'at': 0.0, 'rows': None}
+
+
 def _saved_finished_matches(days=220):
-    """Rezultate finale salvate local (saved_matches), fără rețea."""
+    """Rezultate finale salvate local (saved_matches), fără rețea.
+
+    6.10.4: cache în memorie 10 minute — înainte fiecare context/analiză
+    rescana și re-parsa JSON-ul tuturor rezultatelor din 220 de zile.
+    """
+    now_ts = datetime.now(timezone.utc).timestamp()
+    if _finished_cache['rows'] is not None and \
+            now_ts - _finished_cache['at'] < 600:
+        return _finished_cache['rows']
     since = (day_bounds()[0] - timedelta(days=days)).isoformat()
     out = []
     try:
@@ -3905,13 +4341,36 @@ def _saved_finished_matches(days=220):
             continue
         if isinstance(m, dict) and regulation_score(m) is not None:
             out.append(m)
+    _finished_cache.update(at=now_ts, rows=out)
     return out
 
 
-def _saved_team_games(finished, team_name, cutoff, limit=10):
+def _finished_index(finished):
+    """Index team_key -> meciuri, construit o dată per precalculare.
+
+    Înainte, pentru fiecare echipă se rescana toată lista de rezultate
+    și se recalcula team_key (normalizare Unicode) per meci.
+    """
+    index = defaultdict(list)
+    for m in finished:
+        hk = free_sources.team_key(sys.modules[__name__],
+                                   (m.get('homeTeam') or {}).get('name'))
+        ak = free_sources.team_key(sys.modules[__name__],
+                                   (m.get('awayTeam') or {}).get('name'))
+        entry = (m, hk, ak)
+        if hk:
+            index[hk].append(entry)
+        if ak and ak != hk:
+            index[ak].append(entry)
+    return index
+
+
+def _saved_team_games(finished, team_name, cutoff, limit=10, index=None):
     key = free_sources.team_key(sys.modules[__name__], team_name)
     games = []
-    for m in finished:
+    rows = ([m for m, _hk, _ak in index.get(key, [])]
+            if index is not None else finished)
+    for m in rows:
         t = utc(m.get('utcDate'))
         if not t or (cutoff and t >= cutoff):
             continue
@@ -3932,8 +4391,8 @@ def _saved_team_games(finished, team_name, cutoff, limit=10):
     return games[:limit]
 
 
-def _saved_team_block(finished, team_name, cutoff, limit, analysis_team=None):
-    games = _saved_team_games(finished, team_name, cutoff, limit)
+def _saved_team_block(finished, team_name, cutoff, limit, analysis_team=None, index=None):
+    games = _saved_team_games(finished, team_name, cutoff, limit, index)
     if games:
         return {'team': team_name, 'games': games,
                 'summary': context_summary(games),
@@ -3970,6 +4429,7 @@ def _saved_context_sync(view):
     """Formă/H2H/Statistici din date salvate: niciodată doar titluri."""
     today, start, end = day_bounds()
     finished = _saved_finished_matches()
+    index = _finished_index(finished)
     today_matches = {}
     try:
         for m in remembered_matches(today):
@@ -3992,16 +4452,16 @@ def _saved_context_sync(view):
         limit = 5 if view == 'form' else 10
         blocks = [
             _saved_team_block(finished, pick.get('home_team'), cutoff, limit,
-                              a_teams[0] if len(a_teams) > 0 else None),
+                              a_teams[0] if len(a_teams) > 0 else None, index),
             _saved_team_block(finished, pick.get('away_team'), cutoff, limit,
-                              a_teams[1] if len(a_teams) > 1 else None)]
+                              a_teams[1] if len(a_teams) > 1 else None, index)]
         if view == 'h2h':
             hk = free_sources.team_key(sys.modules[__name__],
                                        pick.get('home_team'))
             ak = free_sources.team_key(sys.modules[__name__],
                                        pick.get('away_team'))
             direct = []
-            for m in finished:
+            for m, _hk, _ak in index.get(hk, []):
                 t = utc(m.get('utcDate'))
                 if not t or t >= cutoff:
                     continue
@@ -4060,44 +4520,34 @@ def _saved_context_sync(view):
 
 
 def _context_has_data(payload):
-    if not isinstance(payload, dict):
+    """6.10.4: validare ușoară pe payload.
+
+    Înainte, când payload-ul extern avea doar titluri, validarea
+    reconstruia tot contextul salvat (scanare rezultate + team_key per
+    meci) — la fiecare citire, pe serverul slab. Acum verificăm doar
+    payload-ul și existența meciurilor salvate (interogare ușoară).
+    """
+    if not _context_payload_has_data(payload):
         return False
-    matches = payload.get('matches')
-    if not isinstance(matches, list) or 'updated_at' not in payload:
-        return False
-    if not matches:
-        return not _saved_today_pick_matches()
-    for m in matches:
-        if m.get('h2h'):
-            return True
-        for t in m.get('teams') or []:
-            if t.get('games') or (t.get('summary') or {}).get('n'):
-                return True
-    # Doar titluri + eroare nu e un răspuns bun dacă avem date salvate.
-    saved = _saved_context_sync('form')
-    return not any((t.get('summary') or {}).get('n')
-                   for m in saved['matches'] for t in m.get('teams') or [])
+    if payload.get('matches'):
+        return True
+    return not _saved_today_pick_matches()
 
 
 @app.get('/api/context/today')
 async def daily_context(view: str = 'form'):
+    # 6.10.4: formă/H2H/statistici din payload precalculat în fundal;
+    # citirea nu mai face interogări grele nici apeluri externe.
     if view not in ('form','h2h','stats'):
         raise HTTPException(400,'Tip de analiză necunoscut.')
     today=day_bounds()[0]
-    async def producer():
-        data = await _daily_context_producer(view)
-        if not await asyncio.to_thread(_context_has_data, data):
-            # Sursa externă a dat doar titluri/erori: datele salvate câștigă.
-            saved = await asyncio.to_thread(_saved_context_sync, view)
-            if saved['matches']:
-                saved['notices'] = ['Sursa externă nu a răspuns complet; '
-                                    'se afișează datele salvate.']
-                return saved
-        return data
-    return await tab_response('context',{'day':today.isoformat(),'view':view},300,
-        producer,
-        lambda: asyncio.to_thread(_saved_context_sync, view),
-        validate=_context_has_data)
+    skeleton={'local_date':today.isoformat(),'matches':[],
+              'history_days':HISTORY_DAYS,'source':'Date salvate',
+              'updated_at':datetime.now(timezone.utc).isoformat()}
+    return await precomputed_response(
+        f'context:{today.isoformat()}:{view}',
+        lambda: _build_context_payload(view), skeleton, ttl=900)
+
 
 def elo_ratings(games, national=False):
     ratings=defaultdict(lambda:1500.0); counts=defaultdict(int)
@@ -4304,32 +4754,68 @@ async def add_free_context(m, out):
 
 @app.get('/api/badges')
 async def team_badges(teams: str = ''):
+    # 6.10.4: sigle din payload precalculat, citire instantă. Numele
+    # necunoscute primesc inițiale colorate și se rezolvă în fundal;
+    # cererea nu mai așteaptă rețeaua TheSportsDB.
     names=[x.strip() for x in teams.split(',') if x.strip()][:40]
     if any(len(x)>80 for x in names):
         raise HTTPException(400,'Nume de echipă prea lung.')
-    async def producer():
-        profiles=await free_sources.team_profiles(sys.modules[__name__],names)
-        return {'badges':{k:(v or {}).get('badge') for k,v in profiles.items()},
-                'profiles':profiles,'source':'TheSportsDB'}
-    def _badges_fallback():
-        profiles={}
-        for n in names:
-            try:
-                cached=cache_read_stale(cache_key('thesportsdb-profile-v3',
-                    {'team':free_sources.team_key(sys.modules[__name__],n)}))
-            except Exception:
-                cached=None
-            profiles[n]=(cached or {}).get('profile') if isinstance(cached,dict) else None
-        return {'badges':{k:(v or {}).get('badge') for k,v in profiles.items()},
-                'profiles':profiles,'source':'TheSportsDB'}
-    payload=await tab_response('badges',{'teams':','.join(names)},3600,producer,
-        lambda: asyncio.to_thread(_badges_fallback),
-        validate=lambda d:isinstance(d,dict) and isinstance(d.get('profiles'),dict)
-            and set(names)<=set(d['profiles'])
-            and (not names or any((v or {}).get('badge')
-                                  for v in d['profiles'].values())),
-        heavy=False)
-    return JSONResponse(payload,headers={'Cache-Control':'public, max-age=3600'})
+    known=await asyncio.to_thread(_profiles_sync)
+    profiles={}
+    missing=[]
+    for name in names:
+        profile=known.get(name)
+        if profile and profile.get('badge'):
+            profiles[name]=profile
+        else:
+            profiles[name]={**_initials_profile(name), **(profile or {})} \
+                if not (profile or {}).get('badge') else profile
+            if not (profile or {}).get('badge'):
+                missing.append(name)
+    if missing:
+        async def _resolve_missing():
+            resolved = await free_sources.team_profiles(
+                sys.modules[__name__], missing)
+            merged = dict(known)
+            merged.update({k: v for k, v in resolved.items() if v})
+            today = day_bounds()[0]
+            full = {n: (prof if prof and prof.get('badge') else
+                        {**_initials_profile(n), **(prof or {})})
+                    for n, prof in merged.items()}
+            await asyncio.to_thread(
+                _payload_store_sync, 'badges:today',
+                {'profiles': full,
+                 'badges': {k: (v or {}).get('badge')
+                            for k, v in full.items()},
+                 'source': 'TheSportsDB',
+                 'local_date': today.isoformat(),
+                 'updated_at': datetime.now(timezone.utc).isoformat()},
+                today)
+            _profiles_mem.update(at=0.0, profiles={})
+            return resolved
+        job = _schedule_payload_build(
+            'badges:resolve:' + ','.join(sorted(missing)),
+            _resolve_missing)
+        try:
+            # Siglele nu blochează citirea: așteptăm foarte puțin,
+            # altfel inițialele rămân și rezolvarea continuă în fundal.
+            await asyncio.wait_for(asyncio.shield(job),
+                                   timeout=min(TAB_WAIT_SECONDS, 0.2))
+        except (asyncio.TimeoutError, TimeoutError):
+            pass
+        known = await asyncio.to_thread(_profiles_sync)
+        for name in missing:
+            profile = known.get(name)
+            if profile and profile.get('badge'):
+                profiles[name] = profile
+        missing = [n for n in missing
+                   if not (profiles.get(n) or {}).get('badge')]
+    payload={'badges':{k:(v or {}).get('badge')
+                       for k,v in profiles.items()},
+             'profiles':profiles,'source':'TheSportsDB',
+             'refreshing':bool(missing)}
+    return JSONResponse(payload,
+                        headers={'Cache-Control':'public, max-age=3600'})
 
 
 @app.get('/api/history/backtest')
@@ -4338,7 +4824,7 @@ async def history_backtest():
                         headers={'Cache-Control':'public, max-age=3600, stale-while-revalidate=86400'})
 
 
-def _saved_analysis_payload(m):
+def _saved_analysis_payload(m, finished=None, index=None):
     """6.10.3: tot ce există salvat pentru un meci, cu surse marcate.
     Analiza avansată nu mai e goală când furnizorul detaliat lipsește."""
     home = (m.get('homeTeam') or {}).get('name')
@@ -4379,14 +4865,17 @@ def _saved_analysis_payload(m):
             pass
     # Formă/medii din rezultate salvate sau analiza salvată.
     try:
-        finished = _saved_finished_matches()
+        if finished is None:
+            finished = _saved_finished_matches()
+        if index is None:
+            index = _finished_index(finished)
         cutoff = utc(m.get('utcDate')) or datetime.now(timezone.utc)
         a_teams = (out['analysis'] or {}).get('teams') or []
         out['saved_form'] = [
             _saved_team_block(finished, home, cutoff, 10,
-                              a_teams[0] if len(a_teams) > 0 else None),
+                              a_teams[0] if len(a_teams) > 0 else None, index),
             _saved_team_block(finished, away, cutoff, 10,
-                              a_teams[1] if len(a_teams) > 1 else None)]
+                              a_teams[1] if len(a_teams) > 1 else None, index)]
     except Exception:
         pass
     # ClubElo doar din cache (fără rețea în fallback).
@@ -4417,7 +4906,7 @@ def _saved_analysis_payload(m):
             continue
         try:
             cached = cache_read_stale(cache_key(
-                'thesportsdb-profile-v3',
+                'thesportsdb-profile-v4',
                 {'team': free_sources.team_key(sys.modules[__name__], name)}))
             profiles[name] = (cached or {}).get('profile') \
                 if isinstance(cached, dict) else None
@@ -4534,25 +5023,26 @@ ARCHIVE_SEASONS={'2324','2425','2526'}
 
 @app.get('/api/analysis/{mid}')
 async def advanced_analysis(mid: str):
+    # 6.10.4: analiză precalculată per meci de azi; citire instantă,
+    # îmbogățirea externă rulează în fundal după payload-ul salvat.
     today=day_bounds()[0]
-    async def fallback():
-        saved=await asyncio.to_thread(remembered_matches,today)
-        saved+=await asyncio.to_thread(remembered_pitch_matches,today)
-        m=next((x for x in saved if str(x.get('id'))==str(mid)),None)
-        if not m:
+    skeleton={'match':{'id':mid},'analysis':None,
+              'weather':'Meteo: indisponibilă',
+              'notices':['Analiza salvată se construiește în fundal.'],
+              'quota':{},'saved_predictions':[],'saved_form':[],
+              'sources':[]}
+    payload=await precomputed_response(
+        f'analysis:{today.isoformat()}:{mid}',
+        lambda: _build_analysis_payload(mid), skeleton, ttl=900)
+    if payload.get('match',{}).get('id')==mid and \
+            not payload.get('saved_predictions') and \
+            not payload.get('analysis'):
+        # Meci necunoscut azi: după construcție tot nu există payload.
+        entry=_precomp_mem.get(f'analysis:{today.isoformat()}:{mid}')
+        if entry is None and not payload.get('refreshing'):
             raise HTTPException(404,'Meciul nu este în programul zilei.')
-        out=await asyncio.to_thread(_saved_analysis_payload,m)
-        out['notices']=['Analiza completă se încarcă în fundal; se afișează '
-                        'datele salvate și sursele gratuite din cache.']
-        return out
-    def _valid(d):
-        return isinstance(d,dict) and isinstance(d.get('match'),dict) and bool(
-            d.get('analysis') or d.get('saved_predictions')
-            or d.get('clubelo')
-            or any((t.get('summary') or {}).get('n')
-                   for t in d.get('saved_form') or []))
-    return await tab_response('analysis',{'day':today.isoformat(),'mid':str(mid)},300,
-        lambda: _advanced_analysis_producer(mid),fallback,validate=_valid)
+    return payload
+
 
 def archive_eval(text):
     rows=[]
