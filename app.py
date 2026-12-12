@@ -19,6 +19,7 @@ import euro_model
 import euro_context
 import ticket_odds
 import free_sources
+import calibration
 from fastapi import FastAPI, HTTPException, Header
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -27,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.5.0"
+APP_VERSION = "6.6.0"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -39,8 +40,11 @@ def bounded_setting(name, default, low, high):
         return default
 
 TICKET_MIN_ODDS = bounded_setting('TICKET_MIN_ODDS',1.40,1.01,10)
-TICKET_MIN_PROBABILITY = bounded_setting('TICKET_MIN_PROBABILITY',.80,.55,.99)
-TICKET_MIN_STRESS = min(TICKET_MIN_PROBABILITY,bounded_setting('TICKET_MIN_STRESS',.74,.50,.99))
+# 6.6.0: pragurile biletului se aplică pe probabilitatea CALIBRATĂ și sunt
+# mai stricte decât pragurile de afișare a pronosticurilor. Podeaua dură
+# împiedică valorile vechi din mediu (0.80/0.74) să slăbească selecția.
+TICKET_MIN_PROBABILITY = max(.82,bounded_setting('TICKET_MIN_PROBABILITY',.82,.55,.99))
+TICKET_MIN_STRESS = min(TICKET_MIN_PROBABILITY,max(.76,bounded_setting('TICKET_MIN_STRESS',.76,.50,.99)))
 PUBLIC_REFRESH_INTERVAL = 300
 EMPTY_REFRESH_INTERVAL = 300
 FD_TOKEN = os.getenv("FOOTBALL_DATA_TOKEN", "")
@@ -201,6 +205,10 @@ def init_db():
         con.execute("CREATE TABLE IF NOT EXISTS pitch_team_links (fd_team_id BIGINT PRIMARY KEY, pitch_team_id TEXT NOT NULL UNIQUE)")
         con.execute("CREATE TABLE IF NOT EXISTS match_analysis_extra (match_id BIGINT PRIMARY KEY, updated_at TEXT NOT NULL, payload TEXT NOT NULL)")
         con.execute("CREATE TABLE IF NOT EXISTS daily_tickets (local_date TEXT PRIMARY KEY, created_at TEXT NOT NULL, selections TEXT NOT NULL)")
+        tcols = ({r["column_name"] for r in con.execute("SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='daily_tickets'")}
+                if DATABASE_URL else {r["name"] for r in con.execute("PRAGMA table_info(daily_tickets)")})
+        if "revision" not in tcols:
+            con.execute("ALTER TABLE daily_tickets ADD COLUMN revision TEXT")
         con.execute("""CREATE TABLE IF NOT EXISTS saved_matches (
             match_id BIGINT PRIMARY KEY, local_date TEXT NOT NULL, updated_at TEXT NOT NULL,
             finished INTEGER NOT NULL, payload TEXT NOT NULL)""")
@@ -1512,7 +1520,7 @@ def predictions(status: Optional[str]=None):
         if row["status"]=="PENDING":
             if status != "TODAY" and row["model_version"]==MODEL_VERSION and counts[row["match_id"]]>=MAX_PICKS: continue
             counts[row["match_id"]]+=1
-        result.append(dict(row))
+        item=dict(row); calibration.decorate(item); result.append(item)
     if status in ("PENDING", "TODAY") and result:
         mids=list({p['match_id'] for p in result})
         snapshots={}
@@ -1536,11 +1544,13 @@ def predictions(status: Optional[str]=None):
 
 # --- 6.3.0: valoare vs cotă reală, mișcarea cotelor, variante de bilet ---
 def decorate_selection_value(p):
-    """Adaugă fair_odds/edge/mișcare fără a inventa cote de piață."""
-    try:
-        prob = float(p.get('probability'))
-    except (TypeError, ValueError):
-        prob = None
+    """Adaugă calibrare + fair_odds/edge/mișcare fără cote inventate.
+
+    fair_odds și edge folosesc probabilitatea calibrată (6.6.0), nu pe
+    cea nominală supraestimată în intervalele sub 85%.
+    """
+    calibration.decorate(p)
+    prob = p.get('calibrated_probability')
     if prob and 0 < prob <= 1:
         p['fair_odds'] = round(1/prob, 2)
     odds = p.get('odds')
@@ -1583,9 +1593,7 @@ def decorate_selection_value(p):
 
 def ticket_variant(name, label, selections, note):
     selections = [decorate_selection_value(dict(x)) for x in selections]
-    prob = 1.0
-    for x in selections:
-        prob *= float(x.get('probability') or 0)
+    prob = calibration.combined_probability(selections) or 0.0
     real = [float(x['odds']) for x in selections if x.get('odds')]
     fair = [float(x['fair_odds']) for x in selections if x.get('fair_odds')]
     odds_product = 1.0
@@ -1597,7 +1605,8 @@ def ticket_variant(name, label, selections, note):
     return {
         'name': name, 'label': label, 'note': note,
         'selections': selections,
-        'probability_product': round(prob, 4) if selections else None,
+        'probability_product': prob if selections else None,
+        'calibrated_probability_product': prob if selections else None,
         'odds_product': round(odds_product, 2) if selections and len(real) == len(selections) else None,
         'theoretical_product': round(fair_product, 2) if selections and len(fair) == len(selections) else None,
         'odds_status': 'REAL' if selections and len(real) == len(selections) else 'ESTIMATIV_FARA_COTA_REALA',
@@ -1611,8 +1620,7 @@ def ticket_variants(pool):
     eligibili deja calculați. Sigur=2, Echilibrat=3, Cotă mare=5 selecții
     (sau mai puține dacă pool-ul este mai mic).
     """
-    ranked = sorted(pool or [], key=lambda x: (-(x.get('probability') or 0),
-                                               -(x.get('scenario_min') or 0),
+    ranked = sorted(pool or [], key=lambda x: (-(calibration.selection_score(x) or 0),
                                                str(x.get('kickoff') or '')))
     distinct, used, pairs = [], set(), set()
     for x in ranked:
@@ -1634,7 +1642,7 @@ def ticket_variants(pool):
             continue
         seen_sizes.add(take)
         variants.append(ticket_variant(name, label, distinct[:take], note))
-    return variants, 'Variante derivate din selecțiile existente, ordonate după probabilitate; nu sunt bilete publicate separat și nu garantează câștigul.'
+    return variants, 'Variante derivate din selecțiile existente, ordonate după probabilitatea calibrată și scenariul advers; nu sunt bilete publicate separat și nu garantează câștigul. Pierderile nu pot fi eliminate.'
 
 
 # --- 6.3.0: alerte Telegram opționale (dezactivate implicit) ---
@@ -1735,6 +1743,41 @@ def schedule_ticket_notifications():
         telegram_task = loop.create_task(check_ticket_notifications())
 
 
+def attach_cached_signals(candidates):
+    """ClubElo din cache-ul zilnic (fără apeluri noi la publicare).
+
+    Dacă snapshotul nu e în cache, selecțiile rămân fără ajustare Elo;
+    nu inventăm diferențe. Highlightly intră doar dacă payload-ul
+    candidatului conține deja accidentări/echipe de start.
+    """
+    ratings = {}
+    try:
+        for back in range(0, 3):
+            snap = cache_read(cache_key('clubelo-v1',
+                {'day': (datetime.now(timezone.utc).date()-timedelta(days=back)).isoformat()}))
+            if snap and snap.get('ratings'):
+                ratings = snap['ratings']; break
+    except Exception:
+        ratings = {}
+    for p in candidates:
+        if ratings and p.get('clubelo_difference') is None:
+            h = ratings.get(free_sources.team_key(sys.modules[__name__], p.get('home_team')))
+            v = ratings.get(free_sources.team_key(sys.modules[__name__], p.get('away_team')))
+            if h and v:
+                p['clubelo_difference'] = h['elo'] - v['elo']
+                p['clubelo_home'] = h['elo']; p['clubelo_away'] = v['elo']
+        calibration.decorate(p)
+    return candidates
+
+
+def ticket_eligible(p):
+    """Praguri stricte pe probabilitate + stress calibrate (6.6.0)."""
+    cal = calibration.calibrated_probability(p.get('probability'))
+    stress = calibration.calibrated_probability(p.get('scenario_min'))
+    return bool(cal is not None and cal >= TICKET_MIN_PROBABILITY
+                and stress is not None and stress >= TICKET_MIN_STRESS)
+
+
 def european_ticket_candidates(con,day,now):
     candidates=[]
     for row in con.execute("SELECT * FROM euro_predictions WHERE local_date=? AND status='PENDING'",(day.isoformat(),)):
@@ -1744,12 +1787,11 @@ def european_ticket_candidates(con,day,now):
         for v in euro_model.options(sys.modules[__name__],p):
             if prediction_won(v['market'],v['selection'],0,0) is None: continue
             eligible=(p.get('data_quality')=='STANDARD' and len(sample)==2 and min(sample)>=8 and
-                      p.get('pool_size',0)>=100 and v['probability']>=TICKET_MIN_PROBABILITY and
-                      v['scenario_min'] is not None and v['scenario_min']>=TICKET_MIN_STRESS and
+                      p.get('pool_size',0)>=100 and ticket_eligible(v) and
                       (p.get('model_version')!='EURO-1.2' or p.get('recent_check') is True))
             candidates.append({**{k:p[k] for k in ('match_id','kickoff','home_team','away_team','competition','model_version')},**v,
                 'id':'euro:'+p['match_id']+':'+v['selection'],'source':'PitchAPI','eligible':eligible})
-    return candidates
+    return attach_cached_signals(candidates)
 
 
 def regular_ticket_candidates(con,day,start,end,now):
@@ -1760,27 +1802,44 @@ def regular_ticket_candidates(con,day,start,end,now):
         AND julianday(created_at)<=julianday(?) AND julianday(source_updated)<=julianday(?)
         AND julianday(created_at)<julianday(kickoff) AND julianday(source_updated)<julianday(kickoff)
         ORDER BY probability DESC, julianday(kickoff), id""",
-        (MODEL_VERSION, TICKET_MIN_PROBABILITY, start.isoformat(), end.isoformat(), now.isoformat(), now.isoformat(), now.isoformat())).fetchall()
+        (MODEL_VERSION, 0.80, start.isoformat(), end.isoformat(), now.isoformat(), now.isoformat(), now.isoformat())).fetchall()
     candidates=[]
     for row in rows:
         if prediction_won(row['market'],row['selection'],0,0) is None: continue
         candidate={k:row[k] for k in ('id','match_id','kickoff','home_team','away_team','competition','market','selection','probability','model_version')}
         found=re.search(r'minim în scenariile testate (\d+(?:\.\d+)?)%',row['rationale'] or '')
         candidate['scenario_min']=float(found.group(1))/100 if found else None
-        candidate['eligible']=bool(candidate['scenario_min'] is not None and candidate['scenario_min']>=TICKET_MIN_STRESS)
+        candidate['eligible']=ticket_eligible(candidate)
         candidates.append(candidate)
-    return candidates
+    return attach_cached_signals(candidates)
 
 
 def _ticket_selection_set(items):
-    """Distinct matches/teams, best scenario minimum first, up to the daily cap."""
-    ranked=sorted(items,key=lambda p:(-(p.get('scenario_min') or 0),-p['probability'],p['kickoff'],str(p['match_id'])))
+    """Selecție greedy după scor compozit calibrat (6.6.0).
+
+    Meciuri/echipe distincte obligatoriu; în plus penalizăm ușor
+    repetarea aceleiași competiții (-0,4 pp) și a aceleiași familii de
+    piață (-0,3 pp), ca biletul să nu depindă de un singur context.
+    """
+    pool=[dict(p) for p in items]
+    for p in pool: calibration.decorate(p)
     selections=[];used=set();team_pairs=set()
-    for p in ranked:
-        pair=tuple(sorted(canonical_team(p[k]) for k in ('home_team','away_team')))
-        if p['match_id'] in used or (all(pair) and pair in team_pairs):continue
-        used.add(p['match_id']);team_pairs.add(pair);selections.append(p)
-        if len(selections)>=DAILY_TICKET_MAX:break
+    while pool and len(selections)<DAILY_TICKET_MAX:
+        def adjusted(p):
+            score=p.get('selection_score') or 0
+            score-=0.004*sum(1 for q in selections if q.get('competition') and q.get('competition')==p.get('competition'))
+            score-=0.003*sum(1 for q in selections if q.get('market')==p.get('market'))
+            return score
+        pool.sort(key=lambda p:(-adjusted(p),str(p.get('kickoff') or ''),str(p.get('match_id'))))
+        chosen=None
+        for p in pool:
+            pair=tuple(sorted(canonical_team(p[k]) for k in ('home_team','away_team')))
+            if p['match_id'] in used or (all(pair) and pair in team_pairs):continue
+            chosen=p;break
+        if chosen is None:break
+        pool.remove(chosen)
+        pair=tuple(sorted(canonical_team(chosen[k]) for k in ('home_team','away_team')))
+        used.add(chosen['match_id']);team_pairs.add(pair);selections.append(chosen)
     return selections
 
 
@@ -1836,6 +1895,72 @@ def _enrich_ticket_odds(con, day, now):
     return True
 
 
+def maybe_revise_ticket(con, day, start, end, now):
+    """Revizuire transparentă, o singură dată, înainte de primul start.
+
+    Dacă modelul calibrat (6.6.0) găsește un set de 5 selecții cu
+    probabilitate combinată calibrată mai mare cu cel puțin 1,5 pp decât
+    biletul publicat azi, biletul se revizuiește o dată, cu selecțiile
+    originale păstrate în coloana revision (audit). După începerea
+    oricărui meci din biletul original sau după o revizuire, nu se mai
+    schimbă nimic. Dacă selecțiile actuale rămân cele mai bune, nu se
+    atinge biletul.
+    """
+    row=con.execute("SELECT selections,revision FROM daily_tickets WHERE local_date=?",
+                    (day.isoformat(),)).fetchone()
+    if not row or row['revision']:
+        return False
+    original=json.loads(row['selections'])
+    if len(original)!=DAILY_TICKET_MAX:
+        return False
+    if any(not utc(p.get('kickoff')) or utc(p['kickoff'])<=now for p in original):
+        return False
+    candidates=[p for p in regular_ticket_candidates(con,day,start,end,now) if p['eligible']]
+    candidates += [p for p in european_ticket_candidates(con,day,now) if p['eligible']]
+    if len({p['match_id'] for p in candidates})<DAILY_TICKET_MAX:
+        return False
+    # Cote reale în scor, unde există deja în cache.
+    prices=ticket_odds.read(sys.modules[__name__],day)
+    for p in candidates:
+        qs=ticket_odds.for_candidate(prices,p,now,1.01)
+        if qs and not p.get('odds'):
+            best=max(qs,key=lambda q:q['odds'])
+            p.update({k:best.get(k) for k in ('odds','bookmaker','bookmaker_id','odds_updated_at','odds_source')})
+        calibration.decorate(p)
+    proposed=_ticket_selection_set(candidates)
+    if len(proposed)!=DAILY_TICKET_MAX:
+        return False
+    if {str(p['match_id'])+':'+str(p['selection']) for p in proposed}=={str(p['match_id'])+':'+str(p['selection']) for p in original}:
+        return False
+    old_combined=calibration.combined_probability(original) or 0
+    new_combined=calibration.combined_probability(proposed) or 0
+    if new_combined < old_combined + 0.015:
+        return False
+    selections=[]
+    for p in proposed:
+        item=dict(p)
+        if not item.get('odds'):
+            item.update({'odds':None,'bookmaker':None,'bookmaker_id':None,
+                         'odds_updated_at':None,'odds_status':'ESTIMATIV_FARA_COTA_REALA',
+                         'first_odds':None,'first_odds_at':None,'last_odds':None})
+        else:
+            item['odds_status']='REAL'
+            item.setdefault('first_odds',item['odds']);item.setdefault('last_odds',item['odds'])
+            item.setdefault('first_odds_at',item.get('odds_updated_at'))
+        decorate_selection_value(item);selections.append(item)
+    selections.sort(key=lambda p:-(p.get('selection_score') or 0))
+    revision={'original_selections':original,'revised_at':now.isoformat(),
+              'reason':(f'Model calibrat 6.6.0: probabilitate combinată calibrată '
+                        f'{old_combined:.1%} -> {new_combined:.1%} înainte de primul start; '
+                        f'revizuire unică, selecțiile originale păstrate pentru audit.'),
+              'old_combined_calibrated':old_combined,
+              'new_combined_calibrated':new_combined}
+    con.execute("UPDATE daily_tickets SET selections=?,revision=? WHERE local_date=? AND revision IS NULL",
+                (json.dumps(selections,ensure_ascii=False),
+                 json.dumps(revision,ensure_ascii=False),day.isoformat()))
+    return True
+
+
 def publish_daily_ticket(now=None):
     """Publish at most one immutable pre-match shortlist per Romanian day.
 
@@ -1853,6 +1978,11 @@ def publish_daily_ticket(now=None):
         day, start, end = day_bounds(now)
         existing=con.execute("SELECT selections FROM daily_tickets WHERE local_date=?", (day.isoformat(),)).fetchone()
         if existing:
+            try:
+                if maybe_revise_ticket(con,day,start,end,now):
+                    return True
+            except Exception:
+                logger.exception('Ticket revision check failed; original kept')
             # Biletul zilei are 5 selecții: dacă un bilet publicat azi are mai
             # puține (ex. publicat înainte de creșterea limitei) și niciun meci
             # nu a început, completează cu următoarele selecții eligibile,
@@ -1863,7 +1993,7 @@ def publish_daily_ticket(now=None):
                 candidates += [p for p in european_ticket_candidates(con,day,now) if p['eligible']]
                 used={p.get('match_id') for p in selections}
                 pairs={tuple(sorted(canonical_team(p[k]) for k in ('home_team','away_team'))) for p in selections}
-                ranked=sorted(candidates,key=lambda p:(-(p.get('scenario_min') or 0),-p['probability'],p['kickoff'],str(p['match_id'])))
+                ranked=sorted(candidates,key=lambda p:(-(calibration.selection_score(p) or 0),p['kickoff'],str(p['match_id'])))
                 prices=ticket_odds.read(sys.modules[__name__],day)
                 existing_book=selections[0].get('bookmaker_id') if all(p.get('odds') for p in selections) else None
                 added=False
@@ -1898,7 +2028,7 @@ def publish_daily_ticket(now=None):
         choices=[_ticket_selection_set(items) for items in books.values()]
         choices=[c for c in choices if c]
         if choices:
-            selections=max(choices,key=lambda ss:(len(ss),min(p['scenario_min'] for p in ss),sum(p['probability'] for p in ss)))
+            selections=max(choices,key=lambda ss:(len(ss),calibration.combined_probability(ss) or 0,sum(p.get('selection_score') or 0 for p in ss)))
         else:
             # Save the estimative ticket too, so tomorrow it is still in
             # history with its won/lost result instead of disappearing.
@@ -1907,7 +2037,7 @@ def publish_daily_ticket(now=None):
                          'fair_odds':round(1/p['probability'],2) if p.get('probability') else None}
                         for p in _ticket_selection_set(candidates)]
         if not selections: return False
-        selections.sort(key=lambda p:-p['probability'])
+        selections.sort(key=lambda p:-(p.get('selection_score') or calibration.selection_score(p) or 0))
         # Publication time is recorded before kickoff; never recreate a previously issued ticket.
         stamp=fixed_now or datetime.now(timezone.utc)
         if day_bounds(stamp)[0]!=day or any(utc(p["kickoff"])<=stamp for p in selections): return False
@@ -1920,7 +2050,15 @@ def publish_daily_ticket(now=None):
 
 def ticket_views(con, rows):
     # Batch status lookup: avoid two database round trips per historical ticket.
-    tickets=[{'local_date':r['local_date'],'created_at':r['created_at'],'selections':json.loads(r['selections'])} for r in rows]
+    tickets=[]
+    for r in rows:
+        revision=None
+        try:
+            if r['revision']: revision=json.loads(r['revision'])
+        except Exception:
+            revision=None
+        tickets.append({'local_date':r['local_date'],'created_at':r['created_at'],
+                        'selections':json.loads(r['selections']),'revision':revision})
     ids=list({p['id'] for t in tickets for p in t['selections'] if p.get('source')!='PitchAPI'})
     results={}
     for i in range(0,len(ids),200):
@@ -1954,6 +2092,9 @@ def ticket_views(con, rows):
         for p in t['selections']: decorate_selection_value(p)
         statuses=[p['status'] for p in t['selections']]
         t['status']='LOST' if 'LOST' in statuses else 'WON' if statuses and all(x=='WON' for x in statuses) else 'PENDING'
+        t['calibrated_probability_product']=calibration.combined_probability(t['selections'])
+        t['probability_product']=t['calibrated_probability_product']
+        t['risk_note']='Probabilitate combinată calibrată; pierderile nu pot fi eliminate, chiar și la selecții aparent sigure.'
     return tickets
 
 
@@ -1984,7 +2125,7 @@ async def daily_tickets(offset:int=0, limit:int=30):
         p['eligible']=bool(p['model_eligible'] and qualified)
         decorate_selection_value(p)
     # Preview is not an immutable ticket: never invent prices or count it in history.
-    ranked=sorted(candidates,key=lambda p:(-int(p['eligible']),-int(p['model_eligible']),-(p.get('scenario_min') or 0),-p['probability'],str(p['match_id'])))
+    ranked=sorted(candidates,key=lambda p:(-int(p['eligible']),-int(p['model_eligible']),-(p.get('selection_score') or 0),str(p['match_id'])))
     alternatives=[];seen=set();pairs=set()
     for p in ranked:
         pair=tuple(sorted(canonical_team(p[k]) for k in ('home_team','away_team')))

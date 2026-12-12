@@ -180,10 +180,10 @@ os.environ.pop('DATABASE_URL', None)
 os.environ['ODDS_API_KEY'] = 'cheie-falsa-de-test'
 os.chdir(os.path.join(os.path.dirname(__file__), '..'))
 import app
-assert app.APP_VERSION == '6.5.0' and app.ODDS_API_KEY
+assert app.APP_VERSION == '6.6.0' and app.ODDS_API_KEY
 app.init_db()
 day, start, end = app.day_bounds(NOW)
-kick = (datetime.now(timezone.utc) + timedelta(hours=8)).isoformat()
+kick = KICK if datetime.fromisoformat(KICK) > datetime.now(timezone.utc) else (datetime.now(timezone.utc) + timedelta(hours=8)).isoformat()  # aliniat cu evenimentele mock
 sels = []
 for i, p in enumerate(saved[:2]):
     sels.append({**p, 'id': i + 1, 'kickoff': kick, 'market': 'Home goals',
