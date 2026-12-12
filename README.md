@@ -1,3 +1,11 @@
+# Actualizare 6.10.6 — Selecțiile biletului ca pronosticurile: procent mare + dungă verde
+
+Cererea utilizatorului din captură: selecțiile din Biletul zilei arată acum ca pronosticurile — fiecare selecție cu procentul mare vizibil și dunga/bară verde de progres sub ea (ex. „Oaspeții marchează · În așteptare / 98.6% / bară verde”), mobil întâi. Fără push din această etapă, fără chei, fără ștergerea datelor/istoricului.
+
+- **Biletul zilei + Istoric**: aceeași funcție `ticketCard` randează biletul de azi, istoricul biletelor și biletul din tabul Istoric; fiecare selecție folosește noul `ticketProbLine` (procent calibrat mare `.prob`, bară verde `.track` cu lățimea probabilității, statut Corect/Greșit/În așteptare + scor), identic vizual cu liniile din Pronosticuri. Restul cardului rămâne: nominal, minim advers calibrat, motive, cotă teoretică/reală, operator, mișcare cotă, CLV, echipe de start, vreme, oboseală.
+- **Variante de bilet** (Sigur/Echilibrat/Cotă mare): fiecare selecție are același procent mare + dungă verde, cu cota reală + operator sau cota teoretică sub ea.
+- **Teste**: `tests/test_ticket_prob6106.py` (randare reală prin node a `ticketCard`/`ticketVariantsHtml`: procent + bară per selecție, lățimi corecte, cotă/operator/semnale păstrate) plus regresia completă, `py_compile` și verificare JS. Service worker `football-offline-v6106`, insignă AI 6.10.6.
+
 # Actualizare 6.10.5 — Completitudinea datelor: sigle reale, H2H/formă/statistici din istoric
 
 Repară ce a rămas live după 6.10.4: taburile se deschideau cu date salvate, dar siglele erau doar inițiale, H2H era gol, forma detaliată lipsea, procentele din Statistici & Live erau „—”, ClubElo nu apărea în analiză și prima apăsare Analizează dădea timeout. Fără push din această etapă, fără chei noi, fără ștergerea datelor/istoricului.
