@@ -207,6 +207,9 @@ async def _http_text(url, params=None, headers=None, timeout=6):
     return r.content.decode('utf-8-sig', errors='replace')
 
 
+LINEUP_WINDOW_MINUTES = 90
+
+
 # ================================================================ Highlightly
 def _hl_rows(data):
     if isinstance(data, list):
@@ -285,31 +288,135 @@ def find_highlightly(a, rows, home, away, kickoff):
     return found[0] if len(found) == 1 else None
 
 
+def _hl_player_name(row):
+    if isinstance(row, str):
+        return row.strip() or None
+    if not isinstance(row, dict):
+        return None
+    for k in ('name', 'shortName', 'playerName', 'fullName', 'displayName'):
+        v = row.get(k)
+        if isinstance(v, str) and v.strip() and not v.startswith('http'):
+            return v.strip()
+    player = row.get('player')
+    if isinstance(player, dict):
+        return _hl_player_name(player)
+    if isinstance(player, str) and player.strip():
+        return player.strip()
+    return None
+
+
 def _hl_players(block):
     players = []
+    if isinstance(block, dict):
+        # ex. {"goalkeeper": {...}, "defenders": [...]} sau {"players": [...]}
+        for v in block.values():
+            players.extend(_hl_players(v))
+        return players
     for row in block or []:
-        if isinstance(row, list):
+        if isinstance(row, (list, dict)) and not _hl_player_name(row):
             players.extend(_hl_players(row))
-        elif isinstance(row, dict) and row.get('name'):
-            players.append(str(row['name']))
-    return players
+        else:
+            name = _hl_player_name(row)
+            if name:
+                players.append(name)
+    # Deduplicare stabilă (aceeași listă poate apărea în două câmpuri).
+    return list(dict.fromkeys(players))
 
 
-def parse_lineups(data):
-    rows = _hl_rows(data) or ([data] if isinstance(data, dict) else [])
-    out = []
-    for item in rows:
-        for side in ('homeTeam', 'awayTeam'):
-            team = item.get(side) or {}
-            if not isinstance(team, dict) or not team.get('name'):
-                continue
-            players = _hl_players(team.get('initialLineup'))
-            if players:
-                out.append({'team': team['name'], 'formation': team.get('formation'),
-                            'coach': (team.get('coach') or {}).get('name')
-                            if isinstance(team.get('coach'), dict) else team.get('coach'),
-                            'players': players, 'confirmed': True,
-                            'source': 'Highlightly'})
+_LINEUP_PLAYER_FIELDS = ('initialLineup', 'startingLineup', 'startingXI',
+                         'startXI', 'initial_lineup', 'starting_lineup',
+                         'lineup', 'players', 'firstTeam', 'startingPlayers')
+_LINEUP_SIDES = (('home', ('homeTeam', 'home_team', 'home')),
+                 ('away', ('awayTeam', 'away_team', 'away')))
+
+
+def _hl_team_name(team, hint=None):
+    if isinstance(team, dict):
+        nested = team.get('team')
+        candidates = [team.get(k) for k in
+                      ('name', 'teamName', 'displayName', 'shortName')]
+        if isinstance(nested, dict):
+            candidates += [nested.get(k) for k in
+                           ('name', 'teamName', 'displayName', 'shortName')]
+        elif isinstance(nested, str):
+            candidates.append(nested)
+        for v in candidates:
+            # 6.10.9: câmpul name poate conține un URL de logo la
+            # Highlightly; nu e un nume de echipă.
+            if isinstance(v, str) and v.strip() and not v.startswith('http'):
+                return v.strip()
+    return hint
+
+
+def _hl_lineup_row(team, side=None, hint=None):
+    if not isinstance(team, dict):
+        return None
+    players = []
+    for field in _LINEUP_PLAYER_FIELDS:
+        players = _hl_players(team.get(field))
+        if players:
+            break
+    name = _hl_team_name(team, hint)
+    if not players or not name:
+        return None
+    coach = team.get('coach') or team.get('manager')
+    return {'team': name, 'side': side,
+            'formation': team.get('formation') or team.get('system'),
+            'coach': coach.get('name') if isinstance(coach, dict) else coach,
+            'players': players, 'starters': len(players),
+            'confirmed': True, 'source': 'Highlightly'}
+
+
+def parse_lineups(data, home=None, away=None):
+    """Echipe de start Highlightly, tolerant la formate alternative.
+
+    6.10.9: înainte se accepta doar {homeTeam/awayTeam: {name,
+    initialLineup}}; orice înveliș (data/response/lineups), chei
+    home/away, câmpuri startingXI/startXI/lineup, jucători ca șiruri
+    sau nume-echipă URL făceau echipele publicate invizibile.
+    """
+    hints = {'home': home, 'away': away}
+    out, seen = [], set()
+
+    def add(row):
+        if row and (row.get('side'), row['team']) not in seen:
+            seen.add((row.get('side'), row['team']))
+            out.append(row)
+
+    def walk(node, depth=0):
+        if depth > 4 or len(out) >= 2:
+            return
+        if isinstance(node, list):
+            for item in node:
+                # Listă de echipe: [{team: {...}, startXI: [...]}, ...]
+                row = _hl_lineup_row(item)
+                if row:
+                    add(row)
+                else:
+                    walk(item, depth + 1)
+            return
+        if not isinstance(node, dict):
+            return
+        found_side = False
+        for side, keys in _LINEUP_SIDES:
+            for k in keys:
+                if isinstance(node.get(k), dict):
+                    row = _hl_lineup_row(node[k], side, hints[side])
+                    if row:
+                        add(row)
+                        found_side = True
+                    break
+        if found_side:
+            return
+        row = _hl_lineup_row(node)
+        if row:
+            add(row)
+            return
+        for k in ('data', 'response', 'result', 'lineups', 'match'):
+            if k in node:
+                walk(node[k], depth + 1)
+
+    walk(data)
     return out
 
 
@@ -358,44 +465,93 @@ def parse_injuries(data, home=None, away=None):
     return unique
 
 
-async def highlightly_context(a, match):
-    """Echipe de start + accidentări pentru un meci din programul zilei."""
+def _lineup_empty_ttl(kickoff, now=None):
+    """Cât ținem un răspuns gol de echipe de start (6.10.9).
+
+    Endpoint-ul Highlightly /lineups e documentat ca disponibil doar
+    de la 40 de minute înainte de start, cu refresh la 15 minute.
+    Înainte cache-uiam golul 10 minute: o verificare la T-41 (echipele
+    oficiale deja afișate în altă parte, endpoint-ul încă gol) bloca
+    mesajul „nepublicate” până la ~T-31. Acum în ultimele 60 de
+    minute reîncercăm la 3 minute, în fereastra de 90 la 5 minute.
+    """
+    now = now or datetime.now(timezone.utc)
+    minutes = (kickoff - now).total_seconds() / 60 if kickoff else 999
+    if minutes <= 60:
+        return 180
+    if minutes <= LINEUP_WINDOW_MINUTES:
+        return 300
+    return 600
+
+
+async def highlightly_context(a, match, now=None):
+    """Echipe de start + accidentări pentru un meci din programul zilei.
+
+    6.10.9: `status` distinge explicit:
+    - 'published': cel puțin o echipă de start citită;
+    - 'unpublished': sursa a răspuns, dar fără echipe (încă);
+    - 'unverified': nu am putut verifica (sursă picată, meci
+      neasociat, buget epuizat) — nu înseamnă „nepublicate”.
+    """
     if not highlightly_key(a):
         return None
+    now = now or datetime.now(timezone.utc)
     kickoff = a.utc(match.get('utcDate') or match.get('kickoff'))
     home = (match.get('homeTeam') or {}).get('name') or match.get('home_team')
     away = (match.get('awayTeam') or {}).get('name') or match.get('away_team')
     if not kickoff or not home or not away:
         return None
+    minutes = (kickoff - now).total_seconds() / 60
     day = kickoff.astimezone(a.LOCAL_TZ).date()
     try:
         rows = await highlightly_matches(a, day)
     except Exception:
         return {'source': 'Highlightly', 'lineups': [], 'injuries': [],
+                'status': 'unverified',
                 'notice': 'Highlightly momentan indisponibil.'}
     found = find_highlightly(a, rows, home, away, kickoff)
+    if (not found or not found.get('id')) and minutes <= LINEUP_WINDOW_MINUTES:
+        # Lista zilei e cache-uită 15 min; în fereastra de verificare o
+        # reîmprospătăm o dată, ca asocierea să nu rateze meciul.
+        try:
+            rows = await highlightly_matches(a, day, force=True)
+            found = find_highlightly(a, rows, home, away, kickoff)
+        except Exception:
+            pass
     if not found or not found.get('id'):
         return {'source': 'Highlightly', 'lineups': [], 'injuries': [],
+                'status': 'unverified',
                 'notice': 'Meciul nu a fost asociat unic în Highlightly.'}
     mid = found['id']
-    result = {'source': 'Highlightly', 'lineups': [], 'injuries': [], 'referee': None, 'notice': None}
+    result = {'source': 'Highlightly', 'lineups': [], 'injuries': [],
+              'referee': None, 'notice': None, 'status': 'unverified'}
     # Echipe de start: disponibile de regulă cu ~40 min înainte de start.
-    key = a.cache_key('highlightly-lineups-v1', {'id': mid})
+    key = a.cache_key('highlightly-lineups-v2', {'id': mid})
     cached = a.cache_read(key)
-    if cached is None and _budget_take(a, 'highlightly', HIGHLIGHTLY_DAILY_LIMIT):
-        try:
-            cached = parse_lineups(await _http_json(
-                f'{HIGHLIGHTLY_BASE}/lineups/{mid}', {},
-                {'x-rapidapi-key': highlightly_key(a)}))
-        except Exception:
+    verified = cached is not None
+    if cached is None:
+        if _budget_take(a, 'highlightly', HIGHLIGHTLY_DAILY_LIMIT):
+            try:
+                cached = parse_lineups(await _http_json(
+                    f'{HIGHLIGHTLY_BASE}/lineups/{mid}', {},
+                    {'x-rapidapi-key': highlightly_key(a)}), home, away)
+                verified = True
+            except Exception:
+                cached = []
+                # Eșecul de rețea nu e „nepublicate”: cache foarte
+                # scurt, doar ca să nu lovim sursa în buclă.
+                a.cache_write(key, cached, 120)
+            else:
+                # Ambele echipe: nu se mai schimbă, cache lung. Gol:
+                # reîncercare frecventă în ultimele 60 de minute.
+                ttl = 21600 if len(cached or []) >= 2 else \
+                    900 if cached else _lineup_empty_ttl(kickoff, now)
+                a.cache_write(key, cached, ttl)
+        else:
             cached = []
-        # Ambele echipe publicate: nu se mai schimbă, cache lung. Nicio
-        # echipă încă: re-verificăm peste 10 minute (apar ~T-40), fără
-        # să ardem bugetul zilnic de 60 de cereri.
-        ttl = 21600 if len(cached or []) >= 2 else 900 if cached else 600
-        a.cache_write(key, cached, ttl)
     result['lineups'] = cached or []
-    # Accidentări din detaliul meciului, dacă furnizorul le include.
+    # Accidentări + echipe din detaliul meciului, dacă furnizorul le
+    # include (unele răspunsuri pun lineups în detaliu, nu în /lineups).
     key = a.cache_key('highlightly-detail-v1', {'id': mid})
     cached = a.cache_read(key)
     if cached is None and _budget_take(a, 'highlightly', HIGHLIGHTLY_DAILY_LIMIT):
@@ -403,22 +559,32 @@ async def highlightly_context(a, match):
             detail = await _http_json(f'{HIGHLIGHTLY_BASE}/matches/{mid}', {},
                                       {'x-rapidapi-key': highlightly_key(a)})
             cached = {'injuries': parse_injuries(detail, home, away),
-                      'referee': parse_referee(detail)}
+                      'referee': parse_referee(detail),
+                      'lineups': parse_lineups(detail, home, away)}
         except Exception:
-            cached = {'injuries': [], 'referee': None}
-        a.cache_write(key, cached, 3600)
+            cached = {'injuries': [], 'referee': None, 'lineups': []}
+        a.cache_write(key, cached, 3600 if cached.get('lineups') else 600)
     if isinstance(cached, list):  # cache vechi, doar accidentări
-        cached = {'injuries': cached, 'referee': None}
+        cached = {'injuries': cached, 'referee': None, 'lineups': []}
     result['injuries'] = (cached or {}).get('injuries') or []
     result['referee'] = (cached or {}).get('referee')
-    if not result['lineups'] and not result['injuries']:
-        result['notice'] = ('Highlightly: echipele de start/accidentările nu sunt încă '
-                            'publicate pentru acest meci.')
+    if not result['lineups'] and (cached or {}).get('lineups'):
+        result['lineups'] = cached['lineups']
+        verified = True
+    if result['lineups']:
+        result['status'] = 'published'
+    elif verified:
+        result['status'] = 'unpublished'
+        result['notice'] = ('Highlightly: echipele de start nu sunt încă '
+                            'publicate în sursă pentru acest meci.')
+    else:
+        result['status'] = 'unverified'
+        result['notice'] = ('Nu am putut verifica echipele de start în '
+                            'Highlightly momentan.')
     return result
 
 
 # ------------------------------------------------- risc echipe de start (6.7.0)
-LINEUP_WINDOW_MINUTES = 90
 
 
 def _relevant_sides(selection):
@@ -468,7 +634,11 @@ def assess_lineup_risk(a, item, context, now=None):
     published = {}
     for side, team in (('home', home), ('away', away)):
         for row in lineups:
-            if team_key(a, row.get('team')) and team_key(a, row.get('team')) == team_key(a, team):
+            # 6.10.9: întâi potrivirea pe parte (home/away din răspuns),
+            # apoi pe nume — numele poate veni în alt format.
+            if row.get('side') == side or (
+                    team_key(a, row.get('team'))
+                    and team_key(a, row.get('team')) == team_key(a, team)):
                 published[side] = row
     injuries = context.get('injuries') or []
     sides = _relevant_sides(item.get('selection'))
@@ -484,15 +654,38 @@ def assess_lineup_risk(a, item, context, now=None):
     names = [f"{x.get('player')} ({x.get('team')})" for x in relevant if x.get('player')]
     incomplete = [side for side, row in published.items()
                   if len(row.get('players') or []) < 11]
+    formations = {side: {'team': row.get('team'),
+                         'formation': row.get('formation'),
+                         'starters': len(row.get('players') or []),
+                         'players': row.get('players') or []}
+                  for side, row in published.items()}
     result = {**base, 'lineups_published': len(published),
+              'formations': formations,
               'injuries': relevant, 'injury_names': names}
-    if not published and not injuries and context.get('notice'):
-        level = 'ridicat' if minutes <= 45 else 'mediu'
+    if not published and not injuries:
+        # 6.10.9: „nu am putut verifica” (sursă picată, meci neasociat,
+        # buget) nu e „nepublicate” și nu produce risc ridicat fals.
+        # Endpoint-ul Highlightly e disponibil doar de la T-40, deci
+        # înainte de asta golul e așteptat, nu un semnal de risc.
+        status = context.get('status')
+        if status == 'unverified' or (status is None and context.get('notice')
+                                      and 'nu sunt încă' not in str(context.get('notice'))):
+            return {**result, 'level': 'necunoscut', 'label': 'Risc necunoscut',
+                    'reason': ('Nu am putut verifica echipele de start în '
+                               'Highlightly momentan; verificarea se '
+                               'reîncearcă automat.')}
+        if minutes > 40:
+            return {**result, 'level': 'in_asteptare',
+                    'label': 'Verificare în așteptare',
+                    'reason': ('Echipele de start se publică de regulă cu '
+                               'circa 40 de minute înainte de start; '
+                               'verificarea continuă automat.')}
+        level = 'ridicat' if minutes <= 25 else 'mediu'
         return {**result, 'level': level,
                 'label': 'Risc ridicat' if level == 'ridicat' else 'Risc mediu',
-                'reason': (f'Echipele de start nu sunt încă publicate cu '
-                           f'{round(minutes)} minute înainte de start; '
-                           f'selecția rămâne, dar prudență crescută.')}
+                'reason': (f'Echipele de start nu sunt încă publicate în '
+                           f'Highlightly cu {round(minutes)} minute înainte '
+                           f'de start; selecția rămâne, dar prudență crescută.')}
     if len(relevant) >= 3:
         return {**result, 'level': 'ridicat', 'label': 'Risc ridicat',
                 'reason': (f'{len(relevant)} accidentări raportate la echipa '
@@ -510,9 +703,17 @@ def assess_lineup_risk(a, item, context, now=None):
             bits.append(f'{unknown_team} accidentări fără echipă precizată')
         return {**result, 'level': 'mediu', 'label': 'Risc mediu',
                 'reason': ('; '.join(bits))[:1].upper() + ('; '.join(bits))[1:] + '.'}
+    bits = []
+    for side in ('home', 'away'):
+        f = formations.get(side) or {}
+        if f:
+            bits.append(f"{f.get('team')}: {f.get('formation') or 'formație'}"
+                        f" ({f.get('starters')} titulari)")
     return {**result, 'level': 'scazut', 'label': 'Risc scăzut',
-            'reason': ('Ambele echipe de start sunt publicate și nu sunt '
-                       'raportate accidentări la echipele relevante.')}
+            'reason': ('Ambele echipe de start sunt publicate'
+                       + (f" ({'; '.join(bits)})" if bits else '')
+                       + ' și nu sunt raportate accidentări la echipele '
+                         'relevante.')}
 
 
 async def annotate_lineup_risk(a, items, now=None, max_matches=20):
@@ -538,10 +739,10 @@ async def annotate_lineup_risk(a, items, now=None, max_matches=20):
                 contexts[key] = None
             else:
                 try:
-                    contexts[key] = await highlightly_context(a, item)
+                    contexts[key] = await highlightly_context(a, item, now)
                 except Exception:
                     contexts[key] = {'source': 'Highlightly', 'lineups': [],
-                                     'injuries': [],
+                                     'injuries': [], 'status': 'unverified',
                                      'notice': 'Highlightly momentan indisponibil.'}
         item['lineup_risk'] = assess_lineup_risk(a, item, contexts[key], now)
     return items

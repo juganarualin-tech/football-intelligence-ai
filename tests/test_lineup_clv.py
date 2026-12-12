@@ -93,8 +93,8 @@ r = fs.assess_lineup_risk(fake, item, None, NOW)
 assert r['level'] == 'necunoscut', r
 soon = {**item, 'kickoff': (NOW + timedelta(minutes=30)).isoformat()}
 r = fs.assess_lineup_risk(fake, soon,
-                          {'lineups': [], 'injuries': [], 'notice': 'nepublicate'}, NOW)
-assert r['level'] == 'ridicat', r
+                          {'lineups': [], 'injuries': [], 'status': 'unpublished', 'notice': 'nepublicate'}, NOW)
+assert r['level'] == 'mediu', r  # 6.10.9: ridicat doar la <=25 min
 print('PASS risc echipe de start: niveluri + motive, fără absențe inventate')
 
 # --- adnotare: apeluri doar în fereastră, dedupe per meci, fără cheie = 0 apeluri
@@ -134,7 +134,7 @@ print('PASS adnotare: fereastră 90 min, dedupe, cache, fără cheie = 0 apeluri
 # --- CLV: calcul, provizoriu, estimativ exclus, agregat
 import app
 
-assert app.APP_VERSION == '6.10.8'
+assert app.APP_VERSION == '6.10.9'
 past = (NOW - timedelta(hours=2)).isoformat()
 before = (NOW - timedelta(hours=3)).isoformat()
 sel = {'kickoff': past, 'probability': 0.9, 'odds': 1.20,
