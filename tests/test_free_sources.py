@@ -111,7 +111,7 @@ assert fs.parse_injuries([{'id': 1}]) == []
 
 # --- Highlightly: fără cheie nu se face niciun apel; buget + cache
 calls = []
-async def fake_json(url, params=None, headers=None):
+async def fake_json(url, params=None, headers=None, timeout=6):
     calls.append(url)
     return {'data': [raw]}
 fs._http_json = fake_json
@@ -154,14 +154,14 @@ csv_text = ('Rank,Club,Country,Level,Elo,From,To\n'
                       for i in range(3, 80)))
 ratings = fs.parse_clubelo(app, csv_text)
 assert ratings['manchester city']['elo'] == 2045
-async def fake_text(url, params=None, headers=None):
+async def fake_text(url, params=None, headers=None, timeout=6):
     if 'clubelo' in url:
         return csv_text
     raise AssertionError(url)
 fs._http_text = fake_text
 ctx = asyncio.run(fs.clubelo_context(app, 'Manchester City', 'Arsenal FC'))
 assert ctx['home']['elo'] == 2045 and ctx['difference'] == 54
-async def broken_text(url, params=None, headers=None):
+async def broken_text(url, params=None, headers=None, timeout=6):
     raise RuntimeError('sursa picată')
 fs._http_text = broken_text
 app.cache.clear()
@@ -185,14 +185,14 @@ assert markets['Gazdele marchează']['rate'] == 0.5
 assert stats['favourite_1x2'] == {'n': 2, 'rate': 0.5}
 assert stats['closing_odds_calibration']['1X2']['n'] == 2
 fetches = []
-async def fdco_text(url, params=None, headers=None):
+async def fdco_text(url, params=None, headers=None, timeout=6):
     fetches.append(url)
     return ('Date,HomeTeam,AwayTeam,FTHG,FTAG,AvgCH,AvgCD,AvgCA\n'
             '12/12/2026,A,B,2,1,2.0,3.4,3.8\n')
 fs._http_text = fdco_text
 app.cache.clear()
 async def fdco_first():
-    # 6.10.6: primul calcul rulează în fundal, răspunsul e placeholder rapid
+    # 6.10.7: primul calcul rulează în fundal, răspunsul e placeholder rapid
     first = await fs.fdco_backtest(app)
     assert first.get('refreshing'), first
     for _ in range(50):
@@ -214,7 +214,7 @@ assert fs.parse_badge(app, badge_data, 'Chelsea') is None
 assert fs.parse_badge(app, {'teams': [{'strTeam': 'Arsenal', 'strSport': 'Soccer',
     'strBadge': 'https://evil.example/x.png'}]}, 'Arsenal') is None
 badge_calls = []
-async def badge_json(url, params=None, headers=None):
+async def badge_json(url, params=None, headers=None, timeout=6):
     badge_calls.append(params['t'])
     return badge_data if params['t'] == 'Arsenal' else {'teams': None}
 fs._http_json = badge_json
@@ -224,7 +224,7 @@ assert asyncio.run(fs.team_badge(app, 'Arsenal')).endswith('arsenal.png')
 assert badge_calls == ['Arsenal'], 'cache lung: un singur apel'
 assert asyncio.run(fs.team_badge(app, 'Echipă Necunoscută')) is None
 assert asyncio.run(fs.team_badge(app, 'Echipă Necunoscută')) is None
-# 6.10.6: răspunsul gol nu se cache-uiește negativ (otrăvea siglele);
+# 6.10.7: răspunsul gol nu se cache-uiește negativ (otrăvea siglele);
 # a doua cerere reîncearcă sursa.
 assert badge_calls.count('Echipă Necunoscută') >= 2, 'fără cache negativ pe răspuns gol'
 

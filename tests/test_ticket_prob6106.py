@@ -1,4 +1,4 @@
-"""Teste 6.10.6: selecțiile biletului ca pronosticurile.
+"""Teste 6.10.7: selecțiile biletului ca pronosticurile.
 
 Fiecare selecție din Biletul zilei, variantele Sigur/Echilibrat/Cotă
 mare și biletul din Istoric (același ticketCard) arată procentul mare
@@ -12,11 +12,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 os.environ.pop('DATABASE_URL', None)
 import app
 
-assert app.APP_VERSION == '6.10.6'
+assert app.APP_VERSION == '6.10.7'
 root = os.path.join(os.path.dirname(__file__), '..')
 html = open(os.path.join(root, 'static/index.html'), encoding='utf-8').read()
 sw = open(os.path.join(root, 'static/sw.js'), encoding='utf-8').read()
-assert 'AI 6.10.6' in html and 'football-offline-v6106' in sw
+assert 'AI 6.10.7' in html and 'football-offline-v6107' in sw
 assert '.ticket-selection-line .track{height:7px}' in html
 assert '.ticket-selection-line .prob{font-size:21px}' in html
 
@@ -81,4 +81,4 @@ variants = data['variants']
 assert 'Sigur' in variants and 'Cotă teoretică totală' in variants
 assert 'Cotă reală 1.09 (Operator X)' in variants
 print('PASS bilet/variante/istoric: procent mare + dungă verde per selecție')
-print('TOATE TESTELE 6.10.6 AU TRECUT')
+print('TOATE TESTELE 6.10.7 AU TRECUT')

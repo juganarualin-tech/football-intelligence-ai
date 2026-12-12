@@ -93,7 +93,7 @@ print('PASS profil echipă: siglă, culori validate, stadion/localitate')
 calls = []
 
 
-async def fake_json(url, params=None, headers=None):
+async def fake_json(url, params=None, headers=None, timeout=6):
     calls.append(url)
     if 'searchteams' in url:
         return profile_data
@@ -152,7 +152,7 @@ assert fs.parse_referee({'id': 1}) is None
 print('PASS arbitru defensiv: fără statistici inventate')
 
 # --- backtest stale-while-revalidate + paralel
-async def fdco_text(url, params=None, headers=None):
+async def fdco_text(url, params=None, headers=None, timeout=6):
     return ('Date,HomeTeam,AwayTeam,FTHG,FTAG,AvgCH,AvgCD,AvgCA\n'
             '12/12/2026,A,B,2,1,2.0,3.4,3.8\n')
 
@@ -160,7 +160,7 @@ async def fdco_text(url, params=None, headers=None):
 fs._http_text = fdco_text
 fake2 = FakeApp()
 async def fdco_first():
-    # 6.10.6: primul calcul rulează în fundal, răspunsul e placeholder rapid
+    # 6.10.7: primul calcul rulează în fundal, răspunsul e placeholder rapid
     first = await fs.fdco_backtest(fake2)
     assert first.get('refreshing'), first
     for _ in range(50):
@@ -189,7 +189,7 @@ print('PASS viteză: backtest paralel + stale-while-revalidate')
 # --- app: versiune, backup complet, stats cache, badges profiles
 import app
 
-assert app.APP_VERSION == '6.10.6'
+assert app.APP_VERSION == '6.10.7'
 app.init_db()
 with app.db() as con:
     con.execute("INSERT INTO daily_tickets(local_date,created_at,selections) "
@@ -199,7 +199,7 @@ from fastapi.testclient import TestClient
 
 with TestClient(app.app) as client:
     health = client.get('/api/health').json()
-    assert health['version'] == '6.10.6'
+    assert health['version'] == '6.10.7'
     backup = client.get('/api/history/backup.json')
     assert backup.status_code == 200
     data = backup.json()
@@ -211,7 +211,7 @@ with TestClient(app.app) as client:
     stats2 = client.get('/api/history/stats').json()
     assert stats1 == stats2 and 'clv' in stats1['periods']['90']['tickets']
     home = client.get('/').text
-    assert '6.10.6' in home and 'backup.json' in home
+    assert '6.10.7' in home and 'backup.json' in home
     assert 'weatherHtml' in home and 'team-colour' in home
 print('PASS backup istoric complet + stats cache + UI 6.8.0')
 print('TOATE TESTELE 6.8.0 AU TRECUT')

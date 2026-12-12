@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.10.6"
+APP_VERSION = "6.10.7"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -289,7 +289,7 @@ def cache_write(key, data, ttl):
         con.execute("DELETE FROM provider_cache WHERE expires_at<?",(now.isoformat(),))
 
 def _tab_key(name, params):
-    return cache_key('tab-v610:'+name, params or {})
+    return cache_key('tab-'+APP_VERSION+':'+name, params or {})
 
 def _tab_decorate(payload, fetched_at, fresh, refreshing):
     if not isinstance(payload, dict):
@@ -462,7 +462,89 @@ _precomp_last_run = 0.0
 _profiles_mem = {'at': 0.0, 'profiles': {}}
 
 
+def _payload_needs_rebuild(key, payload):
+    """6.10.7: payload vechi/incomplet nu mai acoperă îmbunătățirile.
+
+    Live 6.10.6: payload-urile construite de versiuni anterioare erau
+    «proaspete» (<TTL), deci nu se reconstruiau la upgrade și datele
+    servite rămâneau fără crest/H2H/procente/detalii formă. Acum orice
+    payload fără versiunea curentă sau fără câmpurile noi forțează
+    reconstrucția în fundal (cel vechi se servește între timp).
+    """
+    if not isinstance(payload, dict):
+        return True
+    if payload.get('_payload_version') != APP_VERSION:
+        return True
+    kind = str(key).split(':', 1)[0]
+    if kind == 'context':
+        view = str(key).rsplit(':', 1)[-1]
+        for m in payload.get('matches') or []:
+            if view == 'h2h' and 'h2h' not in m:
+                return True
+            for t in m.get('teams') or []:
+                summary = t.get('summary') or {}
+                if ('games' not in t or 'home' not in t
+                        or 'away' not in t
+                        or any(k not in summary for k in
+                               ('over15', 'over25', 'btts', 'clean'))):
+                    return True
+                # Sinteză cu eșantion, dar fără detalii/procente: vechi.
+                if summary.get('n') and not t.get('games'):
+                    return True
+                if summary.get('n') and summary.get('over15') is None:
+                    return True
+    elif kind == 'badges':
+        profiles = payload.get('profiles')
+        if not isinstance(profiles, dict):
+            return True
+        for name, profile in profiles.items():
+            if not isinstance(profile, dict) or 'badge' not in profile \
+                    or not profile.get('initials'):
+                return True
+    elif kind == 'analysis':
+        if 'saved_form' not in payload or 'team_profiles' not in payload \
+                or 'clubelo' not in payload:
+            return True
+    elif kind == 'matches':
+        for m in payload.get('matches') or []:
+            for side in ('homeTeam', 'awayTeam'):
+                team = m.get(side) or {}
+                if team.get('name') and 'crest' not in team:
+                    return True
+    return False
+
+
+def _payload_versions_sync():
+    """Diagnostic health: la ce versiune e construit fiecare payload."""
+    out = {}
+    try:
+        with db() as con:
+            rows = con.execute(
+                'SELECT payload_key,payload FROM tab_payloads').fetchall()
+    except Exception:
+        return out
+    for row in rows:
+        try:
+            payload = json.loads(row['payload'])
+        except Exception:
+            payload = {}
+        out[row['payload_key']] = {
+            'version': payload.get('_payload_version')
+            if isinstance(payload, dict) else None,
+            'needs_rebuild': _payload_needs_rebuild(
+                row['payload_key'], payload)}
+    return out
+
+
+def _crest_count_sync():
+    profiles = _profiles_sync()
+    return sum(1 for p in profiles.values()
+               if isinstance(p, dict) and p.get('badge'))
+
+
 def _payload_store_sync(key, payload, day=None):
+    if isinstance(payload, dict):
+        payload = {**payload, '_payload_version': APP_VERSION}
     day = day or day_bounds()[0]
     stamp = datetime.now(timezone.utc).isoformat()
     with db() as con:
@@ -674,6 +756,8 @@ async def precomputed_response(key, builder, skeleton, ttl=None,
     if entry:
         fetched, payload = entry
         fresh = (now - fetched).total_seconds() < ttl
+        if _payload_needs_rebuild(key, payload):
+            fresh = False
         job = None if fresh else _schedule_payload_build(key, builder)
         data = _tab_decorate(payload, fetched.isoformat(), fresh,
                              bool(job and not job.done()))
@@ -909,7 +993,15 @@ async def _build_analysis_payload(mid):
     m = next((x for x in saved if str(x.get('id')) == str(mid)), None)
     if not m:
         return
+    # 6.10.7: ClubElo se aduce în cache înainte de payload, ca analiza
+    # precalculată să-l conțină (înainte lipsea dacă încălzirea eșuase).
+    try:
+        await asyncio.wait_for(
+            free_sources.clubelo_ratings(sys.modules[__name__]), timeout=8)
+    except Exception:
+        pass
     payload = await asyncio.to_thread(_saved_analysis_payload, m)
+    payload.setdefault('clubelo', None)
     payload.setdefault('notices', []).append(
         'Analiza completă se încarcă în fundal; se afișează datele '
         'salvate și sursele gratuite din cache.')
@@ -939,7 +1031,18 @@ async def _warm_free_caches():
     except Exception:
         pass
     try:
-        free_sources.ensure_fdco_results(sys.modules[__name__])
+        # 6.10.7: așteptăm descărcarea (cu reîncercări) și reconstruim
+        # contextul, altfel H2H/formă rămâneau pe payload-ul fără istoric.
+        rows = await asyncio.wait_for(
+            free_sources.ensure_fdco_results_async(sys.modules[__name__]),
+            timeout=180)
+        if rows:
+            _fdco_mem.update(at=0.0, rows=None)
+            _all_finished_mem.update(at=0.0, rows=None, key=None)
+            today = day_bounds()[0]
+            for view in ('form', 'h2h', 'stats'):
+                await _build_context_payload(view)
+            schedule_precompute(force=True)
     except Exception:
         pass
 
@@ -981,8 +1084,9 @@ async def precompute_tabs(force=False):
             # Payload proaspăt în DB: nu reconstruim la fiecare pornire
             # (concurența cu citirile încetinea prima deschidere).
             entry = await asyncio.to_thread(_payload_read_sync, key)
-            if entry and (datetime.now(timezone.utc)
-                          - entry[0]).total_seconds() < PRECOMP_TTL_SECONDS:
+            if entry and not _payload_needs_rebuild(key, entry[1]) and \
+                    (datetime.now(timezone.utc)
+                     - entry[0]).total_seconds() < PRECOMP_TTL_SECONDS:
                 continue
         # Job înregistrat pe cheie: citirile văd refreshing=True și nu
         # pornesc o a doua construcție peste cea din precalculare.
@@ -1004,6 +1108,13 @@ async def precompute_tabs(force=False):
         index = await asyncio.to_thread(_finished_index, finished)
         for m in saved[:80]:
             try:
+                akey = f"analysis:{today.isoformat()}:{m.get('id')}"
+                existing = await asyncio.to_thread(_payload_read_sync, akey)
+                if existing and not _payload_needs_rebuild(
+                        akey, existing[1]) and \
+                        (datetime.now(timezone.utc)
+                         - existing[0]).total_seconds() < PRECOMP_TTL_SECONDS:
+                    continue
                 payload = await asyncio.to_thread(
                     _saved_analysis_payload, m, finished, index)
                 await asyncio.to_thread(
@@ -1811,12 +1922,18 @@ async def health():
                     con.execute('SELECT COUNT(*) AS n FROM euro_predictions').fetchone()['n'])
     counts, tickets, euro_count = await asyncio.to_thread(_counts)
     quota = await asyncio.to_thread(free_sources.quota, sys.modules[__name__])
+    diagnostics = {
+        'fdco_history': free_sources.fdco_status(sys.modules[__name__]),
+        'crests_available': await asyncio.to_thread(_crest_count_sync),
+        'payload_versions': await asyncio.to_thread(
+            _payload_versions_sync),
+    }
     out = {"ok":True,"version":APP_VERSION,"model_version":MODEL_VERSION,"football_data_configured":bool(FD_TOKEN), "api_football_configured":bool(AF_TOKEN), "odds_api_configured":bool(ODDS_API_KEY), "pitchapi_configured":bool(pitch.KEY), **free_sources.configured(sys.modules[__name__]), "free_sources_quota":quota,
             "last_settlement":last_settlement,"settle_interval_seconds":SETTLE_INTERVAL,
             "saved_predictions":counts,"saved_euro_predictions":euro_count,"saved_tickets":tickets,"db": "postgresql" if DATABASE_URL else "sqlite", "storage_note": "PostgreSQL configurat" if DATABASE_URL else "SQLite: pe Render Free istoricul se poate pierde.", "now":datetime.now(timezone.utc).isoformat(),
             "local_date":day_bounds()[0].isoformat(), "refresh_in_progress":refresh_lock.locked(),
             "min_probability":MIN_PROBABILITY,"min_stress_probability":MIN_STRESS_PROBABILITY,"min_team_matches":MIN_TEAM_MATCHES,
-            "admin_refresh_configured":bool(ADMIN_TOKEN),"public_refresh_interval_seconds":PUBLIC_REFRESH_INTERVAL}
+            "admin_refresh_configured":bool(ADMIN_TOKEN),"public_refresh_interval_seconds":PUBLIC_REFRESH_INTERVAL,"diagnostics":diagnostics}
     _health_cache.update(at=now, payload=dict(out))
     return out
 
@@ -3848,7 +3965,9 @@ def _history_saved_payload(selected,start,end,sources,notices):
             AND julianday(created_at)<julianday(kickoff)
             ORDER BY kickoff,match_id,probability DESC""", (start.isoformat(),end.isoformat()))]
     grouped=defaultdict(list)
-    for p in predictions: grouped[p["match_id"]].append(p)
+    for p in predictions:
+        p['market_ro']=_market_ro(p.get('market'),p.get('selection'))
+        grouped[p["match_id"]].append(p)
     results=[]; seen=set()
     for m in matches:
         mid=m["id"]; seen.add(mid)
@@ -4249,7 +4368,7 @@ async def history_stats():
     if not await asyncio.to_thread(_payload_read_sync,key):
         # Prima citire: calcul din DB salvat, servit imediat.
         payload=await asyncio.to_thread(_history_stats_sync)
-        await asyncio.to_thread(_payload_store_sync,key,payload,today)
+        payload=await asyncio.to_thread(_payload_store_sync,key,payload,today)
         entry=await asyncio.to_thread(_payload_read_sync,key)
         fetched=entry[0].isoformat() if entry else \
             datetime.now(timezone.utc).isoformat()
@@ -4610,13 +4729,29 @@ def _fdco_finished_matches():
     return out
 
 
+_all_finished_mem = {'at': 0.0, 'rows': None, 'key': None}
+
+
 def _all_finished_matches():
     """Rezultate salvate + istorice football-data.co.uk, deduplicate
-    pe dată/echipe/scor (cele salvate au prioritate)."""
+    pe dată/echipe/scor (cele salvate au prioritate).
+
+    6.10.7: cache 10 minute — deduplicarea + team_key pe ~9.000 de
+    rezultate la fiecare analiză/context făcea prima apăsare Analizează
+    să depășească timeout-ul frontend (12s) pe serverul slab.
+    """
+    fdco = _fdco_finished_matches()
+    cache_key_now = (len(fdco), fdco[0]['id'] if fdco else None,
+                     fdco[-1]['id'] if fdco else None)
+    now_ts = datetime.now(timezone.utc).timestamp()
+    if _all_finished_mem['rows'] is not None and \
+            _all_finished_mem['key'] == cache_key_now and \
+            now_ts - _all_finished_mem['at'] < 600:
+        return _all_finished_mem['rows']
     saved = _saved_finished_matches()
     seen = set()
     out = []
-    for m in saved + _fdco_finished_matches():
+    for m in saved + fdco:
         t = utc(m.get('utcDate'))
         score = regulation_score(m)
         if not t or score is None:
@@ -4631,7 +4766,11 @@ def _all_finished_matches():
             continue
         seen.add(key)
         out.append(m)
+    _all_finished_mem.update(at=now_ts, rows=out, key=cache_key_now)
     return out
+
+
+_finished_index_mem = {'key': None, 'index': None}
 
 
 def _finished_index(finished):
@@ -4640,6 +4779,12 @@ def _finished_index(finished):
     Înainte, pentru fiecare echipă se rescana toată lista de rezultate
     și se recalcula team_key (normalizare Unicode) per meci.
     """
+    cache_key_now = (len(finished),
+                     finished[0].get('id') if finished else None,
+                     finished[-1].get('id') if finished else None)
+    if _finished_index_mem['index'] is not None and \
+            _finished_index_mem['key'] == cache_key_now:
+        return _finished_index_mem['index']
     index = defaultdict(list)
     for m in finished:
         hk = free_sources.team_key(sys.modules[__name__],
@@ -4651,6 +4796,7 @@ def _finished_index(finished):
             index[hk].append(entry)
         if ak and ak != hk:
             index[ak].append(entry)
+    _finished_index_mem.update(key=cache_key_now, index=index)
     return index
 
 
@@ -5145,7 +5291,8 @@ def _saved_analysis_payload(m, finished=None, index=None):
     Analiza avansată nu mai e goală când furnizorul detaliat lipsește."""
     home = (m.get('homeTeam') or {}).get('name')
     away = (m.get('awayTeam') or {}).get('name')
-    out = {'match': m, 'analysis': None, 'weather': 'Meteo: indisponibilă',
+    out = {'match': m, 'analysis': None, 'clubelo': None,
+           'weather': 'Meteo: indisponibilă',
            'notices': [], 'quota': {}, 'saved_predictions': [],
            'saved_form': [], 'sources': []}
     if type(m.get('id')) is int:
@@ -5159,7 +5306,10 @@ def _saved_analysis_payload(m, finished=None, index=None):
                     'SELECT market,selection,probability,status,model_version '
                     'FROM predictions WHERE match_id=? '
                     'ORDER BY probability DESC', (m['id'],)).fetchall()
-            out['saved_predictions'] = [dict(r) for r in rows]
+            out['saved_predictions'] = [
+                {**dict(r), 'market_ro': _market_ro(r['market'],
+                                                    r['selection'])}
+                for r in rows]
         except Exception:
             pass
     if isinstance(m.get('id'), str):
@@ -5359,6 +5509,11 @@ async def advanced_analysis(mid: str):
     today=day_bounds()[0]
     key=f'analysis:{today.isoformat()}:{mid}'
     entry=await asyncio.to_thread(_payload_read_sync,key)
+    if entry and _payload_needs_rebuild(key, entry[1]):
+        # 6.10.7: payload vechi (fără ClubElo/câmpuri noi) nu se mai
+        # servește ca final; reconstruim din date salvate acum.
+        _precomp_mem.pop(key, None)
+        entry=None
     if not entry:
         saved=await asyncio.to_thread(remembered_matches,today)
         saved+=await asyncio.to_thread(remembered_pitch_matches,today)
@@ -5461,6 +5616,30 @@ def performance_detail(rows, now=None):
             "monthly":[{"label":k,**evaluation_summary(v)} for k,v in sorted(months.items())[-24:]],
             "note":"Perioade după data locală a meciului. Nu sunt estimări ale profitului; lipsesc cotele istorice de la publicare."}
 
+_MARKET_RO = {
+    '1': 'Victorie gazde (1)', 'X': 'Egal (X)', '2': 'Victorie oaspeți (2)',
+    '1X': 'Șansă dublă 1X', 'X2': 'Șansă dublă X2', '12': 'Șansă dublă 12',
+    'Over 1.5': 'Peste 1,5 goluri', 'Over 2.5': 'Peste 2,5 goluri',
+    'Under 2.5': 'Sub 2,5 goluri', 'Under 3.5': 'Sub 3,5 goluri',
+    'BTTS Yes': 'Ambele marchează – Da',
+    'BTTS No': 'Ambele marchează – Nu',
+    'Home Over 0.5': 'Gazdele marchează',
+    'Away Over 0.5': 'Oaspeții marchează',
+}
+
+
+def _market_ro(market, selection):
+    if selection in _MARKET_RO:
+        return _MARKET_RO[selection]
+    text = f'{market or ""} {selection or ""}'.strip()
+    for en, ro in (('Over', 'Peste'), ('Under', 'Sub'),
+                   ('goals', 'goluri'), ('Home', 'Gazde'),
+                   ('Away', 'Oaspeți'), ('Draw', 'Egal'),
+                   ('Win', 'Victorie')):
+        text = text.replace(en, ro)
+    return text or 'Pronostic'
+
+
 def _saved_archive_sync(offset:int=0, limit:int=100, status:Optional[str]=None, q:str=""):
     if offset<0 or not 1<=limit<=200 or status not in (None,'WON','LOST','PENDING'):
         raise HTTPException(400,'Filtru sau paginare invalidă.')
@@ -5502,6 +5681,19 @@ def _saved_archive_sync(offset:int=0, limit:int=100, status:Optional[str]=None, 
                 variant['status']=item['status']
             variant['status_label']={'WON':'Corect','LOST':'Greșit',
                                      'PENDING':'În așteptare'}[variant['status']]
+        # 6.10.7: ambele echipe în rândul principal chiar pentru
+        # payload-uri euro vechi cu chei alternative; piață în română.
+        item['home_team'] = (item.get('home_team') or item.get('home')
+                             or (item.get('homeTeam') or {}).get('name')
+                             or 'Gazde')
+        item['away_team'] = (item.get('away_team') or item.get('away')
+                             or (item.get('awayTeam') or {}).get('name')
+                             or 'Oaspeți')
+        item['market_ro'] = _market_ro(item.get('market'),
+                                       item.get('selection'))
+        for variant in item.get('variants') or []:
+            variant['market_ro'] = _market_ro(variant.get('market'),
+                                              variant.get('selection'))
         predictions.append(item)
     return {'total':count,'offset':offset,'limit':limit,'predictions':predictions}
 

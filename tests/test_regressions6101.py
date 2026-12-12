@@ -1,4 +1,4 @@
-"""Teste mock 6.10.6: regresiile live cu placeholder-uri goale.
+"""Teste mock 6.10.7: regresiile live cu placeholder-uri goale.
 
 Fiecare secțiune trebuie să servească datele salvate corect; un
 placeholder/cache incomplet nu înlocuiește niciodată datele reale.
@@ -16,7 +16,7 @@ for var in ('FOOTBALL_DATA_TOKEN', 'API_FOOTBALL_KEY', 'PITCHAPI_KEY',
 import app
 import free_sources as fs
 
-assert app.APP_VERSION == '6.10.6'
+assert app.APP_VERSION == '6.10.7'
 app.init_db()
 app.TAB_WAIT_SECONDS = 0.3
 today = app.day_bounds()[0]
@@ -141,7 +141,7 @@ with TestClient(app.app) as client:
     print('PASS statistici reale, nu zero-uri din placeholder')
 
     # 8) Sigle: endpointul întoarce toate numele cerute.
-    async def badge_json(url, params=None, headers=None):
+    async def badge_json(url, params=None, headers=None, timeout=6):
         return {'teams': [{'strTeam': params['t'], 'strSport': 'Soccer',
                            'strBadge': 'https://r2.thesportsdb.com/x.png',
                            'strColour1': '#FF0000'}]}
@@ -156,7 +156,7 @@ with TestClient(app.app) as client:
     print('PASS sigle TheSportsDB pentru toate echipele cerute')
 
     home = client.get('/').text
-    assert '6.10.6' in home
+    assert '6.10.7' in home
     assert 'summary.WON||0' in home, 'frontend defensiv la summary'
     assert 'revision_status' in home
     assert 'retry=true' in home, 'hidratarea siglelor reîncearcă'
@@ -176,7 +176,7 @@ class FakeApp:
         self.cache[key] = value
 
 fake = FakeApp()
-async def fdco_fail(url, params=None, headers=None):
+async def fdco_fail(url, params=None, headers=None, timeout=6):
     raise RuntimeError('descărcare eșuată (mock)')
 orig_text = fs._http_text
 fs._http_text = fdco_fail
@@ -193,7 +193,7 @@ async def fdco_fail_check():
     assert out.get('refreshing'), out
 asyncio.run(fdco_fail_check())
 
-async def fdco_ok(url, params=None, headers=None):
+async def fdco_ok(url, params=None, headers=None, timeout=6):
     return ('Date,HomeTeam,AwayTeam,FTHG,FTAG,AvgCH,AvgCD,AvgCA\n'
             '12/12/2026,A,B,2,1,2.0,3.4,3.8\n')
 fs._http_text = fdco_ok
@@ -211,7 +211,7 @@ print('PASS calibrare istorică: eșecul nu devine 0 cache-uit, recuperarea merg
 
 # 10) Sigle: eroarea de rețea nu otrăvește cache-ul negativ.
 calls = []
-async def flaky_json(url, params=None, headers=None):
+async def flaky_json(url, params=None, headers=None, timeout=6):
     calls.append(params['t'])
     if len(calls) == 1:
         raise RuntimeError('rețea căzută (mock)')
@@ -222,10 +222,10 @@ app.cache.clear() if hasattr(app, 'cache') else None
 first = asyncio.run(fs.team_badge(app, 'Liverpool'))
 second = asyncio.run(fs.team_badge(app, 'Liverpool'))
 fs._http_json = orig_json
-# 6.10.6: varianta canonică reușește la aceeași cerere după eroarea
+# 6.10.7: varianta canonică reușește la aceeași cerere după eroarea
 # de rețea; a doua cerere vine din cache, fără apel nou.
 assert first and first.endswith('a.png'), (first, second)
 assert second == first and len(calls) == 2, calls
 print('PASS sigle: eroarea nu se cache-uiește negativ')
 
-print('TOATE TESTELE 6.10.6 AU TRECUT')
+print('TOATE TESTELE 6.10.7 AU TRECUT')

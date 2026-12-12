@@ -200,8 +200,8 @@ async def _http_json(url, params=None, headers=None):
     return r.json()
 
 
-async def _http_text(url, params=None, headers=None):
-    r = await _http_get(url, params, headers)
+async def _http_text(url, params=None, headers=None, timeout=6):
+    r = await _http_get(url, params, headers, timeout=timeout)
     if len(r.content) > 5_000_000:
         raise ValueError('Răspuns prea mare')
     return r.content.decode('utf-8-sig', errors='replace')
@@ -792,6 +792,28 @@ def fdco_market_stats(rows):
 
 
 _fdco_refreshing = set()
+# 6.10.7: stare vizibilă în /api/health (fără secrete). Înainte,
+# descărcarea istoricului putea eșua silențios și H2H/formă/statistici
+# rămâneau goale fără niciun semnal.
+_fdco_state = {'matches': 0, 'last_error': None, 'last_attempt': None,
+               'last_success': None, 'failures': [], 'refreshing': False,
+               'seasons': []}
+FDCO_HEADERS = {'User-Agent': 'Mozilla/5.0 (compatible; '
+                'FootballIntelligenceAI/6.10.7; +https://pronosticuri-alin.onrender.com)',
+                'Accept': 'text/csv,*/*'}
+
+
+def fdco_status(a):
+    state = dict(_fdco_state)
+    state['refreshing'] = bool(_fdco_refreshing)
+    if not state['matches']:
+        try:
+            cached = a.cache_read_stale(fdco_results_key(a))
+            if isinstance(cached, list):
+                state['matches'] = len(cached)
+        except Exception:
+            pass
+    return state
 
 
 def fdco_results_rows(rows, league_name):
@@ -827,9 +849,62 @@ def fdco_results(a):
     except Exception:
         cached = None
     if isinstance(cached, list) and cached:
+        _fdco_state['matches'] = len(cached)
         return cached
     ensure_fdco_results(a)
     return []
+
+
+async def ensure_fdco_results_async(a):
+    """Descărcare așteptată, cu reîncercări; întoarce nr. rezultate.
+
+    Strategii succesive: paralelism 3 cu User-Agent de browser, apoi
+    secvențial (paralelism 1) cu timeout mai mare. Rezultatele parțiale
+    se păstrează (cache), eroarea rămâne vizibilă în fdco_status.
+    """
+    seasons = fdco_seasons()
+    _fdco_state['seasons'] = seasons
+    try:
+        cached = a.cache_read_stale(fdco_results_key(a, seasons))
+    except Exception:
+        cached = None
+    if isinstance(cached, list) and cached:
+        _fdco_state['matches'] = len(cached)
+        return len(cached)
+    key = a.cache_key('fdco-backtest-v3', {'seasons': ','.join(seasons)})
+    if key in _fdco_refreshing:
+        return 0
+    _fdco_refreshing.add(key)
+    _fdco_state['last_attempt'] = datetime.now(timezone.utc).isoformat()
+    try:
+        result, ok = await _fdco_compute(a, seasons)
+        if not ok or not _fdco_valid(result):
+            # A doua strategie: pe rând, timeout mai mare.
+            result, ok = await _fdco_compute(a, seasons, parallel=1,
+                                             timeout=20)
+        if ok and _fdco_valid(result):
+            a.cache_write(key, result, 7 * 86400)
+            _fdco_state['last_success'] = \
+                datetime.now(timezone.utc).isoformat()
+            _fdco_state['last_error'] = None
+        else:
+            _fdco_state['last_error'] = (
+                'Descărcarea istoricului a eșuat: '
+                + ', '.join((result or {}).get('failures') or
+                            ['nicio ligă descărcată'])[:300])
+        _fdco_state['failures'] = (result or {}).get('failures') or []
+        try:
+            cached = a.cache_read_stale(fdco_results_key(a, seasons))
+            _fdco_state['matches'] = len(cached) \
+                if isinstance(cached, list) else 0
+        except Exception:
+            pass
+        return _fdco_state['matches']
+    except Exception as exc:
+        _fdco_state['last_error'] = type(exc).__name__
+        return 0
+    finally:
+        _fdco_refreshing.discard(key)
 
 
 def ensure_fdco_results(a):
@@ -839,40 +914,34 @@ def ensure_fdco_results(a):
     if key in _fdco_refreshing:
         return False
     try:
-        if isinstance(a.cache_read_stale(fdco_results_key(a, seasons)), list):
+        cached = a.cache_read_stale(fdco_results_key(a, seasons))
+        if isinstance(cached, list) and cached:
+            _fdco_state['matches'] = len(cached)
             return False
     except Exception:
         pass
-    _fdco_refreshing.add(key)
-
-    async def compute():
-        try:
-            result, ok = await _fdco_compute(a, seasons)
-            if ok and _fdco_valid(result):
-                a.cache_write(key, result, 7 * 86400)
-        except Exception:
-            pass
-        finally:
-            _fdco_refreshing.discard(key)
-
     try:
-        asyncio.get_running_loop().create_task(compute())
+        asyncio.get_running_loop().create_task(
+            ensure_fdco_results_async(a))
     except RuntimeError:
-        _fdco_refreshing.discard(key)
         return False
     return True
 
 
-async def _fdco_compute(a, seasons):
-    semaphore = asyncio.Semaphore(3)
+async def _fdco_compute(a, seasons, parallel=3, timeout=6):
+    semaphore = asyncio.Semaphore(max(1, parallel))
 
     async def fetch(code, name, season):
         async with semaphore:
             try:
-                text = await _http_text(f'{FDCO_BASE}/{season}/{code}.csv')
+                text = await _http_text(
+                    f'{FDCO_BASE}/{season}/{code}.csv',
+                    headers=FDCO_HEADERS, timeout=timeout)
+                if 'HomeTeam' not in text[:500]:
+                    raise ValueError('CSV nerecunoscut')
                 return code, name, text, None
-            except Exception:
-                return code, name, '', f'{name} {season}'
+            except Exception as exc:
+                return code, name, '', f'{name} {season} ({type(exc).__name__})'
 
     jobs = [fetch(code, name, season)
             for code, name in FDCO_LEAGUES.items() for season in seasons]
