@@ -15,7 +15,7 @@ for var in ('FOOTBALL_DATA_TOKEN', 'API_FOOTBALL_KEY', 'PITCHAPI_KEY',
     os.environ.pop(var, None)
 import app
 
-assert app.APP_VERSION == '6.11.1'
+assert app.APP_VERSION == '6.11.2'
 app.init_db()
 today = app.day_bounds()[0]
 yesterday = today - timedelta(days=1)
@@ -73,7 +73,7 @@ with TestClient(app.app) as client:
     print('PASS statistici de performanță neschimbate')
 
     home = client.get('/').text
-    assert '6.11.1' in home and 'AI 6.11.1' in home
+    assert '6.11.2' in home and 'AI 6.11.2' in home
     assert 'Afișat de ieri încoace' in home
     assert 'input.min=yesterday' in home
     assert 'input.value<yesterday' in home
@@ -81,5 +81,5 @@ with TestClient(app.app) as client:
 
 sw = open(os.path.join(os.path.dirname(__file__), '..', 'static', 'sw.js'),
           encoding='utf-8').read()
-assert 'football-offline-v6111' in sw
-print('TOATE TESTELE 6.11.1 AU TRECUT')
+assert 'football-offline-v6112' in sw
+print('TOATE TESTELE 6.11.2 AU TRECUT')

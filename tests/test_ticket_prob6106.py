@@ -15,11 +15,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 os.environ.pop('DATABASE_URL', None)
 import app
 
-assert app.APP_VERSION == '6.11.1'
+assert app.APP_VERSION == '6.11.2'
 root = os.path.join(os.path.dirname(__file__), '..')
 html = open(os.path.join(root, 'static/index.html'), encoding='utf-8').read()
 sw = open(os.path.join(root, 'static/sw.js'), encoding='utf-8').read()
-assert 'AI 6.11.1' in html and 'football-offline-v6111' in sw
+assert 'AI 6.11.2' in html and 'football-offline-v6112' in sw
 assert '.ticket-selection-line .track{height:7px}' in html
 assert '.ticket-selection-line .prob{font-size:21px}' in html
 # 6.11.1: rubrica de variante nu mai există în frontend
@@ -46,7 +46,7 @@ const weatherHtml=()=>'[weather]';
 const fatigueHtml=()=>'[fatigue]';
 const clvHtml=()=>'';
 """ + '\n'.join(fn(n) for n in
-                 ('factorsHtml', 'selDetails', 'ticketProbLine', 'ticketCard')) + """
+                 ('factorsHtml', 'selDetails', 'resultMark', 'resultStatus', 'ticketProbLine', 'ticketCard')) + """
 const sel={competition:'Primera Division',kickoff:'2026-12-12T19:30:00',
  model_version:'4.4.0',home_team:'Málaga CF',away_team:'FC Barcelona',
  selection:'Oaspeții marchează',probability:0.987,
@@ -71,8 +71,8 @@ for name, rendered in data.items():
     assert rendered.count('class="track"') == 2, name
     assert '98.6%' in rendered and 'width:98.6%' in rendered, name
     assert '91.5%' in rendered and 'width:91.5%' in rendered, name
-    assert 'Oaspeții marchează</b> · În așteptare' in rendered, name
-    assert 'Peste 1,5 goluri</b> · ✓ Corect · 2-1' in rendered, name
+    assert 'Oaspeții marchează</b> <span class="result-status">· În așteptare</span>' in rendered, name
+    assert 'class="result-mark won"' in rendered and 'Corect · 2-1' in rendered, name
 card = data['card']
 # restul cardului rămâne: cotă teoretică, cotă reală + operator, semnale
 assert 'cotă teoretică 1.02' in card and 'estimativ' in card
@@ -81,4 +81,4 @@ assert '[lineup][weather][fatigue]' in card
 assert 'Probabilitate combinată calibrată' in card and '63.7%' in card
 assert 'nominal 98.7%' in card
 print('PASS bilet/istoric: procent mare + dungă verde; variante eliminate din UI')
-print('TOATE TESTELE 6.11.1 AU TRECUT')
+print('TOATE TESTELE 6.11.2 AU TRECUT')

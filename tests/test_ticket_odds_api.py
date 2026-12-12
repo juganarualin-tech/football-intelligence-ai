@@ -182,7 +182,7 @@ os.environ.pop('DATABASE_URL', None)
 os.environ['ODDS_API_KEY'] = 'cheie-falsa-de-test'
 os.chdir(os.path.join(os.path.dirname(__file__), '..'))
 import app
-assert app.APP_VERSION == '6.11.1' and app.ODDS_API_KEY
+assert app.APP_VERSION == '6.11.2' and app.ODDS_API_KEY
 app.init_db()
 day, start, end = app.day_bounds(NOW)
 kick = KICK if datetime.fromisoformat(KICK) > datetime.now(timezone.utc) else (datetime.now(timezone.utc) + timedelta(hours=8)).isoformat()  # aliniat cu evenimentele mock

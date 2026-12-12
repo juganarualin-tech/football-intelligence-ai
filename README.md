@@ -1,3 +1,9 @@
+# Actualizare 6.11.2 — Marcaje mari ✓ verde / ✕ roșu la selecții
+
+La cererea utilizatorului (poză cu X roșu mare pe selecția greșită și ✓ verde mare pe cea corectă), rezultatul fiecărei selecții se vede acum dintr-o privire: **✓ verde mare** pentru Corect și **✕ roșu mare** pentru Greșit, lângă statut și scor, în Biletul zilei (inclusiv biletul din Istoric și detaliile selecției), în Pronosticuri (selecții selective și variante europene) și în Istoric și Rezultate (lângă eticheta CORECT/GREȘIT), plus Arhivă pentru consistență. Selecțiile în așteptare rămân fără marcaj, doar cu statutul „În așteptare”. Marcajul e un cerc de 36px (34px pe mobil) în fluxul textului, deci nu acoperă procentul mare sau dunga verde și nu depășește ecranul pe mobil/desktop. Fără push din această etapă, fără chei, fără ștergerea datelor/istoricului. La push trebuie inclus `factors.py` și orice modul nou.
+
+- **Teste**: `tests/test_result_marks6112.py` (randare reală prin node a biletului și variantelor: marcaj verde/roșu mare, scor păstrat, fără marcaj în așteptare, procent + dungă verde intacte, CSS mobil) plus regresia completă, `py_compile` și verificare JS. Service worker `football-offline-v6112`, insignă AI 6.11.2.
+
 # Actualizare 6.11.1 — Istoricul arată doar de ieri încoace
 
 La cererea utilizatorului, tabul Istoric și Rezultate afișează doar ziua de ieri și azi (apoi zilele următoare pe măsură ce trec): selectorul de dată are limita inferioară ieri, iar API-ul istoricului limitează orice zi mai veche cerută la ziua de ieri. Datele mai vechi nu se șterg din baza de date; doar afișarea e limitată. Statisticile de performanță rămân neschimbate.

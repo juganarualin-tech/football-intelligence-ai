@@ -12,7 +12,7 @@ for var in ('FOOTBALL_DATA_TOKEN', 'API_FOOTBALL_KEY', 'PITCHAPI_KEY',
 import app
 import free_sources as fs
 
-assert app.APP_VERSION == '6.11.1'
+assert app.APP_VERSION == '6.11.2'
 app.init_db()
 app.TAB_WAIT_SECONDS = 0.3
 today = app.day_bounds()[0]
@@ -64,21 +64,21 @@ assert app._payload_needs_rebuild(
 stamped_old = {**old, '_payload_version': '6.10.6'}
 assert app._payload_needs_rebuild(
     f'context:{today}:form', stamped_old) is True
-incomplete = {'_payload_version': '6.11.1', 'matches': [
+incomplete = {'_payload_version': '6.11.2', 'matches': [
     {'teams': [{'team': 'X', 'games': [], 'home': {}, 'away': {},
                 'summary': {'n': 10}}]}]}
 assert app._payload_needs_rebuild(
     f'context:{today}:stats', incomplete) is True
 assert app._payload_needs_rebuild(
-    'badges:today', {'_payload_version': '6.11.1',
+    'badges:today', {'_payload_version': '6.11.2',
                      'profiles': {'FC Barcelona': {'badge': None}}}) is True
 assert app._payload_needs_rebuild(
     f'analysis:{today}:9001',
-    {'_payload_version': '6.11.1', 'saved_form': []}) is True
+    {'_payload_version': '6.11.2', 'saved_form': []}) is True
 app._payload_store_sync(f'context:{today}:form', old, today)
 entry = app._payload_read_sync(f'context:{today}:form')
 # store ștampilează versiunea curentă; conținutul incomplet tot cere rebuild
-assert entry[1]['_payload_version'] == '6.11.1'
+assert entry[1]['_payload_version'] == '6.11.2'
 assert app._payload_needs_rebuild(f'context:{today}:form', entry[1])
 versions = app._payload_versions_sync()
 assert versions[f'context:{today}:form']['needs_rebuild'] is True
@@ -193,14 +193,14 @@ print('PASS arhivă etichete + piețe românești + ambele echipe')
 
 # --- 8. frontend: overflow mobil, fără cercuri goale, versiune ---
 home = client.get('/').text
-assert '6.11.1' in home and 'AI 6.11.1' in home
+assert '6.11.2' in home and 'AI 6.11.2' in home
 assert '.context-card,.context-game,.history-card{min-width:0' in home
 assert '.ticket-selection-line .prob{flex:none}' in home
 assert 'team-colour' not in home.split('hydrateBadges')[1].split(
     'MutationObserver')[0]
 assert 'market_ro' in home
 sw = client.get('/sw.js').text
-assert 'football-offline-v6111' in sw
+assert 'football-offline-v6112' in sw
 print('PASS frontend overflow/sigle/versiune')
 
-print('TOATE TESTELE 6.11.1 AU TRECUT')
+print('TOATE TESTELE 6.11.2 AU TRECUT')
