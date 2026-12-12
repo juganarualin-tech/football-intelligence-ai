@@ -58,7 +58,7 @@ print('PASS backtest praguri fdco (mock):', stats['threshold_backtest'])
 
 # 4) Aplicația: praguri stricte + revizuire unică înainte de start, cu audit
 import app
-assert app.APP_VERSION == '6.10.9'
+assert app.APP_VERSION == '6.11.0'
 assert app.TICKET_MIN_PROBABILITY >= 0.82 and app.TICKET_MIN_STRESS >= 0.76
 # 0.81 nominal / 0.78 stress trecea vechiul prag, nu trece calibrat strict
 assert not app.ticket_eligible({'probability': 0.81, 'scenario_min': 0.78})
@@ -67,7 +67,7 @@ assert app.ticket_eligible({'probability': 0.90, 'scenario_min': 0.85})
 app.init_db()
 now = datetime.now(timezone.utc)
 day, start, end = app.day_bounds(now)
-kick = (now + timedelta(hours=5)).isoformat()
+kick = (now + (end - now) / 2).isoformat()  # în aceeași zi locală, la orice oră
 
 def seed_ticket(probs):
     sels = [{'id': f'p{i}', 'match_id': 1000 + i, 'kickoff': kick,

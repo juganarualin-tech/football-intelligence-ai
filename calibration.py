@@ -19,6 +19,8 @@ un bilet cu 5 selecții pierde des (0,9^5 ≈ 59% reușită combinată).
 """
 import math
 
+import factors as _factors
+
 # (limită inferioară, limită superioară, n, reușită observată, prob. medie)
 BUCKETS = (
     (0.00, 0.80, 152, 0.6908, 0.7300),
@@ -184,28 +186,41 @@ def weather_adjustment(p):
     return round(max(-0.012, min(0.004, value)), 4)
 
 
+def adjusted_probability(p):
+    """Probabilitate calibrată + factori de context (6.11.0),
+    total plafonat ±3 pp. Fără context, factorii fără date sunt
+    neutri și marcați ca atare."""
+    base = calibrated_probability(p.get('probability'))
+    if base is None:
+        return None, [], 0.0
+    facs, total = _factors.compute_factors(p)
+    adjusted = round(max(CALIBRATED_FLOOR,
+                         min(CALIBRATED_CAP, base + total)), 4)
+    return adjusted, facs, total
+
+
 def selection_score(p):
-    """Scor compozit de rang: 65% probabilitate calibrată + 35% stress
-    calibrat + siguranța pieței + ClubElo + valoare - prudență."""
-    cal = calibrated_probability(p.get('probability'))
+    """Scor compozit: 65% probabilitate calibrată ajustată cu
+    factorii de context + 35% stress calibrat + piață + valoare."""
+    cal, _, _ = adjusted_probability(p)
     if cal is None:
         return None
     stress_raw = _valid(p.get('scenario_min'))
     stress = calibrated_probability(stress_raw) if stress_raw else cal
     score = (0.65 * cal + 0.35 * stress
              + market_safety(p.get('selection'))
-             + elo_adjustment(p.get('selection'), p.get('clubelo_difference'))
-             + value_adjustment(p, cal)
-             + weather_adjustment(p)
-             - caution_penalty(p)
-             - fatigue_penalty(p))
+             + value_adjustment(p, cal))
     return round(score, 4)
 
 
 def selection_reasons(p):
     """Motive scurte, în română, pentru selecție (fără promisiuni)."""
     reasons = []
-    cal = calibrated_probability(p.get('probability'))
+    cal, facs, total = adjusted_probability(p)
+    active = [f for f in facs if f['has_data'] and abs(f['effect_pp']) >= 0.1]
+    if active:
+        reasons.append('factori: ' + ', '.join(
+            f"{f['label'][0].lower() + f['label'][1:]} {f['effect_pp']:+.1f} pp" for f in active[:4]))
     raw = _valid(p.get('probability'))
     if cal is not None and raw is not None and cal < raw - 0.001:
         reasons.append(f'probabilitate calibrată prudent {cal:.0%} '
@@ -218,19 +233,6 @@ def selection_reasons(p):
                        f'{calibrated_probability(stress_raw):.0%}')
     if market_safety(p.get('selection')) > 0:
         reasons.append('piață mai simplă (o singură condiție)')
-    elo = elo_adjustment(p.get('selection'), p.get('clubelo_difference'))
-    if elo > 0.001:
-        reasons.append('ClubElo favorabil')
-    elif elo < -0.001:
-        reasons.append('ClubElo nefavorabil, luat în calcul')
-    if caution_penalty(p) > 0:
-        reasons.append('prudență: accidentări/echipe de start Highlightly')
-    if fatigue_penalty(p) > 0:
-        reasons.append('prudență: oboseală (repaus scurt / meciuri dese)')
-    if weather_adjustment(p) < 0:
-        reasons.append('prudență: vreme grea la ora meciului (Open-Meteo)')
-    elif weather_adjustment(p) > 0:
-        reasons.append('vremea grea poate ajuta piața Under (Open-Meteo)')
     odds = _valid_odds(p.get('odds'))
     if odds and cal and cal * odds - 1 > 0.02:
         reasons.append('cotă reală peste valoarea estimată')
@@ -238,9 +240,13 @@ def selection_reasons(p):
 
 
 def decorate(p):
-    """Adaugă câmpurile calibrate pe o copie logică (dict existent)."""
-    cal = calibrated_probability(p.get('probability'))
+    """Adaugă câmpurile calibrate + factorii (6.11.0)."""
+    base = calibrated_probability(p.get('probability'))
+    cal, facs, total = adjusted_probability(p)
+    p['calibrated_base_probability'] = base
     p['calibrated_probability'] = cal
+    p['factors'] = facs
+    p['factors_total_pp'] = round(total * 100, 2)
     stress_raw = _valid(p.get('scenario_min'))
     p['calibrated_stress'] = (calibrated_probability(stress_raw)
                               if stress_raw else None)
@@ -254,7 +260,9 @@ def combined_probability(selections):
     total = 1.0
     seen = False
     for p in selections or []:
-        cal = calibrated_probability(p.get('probability'))
+        cal = p.get('calibrated_probability')
+        if cal is None:
+            cal, _, _ = adjusted_probability(p)
         if cal is None:
             continue
         total *= cal

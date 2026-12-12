@@ -1,4 +1,4 @@
-"""Teste mock 6.10.9: echipe de start Highlightly citite robust.
+"""Teste mock 6.11.0: echipe de start Highlightly citite robust.
 
 Cazul raportat: Málaga–Barcelona, echipele oficiale deja afișate cu
 ~41 min înainte de start, dar site-ul scria „nepublicate / Risc
@@ -204,8 +204,8 @@ assert ctx['status'] == 'published' and len(ctx['lineups']) == 2, ctx
 print('PASS echipe citite și din detaliul meciului')
 
 import app
-assert app.APP_VERSION == '6.10.9'
+assert app.APP_VERSION == '6.11.0'
 home = open(os.path.join(os.path.dirname(__file__), '..', 'static', 'index.html'),
             encoding='utf-8').read()
-assert '6.10.9' in home and 'AI 6.10.9' in home
-print('TOATE TESTELE 6.10.9 AU TRECUT')
+assert '6.11.0' in home and 'AI 6.11.0' in home
+print('TOATE TESTELE 6.11.0 AU TRECUT')

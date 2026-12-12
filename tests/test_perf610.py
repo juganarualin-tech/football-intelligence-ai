@@ -1,4 +1,4 @@
-"""Teste mock 6.10.9: performanță taburi cu surse lente/căzute.
+"""Teste mock 6.11.0: performanță taburi cu surse lente/căzute.
 
 Fără rețea, fără chei reale. Fiecare tab principal trebuie să răspundă
 rapid din date salvate/cache (stale-while-revalidate), niciodată 502
@@ -16,7 +16,7 @@ for var in ('FOOTBALL_DATA_TOKEN', 'API_FOOTBALL_KEY', 'PITCHAPI_KEY',
 import app
 import free_sources
 
-assert app.APP_VERSION == '6.10.9'
+assert app.APP_VERSION == '6.11.0'
 app.init_db()
 app.TAB_WAIT_SECONDS = 0.5          # test rapid; producție: 3s
 today = app.day_bounds()[0]
@@ -128,7 +128,7 @@ with TestClient(app.app) as client:
               '/api/history/results',
               params={'day': yesterday.isoformat()})
     assert d['summary']['won'] == 1 and d['summary']['ticket'], d
-    # 6.10.9: payload salvat întâi, îmbogățirea sosește în fundal;
+    # 6.11.0: payload salvat întâi, îmbogățirea sosește în fundal;
     # așteptăm prin polling mărginit, ca la celelalte taburi.
     deadline = time.monotonic() + 15
     while True:
@@ -156,7 +156,7 @@ with TestClient(app.app) as client:
                         ('stats', 'Statistici & Live')):
         d = timed(client, label + ' (fallback)', '/api/context/today',
                   params={'view': view})
-        # 6.10.9: payload precalculat (poate fi deja gata) sau refreshing
+        # 6.11.0: payload precalculat (poate fi deja gata) sau refreshing
         assert d['refreshing'] or isinstance(d['matches'], list), d
     d = timed(client, 'Analiză avansată (fallback salvat)',
               '/api/analysis/777')
@@ -171,9 +171,9 @@ with TestClient(app.app) as client:
               '/api/euro/predictions')
     assert 'model_version' in d, d
     d = timed(client, 'Health', '/api/health')
-    assert d['version'] == '6.10.9', d
+    assert d['version'] == '6.11.0', d
     d = timed(client, 'Health (cache)', '/api/health')
-    assert d['version'] == '6.10.9', d
+    assert d['version'] == '6.11.0', d
 
     # după terminarea joburilor de fundal (unul câte unul, în coadă),
     # cache-ul e proaspăt și instant; așteptăm prin polling mărginit
@@ -207,9 +207,9 @@ with TestClient(app.app) as client:
     assert d['teams'] == [], d
 
     home = client.get('/').text
-    assert '6.10.9' in home
+    assert '6.11.0' in home
     sw = client.get('/static/sw.js').text
-    assert 'football-offline-v6109' in sw
+    assert 'football-offline-v6110' in sw
 
 # --- dedupe: deschideri simultane = un singur producător
 calls = {'n': 0}
@@ -252,4 +252,4 @@ print('Refresh deadline: stare finală =', state['state'],
 print('\nTimpi de răspuns în teste (secunde):')
 for label, dt in TIMES.items():
     print(f'  {label}: {dt}')
-print('TOATE TESTELE 6.10.9 AU TRECUT')
+print('TOATE TESTELE 6.11.0 AU TRECUT')

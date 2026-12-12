@@ -1,9 +1,9 @@
-"""Teste 6.10.9: selecțiile biletului ca pronosticurile.
+"""Teste 6.11.0: selecțiile biletului ca pronosticurile.
 
 Fiecare selecție din Biletul zilei și biletul din Istoric (același
 ticketCard) arată procentul mare. Rubrica „Variante de bilet din
 selecțiile existente” (Sigur/Echilibrat/Cotă mare) a fost eliminată
-din interfață la cererea utilizatorului (6.10.9); backend-ul păstrează
+din interfață la cererea utilizatorului (6.11.0); backend-ul păstrează
 datele în API pentru compatibilitate, dar UI-ul nu le afișează.
 vizibil (.prob) și dunga verde de progres (.track) sub el, ca în
 Pronosticuri, fără a pierde cota teoretică/reală, operatorul sau
@@ -15,14 +15,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 os.environ.pop('DATABASE_URL', None)
 import app
 
-assert app.APP_VERSION == '6.10.9'
+assert app.APP_VERSION == '6.11.0'
 root = os.path.join(os.path.dirname(__file__), '..')
 html = open(os.path.join(root, 'static/index.html'), encoding='utf-8').read()
 sw = open(os.path.join(root, 'static/sw.js'), encoding='utf-8').read()
-assert 'AI 6.10.9' in html and 'football-offline-v6109' in sw
+assert 'AI 6.11.0' in html and 'football-offline-v6110' in sw
 assert '.ticket-selection-line .track{height:7px}' in html
 assert '.ticket-selection-line .prob{font-size:21px}' in html
-# 6.10.9: rubrica de variante nu mai există în frontend
+# 6.11.0: rubrica de variante nu mai există în frontend
 assert 'ticketVariantsHtml' not in html
 assert 'Variante de bilet din selecțiile existente' not in html
 assert 'd.variants' not in html
@@ -46,7 +46,7 @@ const weatherHtml=()=>'[weather]';
 const fatigueHtml=()=>'[fatigue]';
 const clvHtml=()=>'';
 """ + '\n'.join(fn(n) for n in
-                 ('ticketProbLine', 'ticketCard')) + """
+                 ('factorsHtml', 'selDetails', 'ticketProbLine', 'ticketCard')) + """
 const sel={competition:'Primera Division',kickoff:'2026-12-12T19:30:00',
  model_version:'4.4.0',home_team:'Málaga CF',away_team:'FC Barcelona',
  selection:'Oaspeții marchează',probability:0.987,
@@ -81,4 +81,4 @@ assert '[lineup][weather][fatigue]' in card
 assert 'Probabilitate combinată calibrată' in card and '63.7%' in card
 assert 'nominal 98.7%' in card
 print('PASS bilet/istoric: procent mare + dungă verde; variante eliminate din UI')
-print('TOATE TESTELE 6.10.9 AU TRECUT')
+print('TOATE TESTELE 6.11.0 AU TRECUT')

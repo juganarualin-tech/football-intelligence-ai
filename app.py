@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.10.9"
+APP_VERSION = "6.11.0"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -3317,6 +3317,126 @@ def schedule_ticket_notifications():
         telegram_task = loop.create_task(check_ticket_notifications())
 
 
+def _standings_rows_by_team():
+    """Rânduri de clasament din cache-ul tabului Clasament (fără rețea)."""
+    rows = {}
+    try:
+        today = day_bounds()[0]
+        wrapper = cache_read_stale(_tab_key('standings', {'day': today.isoformat()}))
+        payload = (wrapper or {}).get('payload') or {}
+        for comp in payload.get('competitions') or []:
+            for table in comp.get('tables') or []:
+                table_rows = table.get('rows') or []
+                for row in table_rows:
+                    key = free_sources.team_key(sys.modules[__name__],
+                                                row.get('team'))
+                    if key:
+                        rows[key] = {**row, 'table_size': len(table_rows),
+                                     'competition': comp.get('name')}
+    except Exception:
+        return {}
+    return rows
+
+
+def _motivation_score(row):
+    """Miză 0..1 din clasament: luptă la titlu/top 4/retrogradare,
+    prudent. Fără rând de clasament = None (neutru, fără date)."""
+    if not row:
+        return None, None
+    pos, size = row.get('position'), row.get('table_size') or 20
+    pts, played = row.get('points'), row.get('playedGames')
+    if not isinstance(pos, int) or size < 6:
+        return None, None
+    if pos <= 4:
+        stake, label = 0.9, f'locul {pos}, luptă pentru titlu/Europa'
+    elif pos >= size - 2:
+        stake, label = 0.9, f'locul {pos}, luptă pentru salvare'
+    elif pos <= 7:
+        stake, label = 0.6, f'locul {pos}, aproape de locurile europene'
+    elif pos >= size - 5:
+        stake, label = 0.6, f'locul {pos}, aproape de zona retrogradării'
+    else:
+        stake, label = 0.3, f'locul {pos}, mijlocul clasamentului'
+    # Final de sezon (multe meciuri jucate) crește miza ușor.
+    if isinstance(played, int) and played >= 28:
+        stake = min(1.0, stake + 0.1)
+    return stake, label
+
+
+def _factor_context(p, finished, index, standings, future_matches):
+    """Contextul factorilor 6.11.0 din date gratuite reale."""
+    cutoff = utc(p.get('kickoff')) or datetime.now(timezone.utc)
+    home_games = _saved_team_games(finished, p.get('home_team'), cutoff, 10, index)
+    away_games = _saved_team_games(finished, p.get('away_team'), cutoff, 10, index)
+    hk = free_sources.team_key(sys.modules[__name__], p.get('home_team'))
+    ak = free_sources.team_key(sys.modules[__name__], p.get('away_team'))
+    direct = []
+    for m, m_hk, m_ak in index.get(hk, []):
+        t = utc(m.get('utcDate'))
+        if not t or t >= cutoff or {m_hk, m_ak} != {hk, ak}:
+            continue
+        hg, ag = regulation_score(m)
+        # Normalizăm la orientarea meciului de azi.
+        if m_hk == hk:
+            direct.append({'date': m.get('utcDate'), 'home_goals': hg,
+                           'away_goals': ag})
+        else:
+            direct.append({'date': m.get('utcDate'), 'home_goals': ag,
+                           'away_goals': hg})
+    direct.sort(key=lambda g: g['date'] or '', reverse=True)
+    def block(games):
+        if not games:
+            return {'n': 0}
+        n = len(games)
+        return {'n': n,
+                'avg_gf': round(sum(g['gf'] for g in games) / n, 2),
+                'avg_ga': round(sum(g['ga'] for g in games) / n, 2)}
+    mh, lh = _motivation_score(standings.get(hk))
+    ma, la = _motivation_score(standings.get(ak))
+    schedule = {}
+    for side, key in (('home', hk), ('away', ak)):
+        nxt = None
+        for m in future_matches:
+            t = utc(m.get('utcDate'))
+            if not t or t <= cutoff:
+                continue
+            keys = {free_sources.team_key(
+                        sys.modules[__name__],
+                        (m.get(s + 'Team') or {}).get('name'))
+                    for s in ('home', 'away')}
+            if key in keys and (nxt is None or t < nxt):
+                nxt = t
+        if nxt:
+            schedule[side] = {
+                'days_to_next': round((nxt - cutoff).total_seconds() / 86400, 1)}
+    referee = p.get('referee')
+    if not referee and type(p.get('match_id')) is int:
+        try:
+            analysis = stored_analysis(p['match_id'])
+            referee = (analysis or {}).get('referee')
+        except Exception:
+            referee = None
+    return {
+        'home_venue_games': [g for g in home_games if g['venue'] == 'Acasă'],
+        'away_venue_games': [g for g in away_games if g['venue'] == 'Deplasare'],
+        'results_source': 'Rezultate salvate + football-data.co.uk',
+        'attack_defence': {'home': block(home_games),
+                           'away': block(away_games),
+                           'source': 'Rezultate salvate + football-data.co.uk'},
+        'h2h': direct[:10],
+        'h2h_source': 'Istoric football-data.co.uk + rezultate salvate',
+        'motivation': ({'home': mh, 'away': ma,
+                        'source': 'Clasament (football-data.org)',
+                        'detail': f"gazde: {lh}; oaspeți: {la}"}
+                       if mh is not None and ma is not None else {}),
+        'schedule': {**schedule, 'source': 'Program salvat'},
+        'referee': referee,
+        'referee_source': 'Analiză salvată / Highlightly' if referee else None,
+        'sample': [len(home_games), len(away_games)],
+    }
+
+
+
 def attach_cached_signals(candidates):
     """ClubElo din cache-ul zilnic (fără apeluri noi la publicare).
 
@@ -3325,6 +3445,23 @@ def attach_cached_signals(candidates):
     candidatului conține deja accidentări/echipe de start.
     """
     ratings = {}
+    try:
+        _finished_for_factors = _all_finished_matches()
+        _index_for_factors = _finished_index(_finished_for_factors)
+    except Exception:
+        _finished_for_factors, _index_for_factors = [], {}
+    _standings_for_factors = _standings_rows_by_team()
+    _future_for_factors = []
+    try:
+        _today = day_bounds()[0]
+        with db() as _con:
+            _future_for_factors = [json.loads(r['payload']) for r in _con.execute(
+                'SELECT payload FROM saved_matches WHERE local_date>? '
+                'AND local_date<=? ORDER BY local_date',
+                (_today.isoformat(),
+                 (_today + timedelta(days=14)).isoformat()))]
+    except Exception:
+        _future_for_factors = []
     try:
         for back in range(0, 3):
             snap = cache_read(cache_key('clubelo-v1',
@@ -3373,6 +3510,13 @@ def attach_cached_signals(candidates):
                         p['weather_risk']=free_sources.weather_risk(p.get('selection'),p['weather'])
             except Exception:
                 pass
+        if p.get('factor_context') is None:
+            try:
+                p['factor_context'] = _factor_context(
+                    p, _finished_for_factors, _index_for_factors,
+                    _standings_for_factors, _future_for_factors)
+            except Exception:
+                p['factor_context'] = {}
         if ratings and p.get('clubelo_difference') is None:
             h = ratings.get(free_sources.team_key(sys.modules[__name__], p.get('home_team')))
             v = ratings.get(free_sources.team_key(sys.modules[__name__], p.get('away_team')))
@@ -3385,7 +3529,9 @@ def attach_cached_signals(candidates):
 
 def ticket_eligible(p):
     """Praguri stricte pe probabilitate + stress calibrate (6.6.0)."""
-    cal = calibration.calibrated_probability(p.get('probability'))
+    cal = p.get('calibrated_probability')
+    if cal is None:
+        cal, _, _ = calibration.adjusted_probability(p)
     stress = calibration.calibrated_probability(p.get('scenario_min'))
     return bool(cal is not None and cal >= TICKET_MIN_PROBABILITY
                 and stress is not None and stress >= TICKET_MIN_STRESS)
