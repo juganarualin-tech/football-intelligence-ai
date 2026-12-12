@@ -1,3 +1,7 @@
+# Actualizare 6.3.1 — biletul zilei cu 5 selecții
+
+- Biletul zilei are maximum **5 selecții** (înainte 4), cu aceleași praguri de eligibilitate. Dacă biletul de azi a fost publicat cu mai puține selecții și niciun meci nu a început, se completează automat cu următoarea selecție eligibilă, fără a schimba selecțiile existente. Varianta „Cotă mare” are 5 selecții.
+
 # Actualizare 6.3.0 — îmbunătățiri gratuite: statistici, valoare, variante, export, PWA, automatizare
 
 Totul este gratuit, fără planuri plătite și fără migrări distructive. Istoricul, pronosticurile și biletele existente rămân neschimbate; se adaugă doar o tabelă mică `notification_log` pentru alertele Telegram opționale.

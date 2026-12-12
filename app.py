@@ -26,10 +26,10 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.3.0"
+APP_VERSION = "6.3.1"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
-DAILY_TICKET_MAX = 4
+DAILY_TICKET_MAX = 5
 def bounded_setting(name, default, low, high):
     try:
         value=float(os.getenv(name,str(default)))
@@ -1604,7 +1604,7 @@ def ticket_variants(pool):
     """Variante transparente: subseturi distincte, ordonate după probabilitate.
 
     Nu inventează selecții: folosește doar biletul publicat sau candidații
-    eligibili deja calculați. Sigur=2, Echilibrat=3, Cotă mare=4 selecții
+    eligibili deja calculați. Sigur=2, Echilibrat=3, Cotă mare=5 selecții
     (sau mai puține dacă pool-ul este mai mic).
     """
     ranked = sorted(pool or [], key=lambda x: (-(x.get('probability') or 0),
@@ -1622,7 +1622,7 @@ def ticket_variants(pool):
         return [], 'Nu există selecții eligibile astăzi pentru variante de bilet.'
     specs = [('sigur', 'Sigur', 2, 'Cele mai probabile selecții, risc mai mic, cotă totală mai mică.'),
              ('echilibrat', 'Echilibrat', 3, 'Compromis între probabilitate totală și cota totală.'),
-             ('cota_mare', 'Cotă mare', 4, 'Mai multe selecții: cotă totală mai mare, probabilitate totală mai mică.')]
+             ('cota_mare', 'Cotă mare', 5, 'Mai multe selecții: cotă totală mai mare, probabilitate totală mai mică.')]
     variants, seen_sizes = [], set()
     for name, label, size, note in specs:
         take = min(size, len(distinct))
@@ -1838,7 +1838,38 @@ def publish_daily_ticket(now=None):
         fixed_now=now
         now = now or datetime.now(timezone.utc)
         day, start, end = day_bounds(now)
-        if con.execute("SELECT local_date FROM daily_tickets WHERE local_date=?", (day.isoformat(),)).fetchone():
+        existing=con.execute("SELECT selections FROM daily_tickets WHERE local_date=?", (day.isoformat(),)).fetchone()
+        if existing:
+            # Biletul zilei are 5 selecții: dacă un bilet publicat azi are mai
+            # puține (ex. publicat înainte de creșterea limitei) și niciun meci
+            # nu a început, completează cu următoarele selecții eligibile,
+            # fără a schimba selecțiile existente sau ordinea lor.
+            selections=json.loads(existing['selections'])
+            if selections and len(selections)<DAILY_TICKET_MAX and all(utc(p.get('kickoff')) and utc(p['kickoff'])>now for p in selections):
+                candidates=[p for p in regular_ticket_candidates(con,day,start,end,now) if p['eligible']]
+                candidates += [p for p in european_ticket_candidates(con,day,now) if p['eligible']]
+                used={p.get('match_id') for p in selections}
+                pairs={tuple(sorted(canonical_team(p[k]) for k in ('home_team','away_team'))) for p in selections}
+                ranked=sorted(candidates,key=lambda p:(-(p.get('scenario_min') or 0),-p['probability'],p['kickoff'],str(p['match_id'])))
+                prices=ticket_odds.read(sys.modules[__name__],day)
+                existing_book=selections[0].get('bookmaker_id') if all(p.get('odds') for p in selections) else None
+                added=False
+                for p in ranked:
+                    if len(selections)>=DAILY_TICKET_MAX: break
+                    pair=tuple(sorted(canonical_team(p[k]) for k in ('home_team','away_team')))
+                    if p['match_id'] in used or (all(pair) and pair in pairs): continue
+                    if existing_book:
+                        quotes=[q for q in ticket_odds.for_candidate(prices,p,now,TICKET_MIN_ODDS) if q['bookmaker_id']==existing_book]
+                        if not quotes: continue
+                        q=quotes[0]
+                        selections.append({**p,**q,'odds_status':'REAL','first_odds':q.get('first_odds') or q['odds'],'first_odds_at':q.get('first_odds_at') or q['odds_updated_at'],'last_odds':q['odds']})
+                    else:
+                        selections.append({**p,'odds':None,'bookmaker':None,'bookmaker_id':None,'odds_updated_at':None,'odds_status':'ESTIMATIV_FARA_COTA_REALA','first_odds':None,'first_odds_at':None,'last_odds':None,'fair_odds':round(1/p['probability'],2) if p.get('probability') else None})
+                    used.add(p['match_id']); pairs.add(pair); added=True
+                if added:
+                    for p in selections: decorate_selection_value(p)
+                    con.execute("UPDATE daily_tickets SET selections=? WHERE local_date=?",(json.dumps(selections,ensure_ascii=False),day.isoformat()))
+                    return True
             return _enrich_ticket_odds(con,day,now)
         candidates=[p for p in regular_ticket_candidates(con,day,start,end,now) if p['eligible']]
         for p in european_ticket_candidates(con,day,now):
