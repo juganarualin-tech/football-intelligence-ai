@@ -1,3 +1,7 @@
+# Actualizare 6.4.1 — cote reale și de la operatori diferiți
+
+- Dacă niciun operator nu acoperă toate selecțiile biletului, se atașează cea mai bună cotă reală per selecție, cu operatorul afișat la fiecare selecție; produsul cotelor reale se afișează marcat „operatori diferiți”. Cotele reale parțiale se atașează unde există. Istoricul și selecțiile nu se schimbă.
+
 # Actualizare 6.4.0 — cote reale gratuite prin The Odds API
 
 - **Sursă alternativă de cote reale**: dacă API-Football nu dă cote (ex. cont suspendat din cauza IP-ului partajat de pe Render), aplicația colectează cote reale de la **The Odds API** (plan gratuit: 500 credite/lună, fără card), pentru selecțiile biletului zilei, de la același operator pentru tot biletul. API-Football rămâne sursa primară când funcționează; The Odds API completează. În interfață se vede sursa cotei lângă operator, iar `/api/health` arată `odds_api_configured`.

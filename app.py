@@ -26,7 +26,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.4.0"
+APP_VERSION = "6.4.1"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -1799,22 +1799,29 @@ def _enrich_ticket_odds(con, day, now):
     # alegerea inițială a unui bilet cu cote reale.
     minimum=1.01
     quotes=[ticket_odds.for_candidate(prices,p,now,minimum) for p in selections]
-    if not all(quotes): return False
-    common=set.intersection(*({q['bookmaker_id'] for q in qs} for qs in quotes))
-    if not common: return False
+    if not any(quotes): return False
+    # Preferăm același operator pentru tot biletul; dacă niciun operator nu
+    # acoperă toate selecțiile (frecvent la piețele „marchează”), atașăm cea
+    # mai bună cotă reală per selecție, cu operatorul afișat la fiecare, și
+    # cotele reale parțiale unde există. Nimic nu se inventează.
+    common=set.intersection(*({q['bookmaker_id'] for q in qs} for qs in quotes)) if all(quotes) else set()
     def product(book):
         total=1.0
         for qs in quotes:
             total*=next(q['odds'] for q in qs if q['bookmaker_id']==book)
         return total
     existing_book=selections[0].get('bookmaker_id')
-    book=existing_book if existing_book in common and all(p.get('bookmaker_id')==existing_book for p in selections) else max(common,key=product)
+    book=None
+    if common:
+        book=existing_book if existing_book in common and all(p.get('bookmaker_id')==existing_book for p in selections) else max(common,key=product)
     changed=False
     for p,qs in zip(selections,quotes):
-        q=dict(next(q for q in qs if q['bookmaker_id']==book))
+        if not qs: continue
+        q=dict(next(q for q in qs if q['bookmaker_id']==book)) if book else dict(max(qs,key=lambda x:x['odds']))
+        q['odds_mixed_bookmakers']=book is None
         first_odds=p.get('first_odds') or p.get('odds') or q.get('first_odds') or q['odds']
         first_at=p.get('first_odds_at') or p.get('odds_updated_at') or q.get('first_odds_at') or q['odds_updated_at']
-        if p.get('odds')!=q['odds'] or p.get('odds_updated_at')!=q['odds_updated_at'] or p.get('bookmaker_id')!=book:
+        if p.get('odds')!=q['odds'] or p.get('odds_updated_at')!=q['odds_updated_at'] or p.get('bookmaker_id')!=q['bookmaker_id']:
             changed=True
         p.update(q)
         p['first_odds']=first_odds; p['first_odds_at']=first_at
