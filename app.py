@@ -18,6 +18,7 @@ import pitch
 import euro_model
 import euro_context
 import ticket_odds
+import free_sources
 from fastapi import FastAPI, HTTPException, Header
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -26,7 +27,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.4.2"
+APP_VERSION = "6.5.0"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -47,6 +48,8 @@ ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
 AF_TOKEN = os.getenv("API_FOOTBALL_KEY", "").strip() if os.getenv("ENABLE_API_FOOTBALL", "0") == "1" else ""
 AF_BASE = "https://v3.football.api-sports.io"
 ODDS_API_KEY = os.getenv("ODDS_API_KEY", "").strip()  # The Odds API gratuit; cheia doar în Render
+HIGHLIGHTLY_API_KEY=os.getenv("HIGHLIGHTLY_API_KEY", "").strip()
+THESPORTSDB_API_KEY=os.getenv("THESPORTSDB_API_KEY", "").strip()
 FD_BASE = "https://api.football-data.org/v4"
 logger = logging.getLogger("uvicorn.error")
 SETTLE_INTERVAL = 300
@@ -103,7 +106,7 @@ async def lifespan(app):
     init_db()
     # Recover tickets from already saved forecasts even when provider keys are absent.
     tasks = [asyncio.create_task(automatic_daily_refresh())]
-    if FD_TOKEN or AF_TOKEN or pitch.KEY:
+    if FD_TOKEN or AF_TOKEN or pitch.KEY or HIGHLIGHTLY_API_KEY:
         tasks.append(asyncio.create_task(automatic_settlement()))
     try:
         yield
@@ -884,7 +887,7 @@ def health():
         counts=con.execute('SELECT COUNT(*) AS n FROM predictions').fetchone()['n']
         tickets=con.execute('SELECT COUNT(*) AS n FROM daily_tickets').fetchone()['n']
         euro_count=con.execute('SELECT COUNT(*) AS n FROM euro_predictions').fetchone()['n']
-    return {"ok":True,"version":APP_VERSION,"model_version":MODEL_VERSION,"football_data_configured":bool(FD_TOKEN), "api_football_configured":bool(AF_TOKEN), "odds_api_configured":bool(ODDS_API_KEY), "pitchapi_configured":bool(pitch.KEY),
+    return {"ok":True,"version":APP_VERSION,"model_version":MODEL_VERSION,"football_data_configured":bool(FD_TOKEN), "api_football_configured":bool(AF_TOKEN), "odds_api_configured":bool(ODDS_API_KEY), "pitchapi_configured":bool(pitch.KEY), **free_sources.configured(sys.modules[__name__]), "free_sources_quota":free_sources.quota(sys.modules[__name__]),
             "last_settlement":last_settlement,"settle_interval_seconds":SETTLE_INTERVAL,
             "saved_predictions":counts,"saved_euro_predictions":euro_count,"saved_tickets":tickets,"db": "postgresql" if DATABASE_URL else "sqlite", "storage_note": "PostgreSQL configurat" if DATABASE_URL else "SQLite: pe Render Free istoricul se poate pierde.", "now":datetime.now(timezone.utc).isoformat(),
             "local_date":day_bounds()[0].isoformat(), "refresh_in_progress":refresh_lock.locked(),
@@ -2179,14 +2182,19 @@ async def settle_pending(day=None):
                 logger.warning("Settlement: API omitted match IDs: %s", sorted(set(batch)-seen))
         euro_changed=await euro_model.settle_pending(sys.modules[__name__])
         await ticket_odds.settle_quoted_europe(sys.modules[__name__])
+        try:
+            highlightly_changed=await free_sources.highlightly_settle(sys.modules[__name__])
+        except Exception:
+            highlightly_changed=0
+            logger.warning('Highlightly settlement fallback incomplete.')
         last_settlement = datetime.now(timezone.utc).isoformat()
-        return {"euro_settled":euro_changed,"ok": errors == 0, "settled": changed, "matches_checked": len(ids),
+        return {"euro_settled":euro_changed,"highlightly_settled":highlightly_changed,"ok": errors == 0, "settled": changed, "matches_checked": len(ids),
                 "errors": errors, "checked_at": last_settlement}
 
 @app.post("/api/settle")
 async def settle(x_admin_token: Optional[str]=Header(default=None)):
     require_admin(x_admin_token)
-    if not (FD_TOKEN or AF_TOKEN or pitch.KEY):
+    if not (FD_TOKEN or AF_TOKEN or pitch.KEY or HIGHLIGHTLY_API_KEY):
         raise HTTPException(503, "Configurează o sursă de date.")
     return await settle_pending()
 
@@ -2791,6 +2799,49 @@ def safe_stats(rows):
 @app.get('/api/analysis/quota')
 def analysis_quota(): return pitch.quota() if pitch.KEY else quota_status()
 
+
+async def add_free_context(m, out):
+    """6.5.0: ClubElo + Highlightly + sigle TheSportsDB, doar context."""
+    home=(m.get('homeTeam') or {}).get('name'); away=(m.get('awayTeam') or {}).get('name')
+    try:
+        elo=await free_sources.clubelo_context(sys.modules[__name__],home,away)
+        if elo: out['clubelo']=elo
+    except Exception:
+        pass
+    try:
+        hl=await free_sources.highlightly_context(sys.modules[__name__],m)
+    except Exception:
+        hl=None
+    if hl:
+        out['highlightly']={'source':hl['source'],'notice':hl.get('notice')}
+        if hl.get('lineups') and not out.get('lineups'):
+            out['lineups']=hl['lineups']
+        if hl.get('injuries'):
+            existing={(x.get('team'),x.get('player')) for x in out.get('injuries') or []}
+            out['injuries']=(out.get('injuries') or [])+[x for x in hl['injuries']
+                            if (x.get('team'),x.get('player')) not in existing]
+        if hl.get('notice'):
+            out.setdefault('notices',[]).append(hl['notice'])
+    try:
+        out['badges']=await free_sources.badges(sys.modules[__name__],[home,away])
+    except Exception:
+        out['badges']={}
+    return out
+
+
+@app.get('/api/badges')
+async def team_badges(teams: str = ''):
+    names=[x.strip() for x in teams.split(',') if x.strip()][:40]
+    if any(len(x)>80 for x in names):
+        raise HTTPException(400,'Nume de echipă prea lung.')
+    return {'badges':await free_sources.badges(sys.modules[__name__],names),
+            'source':'TheSportsDB'}
+
+
+@app.get('/api/history/backtest')
+async def history_backtest():
+    return await free_sources.fdco_backtest(sys.modules[__name__])
+
 @app.get('/api/analysis/{mid}')
 async def advanced_analysis(mid: str):
     today,start,end=day_bounds()
@@ -2807,19 +2858,19 @@ async def advanced_analysis(mid: str):
         context=analysis_summary(m,games,True,False,cutoff) if games else None
         out={'match':m,'analysis':context,'weather':'Meteo: indisponibilă','notices':['Istoric cupe europene · scoruri furnizor.'], 'quota':pitch.quota()}
         if failures:out['notices'].append('Istoric parțial.')
-        return await pitch.enrich(m,out)
+        return await add_free_context(m, await pitch.enrich(m,out))
     context,context_notices=await complete_match_analysis(m)
     out={'match':m,'analysis':context,'weather':await weather_for_match(m),'notices':context_notices, 'quota':quota_status()}
     if not out['analysis']: out['notices'].append('Rating ELO disponibil după actualizarea analizei, când există istoric suficient.')
     if pitch.KEY:
-        return await pitch.enrich(m,out)
+        return await add_free_context(m, await pitch.enrich(m,out))
     if not AF_TOKEN:
-        out['notices'].append('API-Football neconfigurat.'); return out
+        out['notices'].append('API-Football neconfigurat.'); return await add_free_context(m,out)
     try:
         raw=await af_get('/fixtures',{'date':today.isoformat(),'timezone':'Europe/Bucharest'},ttl=900)
         aid=af_match_id(m,raw)
         if aid is None:
-            out['notices'].append('Nu există o asociere unică verificabilă cu API-Football.'); return out
+            out['notices'].append('Nu există o asociere unică verificabilă cu API-Football.'); return await add_free_context(m,out)
         details=await af_get('/fixtures',{'ids':str(aid),'timezone':'UTC'},ttl=900)
         r=next((x for x in details if (x.get('fixture') or {}).get('id')==aid),None)
         if not r: raise HTTPException(404,'Detaliile meciului lipsesc.')
@@ -2864,7 +2915,7 @@ async def advanced_analysis(mid: str):
             out['recent_statistics']=metrics
         except Exception as exc: out['notices'].append('Statistici istorice: '+context_error(exc))
     except Exception as exc: out['notices'].append('Detalii API-Football: '+context_error(exc))
-    out['quota']=quota_status(); return out
+    out['quota']=quota_status(); return await add_free_context(m,out)
 
 # Arhivă CSV: test retrospectiv ELO, fără cote și fără rescrierea pronosticurilor.
 ARCHIVE_LEAGUES={'E0':'Premier League','SP1':'La Liga','D1':'Bundesliga','I1':'Serie A','F1':'Ligue 1'}

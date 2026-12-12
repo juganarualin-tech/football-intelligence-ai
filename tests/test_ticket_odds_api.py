@@ -153,14 +153,14 @@ try:
     for p in saved:
         q = list(quotes[f"{p['match_id']}:{p['selection']}"].values())[0]
         assert q['odds'] > 1 and q['bookmaker_id'] == 'oddsapi:pinnacle'
-    assert 'The Odds API' in notice and '8 credite' in notice
+    assert 'The Odds API' in notice and '13 credite' in notice
     # throttle: al doilea ciclu imediat nu consumă nimic
     calls.clear()
     assert asyncio.run(to._collect_odds_api(a, date(2026, 12, 12), NOW, saved, [], {})) is None
     assert calls == []
-    # buget zilnic: cu 9 credite deja consumate, maximum 1 apel de 1 credit
+    # buget zilnic: cu 13 credite deja consumate, maximum 1 credit
     a = FakeApp()
-    a.cache[a.cache_key('odds-api-credits', {'day': '2026-12-12'})] = 9
+    a.cache[a.cache_key('odds-api-credits', {'day': '2026-12-12'})] = 13
     calls.clear()
     asyncio.run(to._collect_odds_api(a, date(2026, 12, 12), NOW, saved, [], {}))
     assert sum(c for _, c in calls) <= 1, calls
@@ -172,7 +172,7 @@ try:
     assert calls == []
 finally:
     to._odds_http_get = orig
-print('PASS economie credite (8/ciclu tipic, cap 10/zi, throttle, fără cheie = 0 apeluri)')
+print('PASS economie credite (13/ciclu tipic, cap 14/zi, throttle, fără cheie = 0 apeluri)')
 
 # 4) Integrare: bilet estimativ salvat -> cote reale prin enrich existent
 os.environ['DB_PATH'] = tempfile.mktemp(suffix='.db')
@@ -180,7 +180,7 @@ os.environ.pop('DATABASE_URL', None)
 os.environ['ODDS_API_KEY'] = 'cheie-falsa-de-test'
 os.chdir(os.path.join(os.path.dirname(__file__), '..'))
 import app
-assert app.APP_VERSION == '6.4.2' and app.ODDS_API_KEY
+assert app.APP_VERSION == '6.5.0' and app.ODDS_API_KEY
 app.init_db()
 day, start, end = app.day_bounds(NOW)
 kick = (datetime.now(timezone.utc) + timedelta(hours=8)).isoformat()

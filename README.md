@@ -1,3 +1,20 @@
+# Actualizare 6.5.0 — patru surse gratuite noi: Highlightly, ClubElo, football-data.co.uk, TheSportsDB
+
+Totul rămâne gratuit, fără card. Istoricul, biletul zilei cu 5 selecții, cotele The Odds API și statisticile/calibrarea/CSV existente nu se schimbă; sursele noi adaugă doar context și o evaluare de rezervă.
+
+- **Highlightly** (plan gratuit: 100 cereri/zi, fără card): echipe de start și accidentări în analiza meciului (marcate cu sursa, când furnizorul le publică — echipele de start apar de regulă cu ~40 de minute înainte de start) și rezultate/scoruri ca **sursă de rezervă** pentru evaluarea pronosticurilor/biletului rămas în așteptare, când PitchAPI/football-data/API-Football nu dau scorul. Potrivire strictă (echipe + ora de start ±2h, fără asocieri ambigue); se evaluează doar meciuri încheiate în timpul regulamentar, publicate înainte de start. Buget local: maximum **60 cereri/zi**, cache 15 minute pentru meciuri/echipe, doar pentru meciurile de azi/bilet. Fără cheie, totul funcționează ca înainte.
+- **ClubElo** (gratuit, fără cheie, CSV `api.clubelo.com`): rating Elo per echipă, afișat în analiza meciului (gazde/oaspeți + diferență), cache zilnic. Este doar semnal de context documentat: **nu schimbă pragurile modelului și nu rescrie pronosticuri salvate**. Dacă sursa pică, se folosește ultimul snapshot disponibil (până la 7 zile) sau se ascunde blocul.
+- **football-data.co.uk** (CSV gratuite rezultate + cote istorice): secțiune nouă în Istoric, „Calibrare istorică”, cu frecvența istorică a piețelor modelului (Over 1.5/2.5, Under 2.5/3.5, BTTS, gazdele/oaspeții marchează, 1/X/2) pe ultimele 3 sezoane din 11 ligi europene mari, rata de câștig a favoritului cotelor de închidere și scor Brier față de cotele medii de închidere unde coloanele există. Endpoint: `GET /api/history/backtest`, cache săptămânal. Este **clar separat de istoricul real** al pronosticurilor și nu se amestecă cu statisticile live.
+- **TheSportsDB** (gratuit): sigle de echipă lângă meciuri, pronosticuri și bilet, cu cache de 30 de zile și fallback elegant fără siglă. Endpoint: `GET /api/badges?teams=...`. Se folosește cheia publică gratuită sau `THESPORTSDB_API_KEY` din mediu, dacă există; buget local maximum 300 cereri/zi (mult sub limita de ~30/minut, datorită cache-ului).
+- `/api/health` arată sursele configurate (`highlightly_configured`, `clubelo_configured`, `football_data_co_uk_configured`, `thesportsdb_configured`) și consumul zilnic Highlightly/TheSportsDB. Service worker nou: `football-offline-v650`.
+
+## Setări gratuite 6.5.0 (o singură dată)
+
+1. **Highlightly**: creează cont gratuit pe highlightly.net (fără card), copiază cheia API și adaug-o în Render → serviciul `pronosticuri-alin` → Environment ca `HIGHLIGHTLY_API_KEY`. Nu pune cheia în GitHub și nu o trimite în chat.
+2. **ClubElo** și **football-data.co.uk**: nicio setare, nu cer cheie.
+3. **TheSportsDB**: nicio setare obligatorie (cheie publică gratuită). Opțional, cont gratuit pe thesportsdb.com și variabila `THESPORTSDB_API_KEY` în Render pentru limite mai mari.
+4. Save → redeploy. Verifică `/api/health`: versiunea `6.5.0` și sursele configurate.
+
 # Actualizare 6.4.2 — piețe suplimentare The Odds API din regiunea UK
 
 - Piețele „marchează” (team totals) se cer acum de la operatorii UK, în ambele variante (alternate_team_totals + team_totals), cu buget maxim 14 credite/zi din planul gratuit de 500/lună. Nota de cote arată câte selecții ale biletului au cotă reală.
