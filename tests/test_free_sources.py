@@ -192,7 +192,7 @@ async def fdco_text(url, params=None, headers=None):
 fs._http_text = fdco_text
 app.cache.clear()
 async def fdco_first():
-    # 6.10.2: primul calcul rulează în fundal, răspunsul e placeholder rapid
+    # 6.10.3: primul calcul rulează în fundal, răspunsul e placeholder rapid
     first = await fs.fdco_backtest(app)
     assert first.get('refreshing'), first
     for _ in range(50):
@@ -224,6 +224,8 @@ assert asyncio.run(fs.team_badge(app, 'Arsenal')).endswith('arsenal.png')
 assert badge_calls == ['Arsenal'], 'cache lung: un singur apel'
 assert asyncio.run(fs.team_badge(app, 'Echipă Necunoscută')) is None
 assert asyncio.run(fs.team_badge(app, 'Echipă Necunoscută')) is None
-assert badge_calls.count('Echipă Necunoscută') == 1, 'cache negativ'
+# 6.10.3: răspunsul gol nu se cache-uiește negativ (otrăvea siglele);
+# a doua cerere reîncearcă sursa.
+assert badge_calls.count('Echipă Necunoscută') >= 2, 'fără cache negativ pe răspuns gol'
 
 print('test_free_sources: OK')

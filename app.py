@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.10.2"
+APP_VERSION = "6.10.3"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -90,6 +90,11 @@ REFRESH_DEADLINE_SECONDS = 150.0
 REFRESH_ATTEMPT_TTL = 7200      # meci analizat azi: nu-l reanalizăm 2 ore
 REFRESH_MAX_COMPETITIONS = 16
 REFRESH_MAX_MATCHES = 60
+# 6.10.3: când pronosticurile + biletul zilei există deja, etapa
+# estimărilor e opțională și strict bugetată (amânare, nu eșec).
+REFRESH_ESSENTIAL_MAX_COMPETITIONS = 4
+REFRESH_ESSENTIAL_MAX_MATCHES = 12
+REFRESH_ESSENTIAL_BUDGET_SECONDS = 50.0
 # Producătorii de tab sunt mai ales I/O; 3 în paralel nu mai lasă taburile
 # să aștepte în coadă unul după altul pe serverul gratuit.
 heavy_semaphore = asyncio.Semaphore(3)
@@ -319,7 +324,7 @@ async def _tab_run(key, producer, validate=None, heavy=True):
             # din date salvate, deci coada nu blochează citirea. Așteptăm
             # cel mult deadline-ul refresh-ului, apoi rulăm oricum.
             waited = 0.0
-            while refresh_lock.locked() and waited < REFRESH_DEADLINE_SECONDS:
+            while refresh_lock.locked() and waited < 30:
                 await asyncio.sleep(1)
                 waited += 1
             await asyncio.wait_for(heavy_semaphore.acquire(), timeout=60)
@@ -1731,8 +1736,32 @@ async def refresh(x_admin_token=None):
             return await asyncio.wait_for(_refresh_once(),
                                           timeout=REFRESH_DEADLINE_SECONDS)
     except (asyncio.TimeoutError, TimeoutError):
-        # Deadline total: lock-ul se eliberează mereu, starea devine error
-        # cu motiv, iar datele salvate rămân intacte.
+        # 6.10.3: niciun pas opțional nu omoară actualizarea. Dacă
+        # pronosticurile + biletul zilei există deja, deadline-ul în
+        # etapa estimărilor înseamnă amânare, nu eșec.
+        try:
+            today, day_start, day_end = day_bounds()
+            published, _att, euro_saved, ticket_saved = await asyncio.to_thread(
+                _refresh_state_sync, today, day_start, day_end)
+        except Exception:
+            published, euro_saved, ticket_saved = set(), 0, False
+        if published and ticket_saved:
+            return {'ok': True, 'partial': True,
+                    'deferred_note': 'Estimările suplimentare au fost amânate '
+                    'pentru următoarea actualizare (server gratuit lent); '
+                    'pronosticurile și biletul zilei sunt deja publicate.',
+                    'new_predictions': 0, 'settled': 0,
+                    'already_published_matches': len(published),
+                    'already_attempted_matches': 0, 'deferred_matches': None,
+                    'below_threshold_matches': 0, 'skipped_matches': 0,
+                    'schedule_total': 0, 'context_only_matches': 0,
+                    'euro': {'new': 0, 'insufficient': 0,
+                             'already_saved': euro_saved},
+                    'competition_errors': [],
+                    'local_date': today.isoformat(),
+                    'updated_at': datetime.now(timezone.utc).isoformat(),
+                    'note': 'Actualizare încheiată cu amânări; datele '
+                            'esențiale ale zilei sunt proaspete.'}
         raise HTTPException(503, 'Actualizarea a depășit timpul maxim ('
                             + str(int(REFRESH_DEADLINE_SECONDS))
                             + ' secunde) și a fost oprită. Datele salvate sunt păstrate; poți reîncerca.')
@@ -1792,6 +1821,12 @@ async def _refresh_once():
         status_counts[str(m.get('status') or 'NECUNOSCUT')] += 1
     published, attempted, euro_saved, ticket_saved = await asyncio.to_thread(
         _refresh_state_sync, today, day_start, day_end)
+    essential_ready = bool(published and ticket_saved)
+    if essential_ready:
+        # Estimările suplimentare sunt opționale: buget strict, restul
+        # se amână și actualizarea se încheie cu succes.
+        budget_end = min(budget_end,
+                         loop.time() + REFRESH_ESSENTIAL_BUDGET_SECONDS)
     already_published = sum(1 for m in fixtures if m.get('id') in published)
     already_attempted = sum(1 for m in fixtures
                             if m.get('id') in attempted
@@ -1810,9 +1845,13 @@ async def _refresh_once():
                      key=lambda kv: min(str(m.get('utcDate') or '')
                                         for m in kv[1]))
     deferred = 0
-    if len(ordered) > REFRESH_MAX_COMPETITIONS:
-        deferred += sum(len(ms) for _, ms in ordered[REFRESH_MAX_COMPETITIONS:])
-        ordered = ordered[:REFRESH_MAX_COMPETITIONS]
+    max_competitions = (REFRESH_ESSENTIAL_MAX_COMPETITIONS if essential_ready
+                        else REFRESH_MAX_COMPETITIONS)
+    max_matches = (REFRESH_ESSENTIAL_MAX_MATCHES if essential_ready
+                   else REFRESH_MAX_MATCHES)
+    if len(ordered) > max_competitions:
+        deferred += sum(len(ms) for _, ms in ordered[max_competitions:])
+        ordered = ordered[:max_competitions]
     updated = 0; errors = list(data['notices']); below_threshold = 0
     mixed_matches = 0; rejection_counts = defaultdict(int)
     skipped = len(fixtures) - already_published - already_attempted \
@@ -1828,11 +1867,12 @@ async def _refresh_once():
             # Generarea europeană de azi e deja făcută; nu descărcăm din
             # nou istoricele PitchAPI la fiecare apăsare.
             euro['skipped'] = 'deja generat azi'
-        elif remaining() > 45:
+        elif remaining() > 20:
             euro = await asyncio.wait_for(
                 euro_model.generate(sys.modules[__name__], pitch_matches,
                                     today, datetime.now(timezone.utc)),
-                timeout=min(40.0, remaining() - 20))
+                timeout=min(25.0 if essential_ready else 40.0,
+                            max(5.0, remaining() - 10)))
             errors.extend(euro['notices'])
         else:
             euro['notices'].append(
@@ -1846,10 +1886,10 @@ async def _refresh_once():
     weather_cache = {}
     for code, matches in ordered:
         await asyncio.sleep(0)  # nu blocăm health/istoric/bilet
-        if remaining() < 15 or processed >= REFRESH_MAX_MATCHES:
+        if remaining() < 8 or processed >= max_matches:
             deferred += len(matches)
             continue
-        matches = matches[:REFRESH_MAX_MATCHES - processed]
+        matches = matches[:max_matches - processed]
         # Cups/national fixtures cannot qualify under 4.4.0; analysis remains available on demand.
         if all(str((m.get('competition') or {}).get('type') or '').casefold()
                not in ('league', 'league competition') for m in matches):
@@ -1863,14 +1903,23 @@ async def _refresh_once():
         try:
             history = await asyncio.wait_for(
                 competition_history(code, today),
-                timeout=max(3.0, min(8.0, remaining())))
+                timeout=max(2.0, min(4.0 if essential_ready else 8.0, remaining())))
         except Exception as exc:
             history_failed = True
             logger.warning('History %s: %s', code, type(exc).__name__)
             errors.append(str(code) + ': istoric competiție indisponibil')
-        games, fit, recent_fit = await asyncio.to_thread(
-            _fit_competition, history, now)
+        try:
+            games, fit, recent_fit = await asyncio.wait_for(
+                asyncio.to_thread(_fit_competition, history, now),
+                timeout=max(3.0, min(10.0, remaining())))
+        except Exception:
+            deferred += len(matches)
+            errors.append(str(code) + ': calcul amânat (timp)')
+            continue
         for m in matches:
+            if remaining() < 5:
+                deferred += 1
+                continue
             processed += 1
             try:
                 h, a = team_id(m, 'home'), team_id(m, 'away')
@@ -1887,7 +1936,7 @@ async def _refresh_once():
                         hh, aa = await asyncio.wait_for(
                             asyncio.gather(team_history(h, today, national),
                                            team_history(a, today, national)),
-                            timeout=max(3.0, min(8.0, remaining())))
+                            timeout=max(2.0, min(4.0 if essential_ready else 8.0, remaining())))
                         selected_games, selected_fit = await asyncio.to_thread(
                             _fit_mixed, history + hh + aa, now, national)
                         mixed = True
@@ -1919,10 +1968,18 @@ async def _refresh_once():
                 else:
                     weather_note = 'Meteo: coordonate stadion indisponibile'
                 reasons = []
-                picks = await asyncio.to_thread(
-                    choose_picks, m, selected_games, selected_fit,
-                    weather_note, mixed=mixed, national=national,
-                    recent_fit=recent_fit, rejection=reasons)
+                try:
+                    picks = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            choose_picks, m, selected_games, selected_fit,
+                            weather_note, mixed=mixed, national=national,
+                            recent_fit=recent_fit, rejection=reasons),
+                        timeout=max(2.0, min(4.0 if essential_ready else 8.0, remaining())))
+                except Exception:
+                    deferred += 1
+                    if type(m.get('id')) is int:
+                        newly_attempted.add(m['id'])
+                    continue
                 if mixed:
                     mixed_matches += 1
                 if not picks:
@@ -1965,6 +2022,12 @@ async def _refresh_once():
                "already_published_matches": already_published,
                "already_attempted_matches": already_attempted,
                "deferred_matches": deferred,
+               "essential_ready": essential_ready,
+               "partial": bool(deferred and essential_ready),
+               "deferred_note": ('Estimări suplimentare amânate pentru '
+                                 'următoarea actualizare; pronosticurile și '
+                                 'biletul zilei sunt deja publicate.'
+                                 if deferred and essential_ready else None),
                "light_repeat": bool(already_published or already_attempted)
                                and not ordered,
                "duration_seconds": round(loop.time() - started, 1),
@@ -3822,31 +3885,219 @@ async def _daily_context_producer(view: str = 'form'):
 
 # 5.0: analiză explicativă, fără modificarea probabilităților modelului 4.3.0.
 
+
+# --- 6.10.3: formă/H2H/statistici din date salvate, afișate imediat ---
+def _saved_finished_matches(days=220):
+    """Rezultate finale salvate local (saved_matches), fără rețea."""
+    since = (day_bounds()[0] - timedelta(days=days)).isoformat()
+    out = []
+    try:
+        with db() as con:
+            rows = con.execute(
+                'SELECT payload FROM saved_matches WHERE finished=1 '
+                'AND local_date>=? ORDER BY local_date', (since,)).fetchall()
+    except Exception:
+        return out
+    for r in rows:
+        try:
+            m = json.loads(r['payload'])
+        except Exception:
+            continue
+        if isinstance(m, dict) and regulation_score(m) is not None:
+            out.append(m)
+    return out
+
+
+def _saved_team_games(finished, team_name, cutoff, limit=10):
+    key = free_sources.team_key(sys.modules[__name__], team_name)
+    games = []
+    for m in finished:
+        t = utc(m.get('utcDate'))
+        if not t or (cutoff and t >= cutoff):
+            continue
+        home = (m.get('homeTeam') or {}).get('name')
+        away = (m.get('awayTeam') or {}).get('name')
+        hk = free_sources.team_key(sys.modules[__name__], home)
+        ak = free_sources.team_key(sys.modules[__name__], away)
+        if key not in (hk, ak):
+            continue
+        hg, ag = regulation_score(m)
+        gf, ga = (hg, ag) if hk == key else (ag, hg)
+        games.append({'date': m.get('utcDate'), 'home': home, 'away': away,
+                      'home_goals': hg, 'away_goals': ag, 'gf': gf, 'ga': ga,
+                      'venue': 'Acasă' if hk == key else 'Deplasare',
+                      'result': 'V' if gf > ga else 'E' if gf == ga else 'Î',
+                      'competition': (m.get('competition') or {}).get('name')})
+    games.sort(key=lambda g: g['date'] or '', reverse=True)
+    return games[:limit]
+
+
+def _saved_team_block(finished, team_name, cutoff, limit, analysis_team=None):
+    games = _saved_team_games(finished, team_name, cutoff, limit)
+    if games:
+        return {'team': team_name, 'games': games,
+                'summary': context_summary(games),
+                'home': context_summary([g for g in games
+                                         if g['venue'] == 'Acasă']),
+                'away': context_summary([g for g in games
+                                         if g['venue'] == 'Deplasare']),
+                'source': 'Rezultate salvate'}
+    # Fără rezultate salvate: rezumatul din analiza salvată la publicare.
+    if isinstance(analysis_team, dict):
+        w = (analysis_team.get('windows') or {}).get('10') or \
+            (analysis_team.get('windows') or {}).get('5') or {}
+        n = w.get('n') or 0
+        if n:
+            gf_avg, ga_avg = w.get('gf'), w.get('ga')
+            summary = {'n': n, 'won': w.get('wins') or 0,
+                       'draw': w.get('draws') or 0, 'lost': w.get('losses') or 0,
+                       'gf': round(gf_avg * n) if gf_avg is not None else 0,
+                       'ga': round(ga_avg * n) if ga_avg is not None else 0,
+                       'avg_gf': gf_avg, 'avg_ga': ga_avg,
+                       'over15': None, 'over25': None, 'btts': None,
+                       'clean': None}
+            form = analysis_team.get('form')
+            return {'team': team_name, 'games': [], 'summary': summary,
+                    'home': context_summary([]), 'away': context_summary([]),
+                    'form': form if form and form != 'n/d' else None,
+                    'source': 'Analiză salvată la publicare'}
+    return {'team': team_name, 'games': [], 'summary': context_summary([]),
+            'home': context_summary([]), 'away': context_summary([]),
+            'source': 'Date salvate'}
+
+
+def _saved_context_sync(view):
+    """Formă/H2H/Statistici din date salvate: niciodată doar titluri."""
+    today, start, end = day_bounds()
+    finished = _saved_finished_matches()
+    today_matches = {}
+    try:
+        for m in remembered_matches(today):
+            today_matches[m.get('id')] = m
+    except Exception:
+        pass
+    matches = []
+    for pick in _saved_today_pick_matches():
+        item = {k: pick.get(k) for k in
+                ('match_id', 'home_team', 'away_team', 'kickoff',
+                 'competition', 'max_probability')}
+        cutoff = utc(pick.get('kickoff')) or datetime.now(timezone.utc)
+        analysis = None
+        if type(pick.get('match_id')) is int:
+            try:
+                analysis = stored_analysis(pick['match_id'])
+            except Exception:
+                analysis = None
+        a_teams = (analysis or {}).get('teams') or []
+        limit = 5 if view == 'form' else 10
+        blocks = [
+            _saved_team_block(finished, pick.get('home_team'), cutoff, limit,
+                              a_teams[0] if len(a_teams) > 0 else None),
+            _saved_team_block(finished, pick.get('away_team'), cutoff, limit,
+                              a_teams[1] if len(a_teams) > 1 else None)]
+        if view == 'h2h':
+            hk = free_sources.team_key(sys.modules[__name__],
+                                       pick.get('home_team'))
+            ak = free_sources.team_key(sys.modules[__name__],
+                                       pick.get('away_team'))
+            direct = []
+            for m in finished:
+                t = utc(m.get('utcDate'))
+                if not t or t >= cutoff:
+                    continue
+                keys = {free_sources.team_key(
+                            sys.modules[__name__],
+                            (m.get('homeTeam') or {}).get('name')),
+                        free_sources.team_key(
+                            sys.modules[__name__],
+                            (m.get('awayTeam') or {}).get('name'))}
+                if keys != {hk, ak}:
+                    continue
+                hg, ag = regulation_score(m)
+                home_is_pick = free_sources.team_key(
+                    sys.modules[__name__],
+                    (m.get('homeTeam') or {}).get('name')) == hk
+                gf, ga = (hg, ag) if home_is_pick else (ag, hg)
+                direct.append({'date': m.get('utcDate'),
+                               'home': (m.get('homeTeam') or {}).get('name'),
+                               'away': (m.get('awayTeam') or {}).get('name'),
+                               'home_goals': hg, 'away_goals': ag,
+                               'gf': gf, 'ga': ga,
+                               'venue': 'Acasă' if home_is_pick else 'Deplasare',
+                               'result': 'V' if gf > ga else 'E' if gf == ga else 'Î',
+                               'competition': (m.get('competition') or {}).get('name')})
+            direct.sort(key=lambda g: g['date'] or '', reverse=True)
+            item['h2h'] = direct[:5]
+            item['h2h_summary'] = context_summary(item['h2h'])
+            item['teams'] = blocks
+            item['scope'] = ('Întâlniri directe din rezultatele salvate'
+                             if direct else
+                             'Nicio întâlnire directă în rezultatele salvate; '
+                             'se afișează forma salvată a echipelor.')
+            if analysis and analysis.get('h2h_count') is not None:
+                item['h2h_count_saved'] = analysis['h2h_count']
+        else:
+            item['teams'] = blocks
+            item['scope'] = ('Formă și medii din rezultatele salvate / '
+                             'analiza salvată; sursa externă se '
+                             'reîmprospătează în fundal.')
+        if view == 'stats':
+            saved_m = today_matches.get(pick.get('match_id'))
+            if saved_m:
+                item['live'] = context_live(saved_m,
+                                            datetime.now(timezone.utc))
+            else:
+                item['live'] = {'status': 'SCHEDULED', 'home_goals': None,
+                                'away_goals': None, 'minute': None,
+                                'updated_at': None,
+                                'fetched_at': datetime.now(
+                                    timezone.utc).isoformat()}
+        matches.append(item)
+    return {'local_date': today.isoformat(), 'matches': matches,
+            'history_days': HISTORY_DAYS,
+            'source': 'Date salvate (rezultate + analiză publicată)',
+            'updated_at': datetime.now(timezone.utc).isoformat()}
+
+
+def _context_has_data(payload):
+    if not isinstance(payload, dict):
+        return False
+    matches = payload.get('matches')
+    if not isinstance(matches, list) or 'updated_at' not in payload:
+        return False
+    if not matches:
+        return not _saved_today_pick_matches()
+    for m in matches:
+        if m.get('h2h'):
+            return True
+        for t in m.get('teams') or []:
+            if t.get('games') or (t.get('summary') or {}).get('n'):
+                return True
+    # Doar titluri + eroare nu e un răspuns bun dacă avem date salvate.
+    saved = _saved_context_sync('form')
+    return not any((t.get('summary') or {}).get('n')
+                   for m in saved['matches'] for t in m.get('teams') or [])
+
+
 @app.get('/api/context/today')
 async def daily_context(view: str = 'form'):
     if view not in ('form','h2h','stats'):
         raise HTTPException(400,'Tip de analiză necunoscut.')
     today=day_bounds()[0]
-    def _context_fallback():
-        matches=[]
-        for m in _saved_today_pick_matches():
-            item={**m,'teams':[],'scope':'Date salvate; statisticile comparative se încarcă în fundal.'}
-            if view=='stats':
-                item['live']={'status':'SCHEDULED','home_goals':None,'away_goals':None,
-                              'minute':None,'updated_at':None,
-                              'fetched_at':datetime.now(timezone.utc).isoformat()}
-            if view=='h2h':
-                item['h2h']=[];item['h2h_summary']=context_summary([])
-            matches.append(item)
-        return {'local_date':today.isoformat(),'matches':matches,
-                'history_days':HISTORY_DAYS,'source':'Date salvate',
-                'updated_at':datetime.now(timezone.utc).isoformat()}
+    async def producer():
+        data = await _daily_context_producer(view)
+        if not await asyncio.to_thread(_context_has_data, data):
+            # Sursa externă a dat doar titluri/erori: datele salvate câștigă.
+            saved = await asyncio.to_thread(_saved_context_sync, view)
+            if saved['matches']:
+                saved['notices'] = ['Sursa externă nu a răspuns complet; '
+                                    'se afișează datele salvate.']
+                return saved
+        return data
     return await tab_response('context',{'day':today.isoformat(),'view':view},300,
-        lambda: _daily_context_producer(view),
-        lambda: asyncio.to_thread(_context_fallback),
-        validate=lambda d:isinstance(d,dict) and isinstance(d.get('matches'),list)
-            and 'updated_at' in d
-            and (bool(d['matches']) or not _saved_today_pick_matches()))
+        producer,
+        lambda: asyncio.to_thread(_saved_context_sync, view),
+        validate=_context_has_data)
 
 def elo_ratings(games, national=False):
     ratings=defaultdict(lambda:1500.0); counts=defaultdict(int)
@@ -4064,7 +4315,7 @@ async def team_badges(teams: str = ''):
         profiles={}
         for n in names:
             try:
-                cached=cache_read_stale(cache_key('thesportsdb-profile-v2',
+                cached=cache_read_stale(cache_key('thesportsdb-profile-v3',
                     {'team':free_sources.team_key(sys.modules[__name__],n)}))
             except Exception:
                 cached=None
@@ -4074,7 +4325,9 @@ async def team_badges(teams: str = ''):
     payload=await tab_response('badges',{'teams':','.join(names)},3600,producer,
         lambda: asyncio.to_thread(_badges_fallback),
         validate=lambda d:isinstance(d,dict) and isinstance(d.get('profiles'),dict)
-            and set(names)<=set(d['profiles']),
+            and set(names)<=set(d['profiles'])
+            and (not names or any((v or {}).get('badge')
+                                  for v in d['profiles'].values())),
         heavy=False)
     return JSONResponse(payload,headers={'Cache-Control':'public, max-age=3600'})
 
@@ -4083,6 +4336,122 @@ async def team_badges(teams: str = ''):
 async def history_backtest():
     return JSONResponse(await free_sources.fdco_backtest(sys.modules[__name__]),
                         headers={'Cache-Control':'public, max-age=3600, stale-while-revalidate=86400'})
+
+
+def _saved_analysis_payload(m):
+    """6.10.3: tot ce există salvat pentru un meci, cu surse marcate.
+    Analiza avansată nu mai e goală când furnizorul detaliat lipsește."""
+    home = (m.get('homeTeam') or {}).get('name')
+    away = (m.get('awayTeam') or {}).get('name')
+    out = {'match': m, 'analysis': None, 'weather': 'Meteo: indisponibilă',
+           'notices': [], 'quota': {}, 'saved_predictions': [],
+           'saved_form': [], 'sources': []}
+    if type(m.get('id')) is int:
+        try:
+            out['analysis'] = stored_analysis(m['id'])
+        except Exception:
+            pass
+        try:
+            with db() as con:
+                rows = con.execute(
+                    'SELECT market,selection,probability,status,model_version '
+                    'FROM predictions WHERE match_id=? '
+                    'ORDER BY probability DESC', (m['id'],)).fetchall()
+            out['saved_predictions'] = [dict(r) for r in rows]
+        except Exception:
+            pass
+    if isinstance(m.get('id'), str):
+        try:
+            with db() as con:
+                row = con.execute(
+                    'SELECT payload,status FROM euro_predictions '
+                    'WHERE match_id=?', (m['id'],)).fetchone()
+            if row:
+                payload = json.loads(row['payload'])
+                out['euro_prediction'] = payload
+                probs = payload.get('probabilities') or {}
+                out['saved_predictions'] = [
+                    {'market': '1X2', 'selection': k, 'probability': v,
+                     'status': row['status'],
+                     'model_version': payload.get('model_version')}
+                    for k, v in probs.items() if v is not None]
+        except Exception:
+            pass
+    # Formă/medii din rezultate salvate sau analiza salvată.
+    try:
+        finished = _saved_finished_matches()
+        cutoff = utc(m.get('utcDate')) or datetime.now(timezone.utc)
+        a_teams = (out['analysis'] or {}).get('teams') or []
+        out['saved_form'] = [
+            _saved_team_block(finished, home, cutoff, 10,
+                              a_teams[0] if len(a_teams) > 0 else None),
+            _saved_team_block(finished, away, cutoff, 10,
+                              a_teams[1] if len(a_teams) > 1 else None)]
+    except Exception:
+        pass
+    # ClubElo doar din cache (fără rețea în fallback).
+    try:
+        for back in range(0, 8):
+            day = datetime.now(timezone.utc).date() - timedelta(days=back)
+            snap = cache_read_stale(cache_key('clubelo-v1',
+                                              {'day': day.isoformat()}))
+            ratings = (snap or {}).get('ratings') or {}
+            if ratings:
+                hk = free_sources.team_key(sys.modules[__name__], home)
+                ak = free_sources.team_key(sys.modules[__name__], away)
+                h, a = ratings.get(hk), ratings.get(ak)
+                if h or a:
+                    out['clubelo'] = {
+                        'source': 'ClubElo (cache)', 'date': snap.get('date'),
+                        'home': {'team': home, 'elo': h['elo'] if h else None},
+                        'away': {'team': away, 'elo': a['elo'] if a else None},
+                        'difference': (h['elo'] - a['elo']) if h and a else None,
+                        'note': 'Rating Elo ClubElo (context).'}
+                break
+    except Exception:
+        pass
+    # Sigle/culori doar din cache.
+    profiles = {}
+    for name in (home, away):
+        if not name:
+            continue
+        try:
+            cached = cache_read_stale(cache_key(
+                'thesportsdb-profile-v3',
+                {'team': free_sources.team_key(sys.modules[__name__], name)}))
+            profiles[name] = (cached or {}).get('profile') \
+                if isinstance(cached, dict) else None
+        except Exception:
+            profiles[name] = None
+    out['team_profiles'] = profiles
+    out['badges'] = {k: (v or {}).get('badge') for k, v in profiles.items()}
+    if out['saved_predictions']:
+        out['sources'].append('Probabilități salvate la publicare')
+    if out['analysis']:
+        out['sources'].append('Analiză salvată (ELO local, formă, medii)')
+    if any((t.get('summary') or {}).get('n') for t in out['saved_form']):
+        out['sources'].append('Rezultate salvate')
+    if out.get('clubelo'):
+        out['sources'].append('ClubElo')
+    return out
+
+
+def _merge_saved_analysis(out, m):
+    """Producătorul extern nu pierde datele salvate."""
+    try:
+        saved = _saved_analysis_payload(m)
+    except Exception:
+        return out
+    for key in ('saved_predictions', 'saved_form', 'sources',
+                'euro_prediction'):
+        if saved.get(key) and not out.get(key):
+            out[key] = saved[key]
+    if not out.get('analysis') and saved.get('analysis'):
+        out['analysis'] = saved['analysis']
+    if not out.get('clubelo') and saved.get('clubelo'):
+        out['clubelo'] = saved['clubelo']
+    return out
+
 
 async def _advanced_analysis_producer(mid: str):
     today,start,end=day_bounds()
@@ -4099,19 +4468,19 @@ async def _advanced_analysis_producer(mid: str):
         context=analysis_summary(m,games,True,False,cutoff) if games else None
         out={'match':m,'analysis':context,'weather':'Meteo: indisponibilă','notices':['Istoric cupe europene · scoruri furnizor.'], 'quota':pitch.quota()}
         if failures:out['notices'].append('Istoric parțial.')
-        return await add_free_context(m, await pitch.enrich(m,out))
+        return _merge_saved_analysis(await add_free_context(m, await pitch.enrich(m,out)), m)
     context,context_notices=await complete_match_analysis(m)
     out={'match':m,'analysis':context,'weather':await asyncio.wait_for(weather_for_match(m),timeout=7),'notices':context_notices, 'quota':quota_status()}
     if not out['analysis']: out['notices'].append('Rating ELO disponibil după actualizarea analizei, când există istoric suficient.')
     if pitch.KEY:
-        return await add_free_context(m, await pitch.enrich(m,out))
+        return _merge_saved_analysis(await add_free_context(m, await pitch.enrich(m,out)), m)
     if not AF_TOKEN:
-        out['notices'].append('API-Football neconfigurat.'); return await add_free_context(m,out)
+        out['notices'].append('Detalii API-Football indisponibile; se afișează datele salvate și sursele gratuite.'); return _merge_saved_analysis(await add_free_context(m,out), m)
     try:
         raw=await af_get('/fixtures',{'date':today.isoformat(),'timezone':'Europe/Bucharest'},ttl=900)
         aid=af_match_id(m,raw)
         if aid is None:
-            out['notices'].append('Nu există o asociere unică verificabilă cu API-Football.'); return await add_free_context(m,out)
+            out['notices'].append('Nu există o asociere unică verificabilă cu API-Football.'); return _merge_saved_analysis(await add_free_context(m,out), m)
         details=await af_get('/fixtures',{'ids':str(aid),'timezone':'UTC'},ttl=900)
         r=next((x for x in details if (x.get('fixture') or {}).get('id')==aid),None)
         if not r: raise HTTPException(404,'Detaliile meciului lipsesc.')
@@ -4156,7 +4525,7 @@ async def _advanced_analysis_producer(mid: str):
             out['recent_statistics']=metrics
         except Exception as exc: out['notices'].append('Statistici istorice: '+context_error(exc))
     except Exception as exc: out['notices'].append('Detalii API-Football: '+context_error(exc))
-    out['quota']=quota_status(); return await add_free_context(m,out)
+    out['quota']=quota_status(); return _merge_saved_analysis(await add_free_context(m,out), m)
 
 # Arhivă CSV: test retrospectiv ELO, fără cote și fără rescrierea pronosticurilor.
 ARCHIVE_LEAGUES={'E0':'Premier League','SP1':'La Liga','D1':'Bundesliga','I1':'Serie A','F1':'Ligue 1'}
@@ -4172,12 +4541,18 @@ async def advanced_analysis(mid: str):
         m=next((x for x in saved if str(x.get('id'))==str(mid)),None)
         if not m:
             raise HTTPException(404,'Meciul nu este în programul zilei.')
-        context=await asyncio.to_thread(stored_analysis,m['id']) if type(m.get('id')) is int else None
-        return {'match':m,'analysis':context,'weather':'Meteo: indisponibilă',
-                'notices':['Analiza completă se încarcă în fundal; se afișează ce este salvat.'],
-                'quota':{}}
+        out=await asyncio.to_thread(_saved_analysis_payload,m)
+        out['notices']=['Analiza completă se încarcă în fundal; se afișează '
+                        'datele salvate și sursele gratuite din cache.']
+        return out
+    def _valid(d):
+        return isinstance(d,dict) and isinstance(d.get('match'),dict) and bool(
+            d.get('analysis') or d.get('saved_predictions')
+            or d.get('clubelo')
+            or any((t.get('summary') or {}).get('n')
+                   for t in d.get('saved_form') or []))
     return await tab_response('analysis',{'day':today.isoformat(),'mid':str(mid)},300,
-        lambda: _advanced_analysis_producer(mid),fallback)
+        lambda: _advanced_analysis_producer(mid),fallback,validate=_valid)
 
 def archive_eval(text):
     rows=[]

@@ -879,7 +879,8 @@ async def team_profile(a, name):
     clean = ' '.join(str(name or '').split())[:80]
     if not clean:
         return None
-    key = a.cache_key('thesportsdb-profile-v2', {'team': team_key(a, clean)})
+    # 6.10.3: cheie nouă — negativele vechi otrăveau Barcelona/Racing.
+    key = a.cache_key('thesportsdb-profile-v3', {'team': team_key(a, clean)})
     cached = await asyncio.to_thread(a.cache_read, key)
     if cached is not None:
         return cached.get('profile')
@@ -901,11 +902,20 @@ async def team_profile(a, name):
     # din program („FC Barcelona”, „Real Betis Balompié”,
     # „Real Racing Club de Santander”). Încercăm și forma canonică.
     canonical = team_key(a, clean)
-    for variant in (canonical, canonical.title()):
+    # 6.10.3: denumiri de căutare explicite pentru echipele la care
+    # sigla lipsea live (Barcelona, Racing Santander, Real Betis).
+    search_names = {
+        'barcelona': ['Barcelona', 'FC Barcelona', 'Barca'],
+        'racing santander': ['Racing Santander', 'Real Racing Club',
+                             'Racing de Santander'],
+        'real betis': ['Real Betis', 'Betis'],
+        'malaga': ['Malaga', 'Málaga'],
+    }.get(canonical, [])
+    for variant in search_names + [canonical, canonical.title()]:
         if variant and variant not in variants:
             variants.append(variant)
     profile = None
-    responded = False
+    saw_teams = False
     for variant in variants:
         try:
             data = await _http_json(
@@ -913,15 +923,19 @@ async def team_profile(a, name):
                 {'t': variant})
         except Exception:
             continue
-        responded = True
+        if isinstance(data, dict) and data.get('teams'):
+            saw_teams = True
         profile = parse_team_profile(a, data, clean)
         if profile:
             break
     if profile:
         await asyncio.to_thread(a.cache_write, key, {'profile': profile},
                                 30 * 86400)
-    elif responded:
-        await asyncio.to_thread(a.cache_write, key, {'profile': None}, 86400)
+    elif saw_teams:
+        # Negativ scurt și doar când sursa a răspuns cu echipe reale;
+        # răspuns gol/throttling nu otrăvește sigla.
+        await asyncio.to_thread(a.cache_write, key, {'profile': None},
+                                6 * 3600)
     return profile
 
 

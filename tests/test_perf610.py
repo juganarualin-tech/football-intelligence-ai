@@ -1,4 +1,4 @@
-"""Teste mock 6.10.2: performanță taburi cu surse lente/căzute.
+"""Teste mock 6.10.3: performanță taburi cu surse lente/căzute.
 
 Fără rețea, fără chei reale. Fiecare tab principal trebuie să răspundă
 rapid din date salvate/cache (stale-while-revalidate), niciodată 502
@@ -16,7 +16,7 @@ for var in ('FOOTBALL_DATA_TOKEN', 'API_FOOTBALL_KEY', 'PITCHAPI_KEY',
 import app
 import free_sources
 
-assert app.APP_VERSION == '6.10.2'
+assert app.APP_VERSION == '6.10.3'
 app.init_db()
 app.TAB_WAIT_SECONDS = 0.5          # test rapid; producție: 3s
 today = app.day_bounds()[0]
@@ -163,9 +163,9 @@ with TestClient(app.app) as client:
               '/api/euro/predictions')
     assert 'model_version' in d, d
     d = timed(client, 'Health', '/api/health')
-    assert d['version'] == '6.10.2', d
+    assert d['version'] == '6.10.3', d
     d = timed(client, 'Health (cache)', '/api/health')
-    assert d['version'] == '6.10.2', d
+    assert d['version'] == '6.10.3', d
 
     # după terminarea joburilor de fundal (unul câte unul, în coadă),
     # cache-ul e proaspăt și instant; așteptăm prin polling mărginit
@@ -199,9 +199,9 @@ with TestClient(app.app) as client:
     assert d['teams'] == [], d
 
     home = client.get('/').text
-    assert '6.10.2' in home
+    assert '6.10.3' in home
     sw = client.get('/static/sw.js').text
-    assert 'football-offline-v6102' in sw
+    assert 'football-offline-v6103' in sw
 
 # --- dedupe: deschideri simultane = un singur producător
 calls = {'n': 0}
@@ -244,4 +244,4 @@ print('Refresh deadline: stare finală =', state['state'],
 print('\nTimpi de răspuns în teste (secunde):')
 for label, dt in TIMES.items():
     print(f'  {label}: {dt}')
-print('TOATE TESTELE 6.10.2 AU TRECUT')
+print('TOATE TESTELE 6.10.3 AU TRECUT')

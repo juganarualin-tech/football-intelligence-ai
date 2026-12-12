@@ -1,4 +1,4 @@
-"""Teste mock 6.10.2: regresiile live cu placeholder-uri goale.
+"""Teste mock 6.10.3: regresiile live cu placeholder-uri goale.
 
 Fiecare secțiune trebuie să servească datele salvate corect; un
 placeholder/cache incomplet nu înlocuiește niciodată datele reale.
@@ -16,7 +16,7 @@ for var in ('FOOTBALL_DATA_TOKEN', 'API_FOOTBALL_KEY', 'PITCHAPI_KEY',
 import app
 import free_sources as fs
 
-assert app.APP_VERSION == '6.10.2'
+assert app.APP_VERSION == '6.10.3'
 app.init_db()
 app.TAB_WAIT_SECONDS = 0.3
 today = app.day_bounds()[0]
@@ -156,7 +156,7 @@ with TestClient(app.app) as client:
     print('PASS sigle TheSportsDB pentru toate echipele cerute')
 
     home = client.get('/').text
-    assert '6.10.2' in home
+    assert '6.10.3' in home
     assert 'summary.WON||0' in home, 'frontend defensiv la summary'
     assert 'revision_status' in home
     assert 'retry=true' in home, 'hidratarea siglelor reîncearcă'
@@ -222,10 +222,10 @@ app.cache.clear() if hasattr(app, 'cache') else None
 first = asyncio.run(fs.team_badge(app, 'Liverpool'))
 second = asyncio.run(fs.team_badge(app, 'Liverpool'))
 fs._http_json = orig_json
-# 6.10.2: varianta canonică reușește la aceeași cerere după eroarea
+# 6.10.3: varianta canonică reușește la aceeași cerere după eroarea
 # de rețea; a doua cerere vine din cache, fără apel nou.
 assert first and first.endswith('a.png'), (first, second)
 assert second == first and len(calls) == 2, calls
 print('PASS sigle: eroarea nu se cache-uiește negativ')
 
-print('TOATE TESTELE 6.10.2 AU TRECUT')
+print('TOATE TESTELE 6.10.3 AU TRECUT')
