@@ -59,7 +59,7 @@ def extract(a,rows,mapping,now):
 # în primul ciclu; ciclurile următoare din aceeași zi folosesc doar restul
 # de buget (<=2), deci ~8-10 credite/zi, ~240-300/lună, sub planul gratuit.
 ODDS_API_BASE='https://api.the-odds-api.com/v4'
-ODDS_DAILY_CREDIT_CAP=10
+ODDS_DAILY_CREDIT_CAP=14
 ODDS_THROTTLE_SECONDS=3*3600
 
 def odds_api_key(a):
@@ -235,7 +235,7 @@ async def _collect_odds_api(a,day,now,saved,candidates,quotes):
     alternate_team_totals) doar per eveniment, maximum 5 meciuri salvate.
     """
     if not odds_api_key(a):return None
-    throttle=a.cache_key('odds-api-throttle',{'day':day.isoformat(),'saved':','.join(sorted(str(p['match_id']) for p in saved))})
+    throttle=a.cache_key('odds-api-throttle-v2',{'day':day.isoformat(),'saved':','.join(sorted(str(p['match_id']) for p in saved))})
     if a.cache_read(throttle) is not None:return None
     budget_key=a.cache_key('odds-api-credits',{'day':day.isoformat()})
     spent=int(a.cache_read(budget_key) or 0)
@@ -293,18 +293,22 @@ async def _collect_odds_api(a,day,now,saved,candidates,quotes):
             _,matches=extract_odds_api(a,events,[p],now)
             event=matches.get(str(p['match_id']))
             if not event or not event.get('id'):continue
-            if not await spend(1):break
+            # Piețele suplimentare sunt oferite mai ales de operatorii UK;
+            # cerem ambele variante team totals ca să prindem linia 0,5.
+            extra_markets='alternate_team_totals,team_totals' if market=='alternate_team_totals' else market
+            if not await spend(len(extra_markets.split(','))):break
             try:
                 data=await _odds_http_get(a,f"/sports/{sport}/events/{event['id']}/odds",
-                    {'regions':'eu','markets':market,'oddsFormat':'decimal'})
+                    {'regions':'uk','markets':extra_markets,'oddsFormat':'decimal'})
             except Exception as exc:
                 failures.append(a.context_error(exc));continue
             extra+=1
             fresh,_=extract_odds_api(a,[data] if isinstance(data,dict) else data,[p],now)
             merge_quotes(a,quotes,fresh,now)
     markets_with_odds=sum(1 for bucket in quotes.values() for q in bucket.values() if q.get('odds_source')=='The Odds API')
+    covered=sum(1 for p in saved if quotes.get(str(p['match_id'])+':'+p['selection']))
     notice=(f'The Odds API (gratuit): {len(leagues)} ligi verificate, {extra} meciuri cu piețe suplimentare, '
-            f'{markets_with_odds} piețe cu cote reale, {used} credite folosite în acest ciclu '
+            f'{markets_with_odds} piețe cu cote reale, selecții bilet cu cotă reală {covered}/{len(saved)}, {used} credite folosite în acest ciclu '
             f'({spent}/{ODDS_DAILY_CREDIT_CAP} azi).')
     if unmapped:notice+=f' {unmapped} selecții în competiții neacoperite.'
     if failures:notice+=' '+failures[0]

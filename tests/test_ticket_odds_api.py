@@ -148,7 +148,7 @@ try:
     from datetime import date
     notice = asyncio.run(to._collect_odds_api(a, date(2026, 12, 12), NOW, saved, [], quotes))
     credits = sum(c for _, c in calls)
-    assert credits == 8, (credits, calls)          # 3 bulk h2h + 5 evenimente
+    assert credits == 13, (credits, calls)          # 3 bulk h2h + 5 evenimente x 2 piețe
     assert credits <= to.ODDS_DAILY_CREDIT_CAP
     for p in saved:
         q = list(quotes[f"{p['match_id']}:{p['selection']}"].values())[0]
@@ -180,7 +180,7 @@ os.environ.pop('DATABASE_URL', None)
 os.environ['ODDS_API_KEY'] = 'cheie-falsa-de-test'
 os.chdir(os.path.join(os.path.dirname(__file__), '..'))
 import app
-assert app.APP_VERSION == '6.4.1' and app.ODDS_API_KEY
+assert app.APP_VERSION == '6.4.2' and app.ODDS_API_KEY
 app.init_db()
 day, start, end = app.day_bounds(NOW)
 kick = (datetime.now(timezone.utc) + timedelta(hours=8)).isoformat()

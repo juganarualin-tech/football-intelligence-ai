@@ -1,3 +1,7 @@
+# Actualizare 6.4.2 — piețe suplimentare The Odds API din regiunea UK
+
+- Piețele „marchează” (team totals) se cer acum de la operatorii UK, în ambele variante (alternate_team_totals + team_totals), cu buget maxim 14 credite/zi din planul gratuit de 500/lună. Nota de cote arată câte selecții ale biletului au cotă reală.
+
 # Actualizare 6.4.1 — cote reale și de la operatori diferiți
 
 - Dacă niciun operator nu acoperă toate selecțiile biletului, se atașează cea mai bună cotă reală per selecție, cu operatorul afișat la fiecare selecție; produsul cotelor reale se afișează marcat „operatori diferiți”. Cotele reale parțiale se atașează unde există. Istoricul și selecțiile nu se schimbă.
