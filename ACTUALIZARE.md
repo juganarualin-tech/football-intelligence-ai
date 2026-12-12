@@ -1,3 +1,37 @@
+# Actualizare 6.3.0 — îmbunătățiri gratuite: statistici, valoare, variante, export, PWA, automatizare
+
+Totul este gratuit, fără planuri plătite și fără migrări distructive. Istoricul, pronosticurile și biletele existente rămân neschimbate; se adaugă doar o tabelă mică `notification_log` pentru alertele Telegram opționale.
+
+## Ce este nou
+- **Performanță pe perioade** în Istoric și Rezultate: ultimele 7 / 30 / 90 de zile, pronosticuri câștigate / pierdute / în așteptare și rată de reușită, pe tip de pronostic și pe competiție, plus bilete câștigate / pierdute / în așteptare. Endpoint nou: `GET /api/history/stats`.
+- **Calibrare descriptivă**: intervale de probabilitate (<80%, 80–85%, 85–90%, 90–95%, 95%+) cu număr de pronosticuri evaluate, probabilitate medie, reușită reală și diferența. Nu se ajustează automat pragurile modelului.
+- **Valoare față de cota reală**: când există cotă reală de la operator, fiecare selecție arată cota teoretică (1/probabilitate) și valoarea estimată `probabilitate × cotă − 1`, în procente. Fără cotă reală, biletul rămâne marcat estimativ; cota teoretică nu este o ofertă a unui operator și valoarea estimată nu garantează profit.
+- **Mișcarea cotelor**: se păstrează prima cotă reală observată și ultima cotă înainte de start (`first_odds` / `last_odds` în datele biletului); interfața arată mișcarea, de exemplu 1,55 → 1,48. Selecțiile biletului publicat nu se schimbă.
+- **Variante de bilet**: Sigur (2 selecții), Echilibrat (3) și Cotă mare (4), derivate transparent din selecțiile existente, ordonate după probabilitate, cu probabilitate totală estimată și cotă totală reală sau teoretică. Nu sunt bilete publicate separat și nu există bilet sigur.
+- **Export CSV**: buton în Istoric și Rezultate sau direct `GET /api/history/export.csv` — pronosticuri și selecțiile biletelor, fără secrete. Util ca copie de siguranță gratuită.
+- **Telefon / PWA**: manifest `manifest.webmanifest`, buton „Instalează aplicația” când browserul îl oferă, căutare după echipă și filtru de competiție în Program (pronosticurile aveau deja căutare + filtru), temă întunecat/luminos salvată local.
+- **Context PitchAPI**: la estimările europene se afișează ratele de goluri estimate de model și eșantionul istoric per echipă, din datele deja salvate, fără apeluri suplimentare.
+- **Automatizare gratuită GitHub Actions**: `.github/workflows/wake-refresh.yml` trezește serviciul și pornește actualizarea dimineața (~07:30/08:30 ora României) și seara (~20:30/21:30), ca biletul să se publice și rezultatele să se închidă chiar dacă nu deschizi site-ul. `POST /api/refresh/start` este public în cod, cu limită de o pornire la 5 minute, deci nu trebuie niciun secret. Opțional, secretul GitHub `REFRESH_TOKEN` egal cu `ADMIN_TOKEN` din Render pornește actualizarea ca administrator.
+- **Alerte Telegram opționale, dezactivate implicit**: dacă setezi în Render `TELEGRAM_BOT_TOKEN` și `TELEGRAM_CHAT_ID`, primești un mesaj la publicarea biletului zilei și unul la închiderea lui (câștigat/pierdut), o singură dată per eveniment. Fără aceste variabile nu se trimite nimic.
+
+## Instalare
+1. Exportă istoricul existent (CSV din Istoric sau JSON din Arhivă completă) înainte de deploy. Păstrează serviciul Render `pronosticuri-alin`, `DATABASE_URL` PostgreSQL și cheile API existente. Nu șterge tabele.
+2. Înlocuiește în GitHub fișierele schimbate, păstrând căile: `app.py`, `ticket_odds.py`, `static/index.html`, `static/sw.js`, `static/manifest.json`, `static/manifest.webmanifest` (fișier nou), `.github/workflows/wake-refresh.yml` (fișier nou), `README.md`, `ACTUALIZARE.md`.
+3. Commit changes → în Render: Manual Deploy → Deploy latest commit (sau așteaptă auto-deploy-ul).
+4. După deploy, deschide `/api/health`: versiunea trebuie să fie `6.3.0` și `db` trebuie să rămână `postgresql`.
+5. În aplicație apasă Ctrl+F5, apoi Actualizează **înainte de startul meciurilor**. Verifică Istoric și Rezultate → Performanță pe perioade și descarcă o dată exportul CSV, ca test de backup.
+
+## Setare opțională Telegram (gratuit)
+1. În Telegram, vorbește cu `@BotFather`, creează un bot cu `/newbot` și copiază tokenul primit. Nu-l pune în GitHub și nu-l trimite în chat.
+2. Trimite un mesaj botului tău, apoi află `chat_id`-ul (de exemplu prin `https://api.telegram.org/bot<TOKEN>/getUpdates` în browserul tău).
+3. În Render → serviciul `pronosticuri-alin` → Environment adaugă `TELEGRAM_BOT_TOKEN` și `TELEGRAM_CHAT_ID`, apoi Save / redeploy.
+4. La următorul bilet publicat primești mesajul de publicare; la închidere primești rezultatul. Biletele vechi nu se anunță retroactiv.
+
+## Setare opțională GitHub Actions
+Workflow-ul pornește singur după ce fișierul ajunge pe branch-ul principal, dacă Actions este activat în repository. Pentru pornire ca administrator: GitHub → Settings → Secrets and variables → Actions → New repository secret, nume `REFRESH_TOKEN`, valoare egală cu `ADMIN_TOKEN` din Render. Fără acest secret, actualizarea pornește public, cu limita de 5 minute din cod.
+
+---
+
 # Actualizare 6.2.3 — istoricul biletelor și pronosticurilor se salvează
 
 ## Ce s-a reparat

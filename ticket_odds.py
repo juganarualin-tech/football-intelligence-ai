@@ -40,10 +40,14 @@ def extract(a,rows,mapping,now):
                     try: price=float(v.get('odd'))
                     except (TypeError,ValueError):continue
                     if not math.isfinite(price) or not 1<price<=100:continue
-                    key=str(mid)+':'+selection; q={'odds':price,'bookmaker':str(b['name']),'bookmaker_id':str(b['id']),'odds_updated_at':stamp.isoformat(),'af_fixture_id':f['id']}
+                    key=str(mid)+':'+selection; q={'odds':price,'bookmaker':str(b['name']),'bookmaker_id':str(b['id']),'odds_updated_at':stamp.isoformat(),'af_fixture_id':f['id'],'first_odds':price,'first_odds_at':stamp.isoformat(),'last_odds':price}
                     bucket=quotes.setdefault(key,{})
                     previous=bucket.get(q['bookmaker_id'])
-                    if not previous or previous['odds_updated_at']<q['odds_updated_at']:bucket[q['bookmaker_id']]=q
+                    if not previous or previous['odds_updated_at']<q['odds_updated_at']:
+                        if previous:
+                            q['first_odds']=previous.get('first_odds') or previous['odds']
+                            q['first_odds_at']=previous.get('first_odds_at') or previous['odds_updated_at']
+                        bucket[q['bookmaker_id']]=q
     return {k:list(v.values()) for k,v in quotes.items()}
 
 async def collect(a):
@@ -58,8 +62,9 @@ async def _collect(a):
         saved=json.loads(ticket['selections']) if ticket else []
         # A saved estimative ticket still needs real odds collected before
         # kickoff; stop only when it already has odds or a match has started.
-        if saved and (all(p.get('odds') for p in saved) or
-                      any(not a.utc(p.get('kickoff')) or a.utc(p['kickoff'])<=now for p in saved)):return
+        # Continuă colectarea înainte de start și după apariția cotelor,
+        # pentru mișcarea cotelor (prima vs ultima cotă reală).
+        if saved and any(not a.utc(p.get('kickoff')) or a.utc(p['kickoff'])<=now for p in saved):return
         candidates=a.regular_ticket_candidates(c,day,start,end,now)+a.european_ticket_candidates(c,day,now)
         known={(str(p['match_id']),p['selection']) for p in candidates}
         for p in saved:
@@ -118,7 +123,14 @@ async def _collect(a):
         for k,items in fresh.items():
             for q in items:
                 bucket=quotes.setdefault(k,{})
-                if q['bookmaker_id'] not in bucket or q['odds_updated_at']>=bucket[q['bookmaker_id']]['odds_updated_at']:bucket[q['bookmaker_id']]=q
+                previous=bucket.get(q['bookmaker_id'])
+                if previous is None or q['odds_updated_at']>=previous['odds_updated_at']:
+                    if previous:
+                        q=dict(q)
+                        q['first_odds']=previous.get('first_odds') or previous['odds']
+                        q['first_odds_at']=previous.get('first_odds_at') or previous['odds_updated_at']
+                        q['last_odds']=q['odds']
+                    bucket[q['bookmaker_id']]=q
         quotes={k:list(v.values()) for k,v in quotes.items()}
         notice=f'API-Football: {len(mapping)} meciuri asociate, {len(checked.intersection(mapping))} verificate în ciclul curent, {len(quotes)} piețe cu cote recente.'
         if partial:notice+=' Verificare etapizată, maximum 8 meciuri per actualizare.'
