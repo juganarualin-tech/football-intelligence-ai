@@ -16,7 +16,7 @@ for var in ('FOOTBALL_DATA_TOKEN', 'API_FOOTBALL_KEY', 'PITCHAPI_KEY',
 import app
 import free_sources as fs
 
-assert app.APP_VERSION == '6.11.4'
+assert app.APP_VERSION == '6.11.5'
 app.init_db()
 app.TAB_WAIT_SECONDS = 0.3
 today = app.day_bounds()[0]
@@ -156,7 +156,7 @@ with TestClient(app.app) as client:
     print('PASS sigle TheSportsDB pentru toate echipele cerute')
 
     home = client.get('/').text
-    assert '6.11.4' in home
+    assert '6.11.5' in home
     assert 'summary.WON||0' in home, 'frontend defensiv la summary'
     assert 'revision_status' in home
     assert 'retry=true' in home, 'hidratarea siglelor reîncearcă'
@@ -228,4 +228,4 @@ assert first and first.endswith('a.png'), (first, second)
 assert second == first and len(calls) == 2, calls
 print('PASS sigle: eroarea nu se cache-uiește negativ')
 
-print('TOATE TESTELE 6.11.4 AU TRECUT')
+print('TOATE TESTELE 6.11.5 AU TRECUT')

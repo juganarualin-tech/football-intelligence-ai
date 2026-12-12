@@ -16,7 +16,7 @@ for var in ('FOOTBALL_DATA_TOKEN', 'API_FOOTBALL_KEY', 'PITCHAPI_KEY',
 import app
 import free_sources
 
-assert app.APP_VERSION == '6.11.4'
+assert app.APP_VERSION == '6.11.5'
 app.init_db()
 app.TAB_WAIT_SECONDS = 0.5          # test rapid; producție: 3s
 today = app.day_bounds()[0]
@@ -171,9 +171,9 @@ with TestClient(app.app) as client:
               '/api/euro/predictions')
     assert 'model_version' in d, d
     d = timed(client, 'Health', '/api/health')
-    assert d['version'] == '6.11.4', d
+    assert d['version'] == '6.11.5', d
     d = timed(client, 'Health (cache)', '/api/health')
-    assert d['version'] == '6.11.4', d
+    assert d['version'] == '6.11.5', d
 
     # după terminarea joburilor de fundal (unul câte unul, în coadă),
     # cache-ul e proaspăt și instant; așteptăm prin polling mărginit
@@ -207,9 +207,9 @@ with TestClient(app.app) as client:
     assert d['teams'] == [], d
 
     home = client.get('/').text
-    assert '6.11.4' in home
+    assert '6.11.5' in home
     sw = client.get('/static/sw.js').text
-    assert 'football-offline-v6114' in sw
+    assert 'football-offline-v6115' in sw
 
 # --- dedupe: deschideri simultane = un singur producător
 calls = {'n': 0}
@@ -252,4 +252,4 @@ print('Refresh deadline: stare finală =', state['state'],
 print('\nTimpi de răspuns în teste (secunde):')
 for label, dt in TIMES.items():
     print(f'  {label}: {dt}')
-print('TOATE TESTELE 6.11.4 AU TRECUT')
+print('TOATE TESTELE 6.11.5 AU TRECUT')

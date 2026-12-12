@@ -1,4 +1,4 @@
-"""Teste 6.11.4: factorii nu mai apar „fără date” când datele există.
+"""Teste 6.11.5: factorii nu mai apar „fără date” când datele există.
 
 Din poza utilizatorului: în Detalii toți factorii scriau „fără date
 (neutru)”, total 0.0 pp, deși formă/H2H/statistici/ClubElo se vedeau
@@ -15,11 +15,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 os.environ.pop('DATABASE_URL', None)
 import app
 
-assert app.APP_VERSION == '6.11.4'
+assert app.APP_VERSION == '6.11.5'
 root = os.path.join(os.path.dirname(__file__), '..')
 html = open(os.path.join(root, 'static/index.html'), encoding='utf-8').read()
 sw = open(os.path.join(root, 'static/sw.js'), encoding='utf-8').read()
-assert 'AI 6.11.4' in html and 'football-offline-v6114' in sw
+assert 'AI 6.11.5' in html and 'football-offline-v6115' in sw
 
 kickoff = datetime(2026, 12, 12, 20, 0, tzinfo=timezone.utc)
 
@@ -136,4 +136,4 @@ assert 'attach_cached_signals(variants)' in src
 assert 'attach_cached_signals(predictions)' in src
 assert 'attach_cached_signals(_attach_items)' in src
 print('PASS pronosticuri/bilet/euro/istoric/arhivă atașează factorii')
-print('TOATE TESTELE 6.11.4 AU TRECUT')
+print('TOATE TESTELE 6.11.5 AU TRECUT')

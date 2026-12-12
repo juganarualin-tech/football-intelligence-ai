@@ -113,7 +113,7 @@ table{max-width:none}
  h1{font-size:18px}.teams{font-size:15px}
 }
 
-/* 6.11.4: tot textul încadrat pe mobil, fără tăiere la dreapta.
+/* 6.11.5: tot textul încadrat pe mobil, fără tăiere la dreapta.
    Cauza din poză: containerele grid (.stack/main) aveau copii cu
    min-width:auto, deci tabelele nowrap și rândurile lungi lărgeau
    cardul peste ecran, iar overflow-x:hidden tăia textul la dreapta. */
@@ -141,7 +141,7 @@ select,input,textarea,button{max-width:100%;min-width:0}
 </style>
 </head>
 <body>
-<header><div class="head-inner"><div class="row"><div><div class="sub">⚽ FOOTBALL INTELLIGENCE AI · 6.11.4</div><h1>Analiză fotbalistică pentru ALIN</h1><div class="sub">Acoperire globală · date verificabile · istoric transparent</div></div><div class="row"><button id="installApp" hidden>Instalează aplicația</button><button id="theme" aria-label="Schimbă tema">Temă</button><span class="pill">AI 6.11.4</span></div></div>
+<header><div class="head-inner"><div class="row"><div><div class="sub">⚽ FOOTBALL INTELLIGENCE AI · 6.11.5</div><h1>Analiză fotbalistică pentru ALIN</h1><div class="sub">Acoperire globală · date verificabile · istoric transparent</div></div><div class="row"><button id="installApp" hidden>Instalează aplicația</button><button id="theme" aria-label="Schimbă tema">Temă</button><span class="pill">AI 6.11.5</span></div></div>
 <nav><button class="active" data-tab="picks">Pronosticuri</button><button data-tab="schedule">Program meciuri</button><button data-tab="stats">Istoric și Rezultate</button><button data-tab="news">Știri</button><button data-tab="standings">Clasament</button><button data-tab="form">Formă echipe</button><button data-tab="h2h">H2H</button><button data-tab="comparison">Statistici &amp; Live</button><button data-tab="advanced">Analiză avansată</button><button data-tab="saved">Arhivă completă</button></nav></div></header>
 <main>
 <section class="panel"><div class="row"><div><h2>Conexiune date</h2><div id="health" class="small">Se verifică...</div></div><div><button class="primary" id="refresh">Actualizează</button> <button id="refreshAdmin" hidden>Recalculare administrator</button></div></div><p class="small">Pronosticuri automate: football-data.org și API-Football (dacă este activ). Cote reale: API-Football sau The Odds API gratuit (dacă este configurat), de preferat de la același operator pentru tot biletul; altfel cea mai bună cotă reală per selecție, cu operatorul afișat. PitchAPI: program, statistici și pronosticuri europene experimentale EURO-1.2, separate de modelul selectiv. Prognoze: Open-Meteo (când stadionul este identificat). Model Poisson regularizat + Dixon–Coles. Model 4.4.0 selectiv · maximum cinci selecții noi per meci · 85% nominal și minimum 80% în scenariile testate · minimum 14 rezultate per echipă. Doar ligi cu istoric suficient.</p><p id="refreshNote" class="small" role="status" aria-live="polite"></p></section>
@@ -214,7 +214,7 @@ async function api(path,opts={},timeoutMs=15000){
     try{const r=await fetch(path,{cache:'no-store',...opts,signal:controller.signal});if(!r.ok){let detail;try{detail=(await r.json()).detail}catch{}throw Error(typeof detail==='string'?detail:r.statusText||`HTTP ${r.status}`)}const data=await r.json();if(data&&(data.profiles||data.badges)){Object.entries(data.profiles||{}).forEach(([k,v])=>{if(v&&(v.badge||v.colour1))badgeCache.set(k,v)});Object.entries(data.badges||{}).forEach(([k,v])=>{if(v&&!badgeCache.get(k)?.badge)badgeCache.set(k,{...(badgeCache.get(k)||{}),badge:v})});setTimeout(hydrateBadges,0)}return data}
     catch(e){if(e.name==='AbortError')throw Error('Serverul nu a răspuns la timp');throw e}finally{clearTimeout(timer)}
 }
-function payloadEmpty(d){if(!d||typeof d!=='object')return true;if(Array.isArray(d.matches))return !d.matches.length;if(d.periods)return !Object.keys(d.periods).length;if(Array.isArray(d.predictions))return !d.predictions.length;if(Array.isArray(d.competitions))return !d.competitions.length;if(d.match)return !d.match.homeTeam&&!d.analysis&&!(d.saved_predictions||[]).length;return false}
+function payloadEmpty(d){if(!d||typeof d!=='object')return true;if('today' in d&&Array.isArray(d.history))return !d.today&&!d.history.length&&!(d.preview||[]).length;if(Array.isArray(d.matches))return !d.matches.length;if(d.periods)return !Object.keys(d.periods).length;if(Array.isArray(d.predictions))return !d.predictions.length;if(Array.isArray(d.competitions))return !d.competitions.length;if(d.match)return !d.match.homeTeam&&!d.analysis&&!(d.saved_predictions||[]).length;return false}
 async function apiRetry(path,opts={},timeoutMs=12000,tries=2){let last;for(let i=0;i<tries;i++){try{const data=await api(path,opts,timeoutMs);if(data&&data.refreshing&&payloadEmpty(data)&&(!opts.method||opts.method==='GET')&&i<tries-1){await new Promise(r=>setTimeout(r,4000));continue}return data}catch(e){last=e;if(i<tries-1)await new Promise(r=>setTimeout(r,1500*(i+1)))}}throw last}
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function pct(p){return p==null||p===''||!Number.isFinite(Number(p))?'—':(Number(p)*100).toFixed(1)+'%'}

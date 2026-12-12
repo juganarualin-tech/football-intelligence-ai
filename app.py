@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.11.4"
+APP_VERSION = "6.11.5"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -97,7 +97,7 @@ REFRESH_ESSENTIAL_MAX_MATCHES = 12
 REFRESH_ESSENTIAL_BUDGET_SECONDS = 50.0
 # Producătorii de tab sunt mai ales I/O; 3 în paralel nu mai lasă taburile
 # să aștepte în coadă unul după altul pe serverul gratuit.
-heavy_semaphore = asyncio.Semaphore(3)
+heavy_semaphore = asyncio.Semaphore(1)  # 6.11.5: un singur job greu odată pe CPU slab
 _tab_mem = {}
 _tab_jobs = {}
 _tab_errors = {}
@@ -259,6 +259,14 @@ def init_db():
         con.execute("""CREATE TABLE IF NOT EXISTS tab_payloads (
             payload_key TEXT PRIMARY KEY, local_date TEXT NOT NULL,
             updated_at TEXT NOT NULL, payload TEXT NOT NULL)""")
+        pcols = ({r["column_name"] for r in con.execute("SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='tab_payloads'")}
+                if DATABASE_URL else {r["name"] for r in con.execute("PRAGMA table_info(tab_payloads)")})
+        if "payload_rebuild" not in pcols:
+            con.execute("ALTER TABLE tab_payloads ADD COLUMN payload_rebuild INTEGER")
+        if "payload_version" not in pcols:
+            # 6.11.5: versiune în coloană, health nu mai parsează
+            # toate payload-urile mari la fiecare verificare.
+            con.execute("ALTER TABLE tab_payloads ADD COLUMN payload_version TEXT")
         euro_model.init(con)
 
 # Cache permanent și cotă API independentă de restartul Render.
@@ -289,7 +297,10 @@ def cache_write(key, data, ttl):
         con.execute("DELETE FROM provider_cache WHERE expires_at<?",(now.isoformat(),))
 
 def _tab_key(name, params):
-    return cache_key('tab-'+APP_VERSION+':'+name, params or {})
+    # 6.11.5: cheia NU conține versiunea: după deploy cache-ul salvat
+    # se servește instant (validarea de formă păzește datele vechi),
+    # în loc de cache-miss + producător greu pe calea citirii (502).
+    return cache_key('tab:'+name, params or {})
 
 def _tab_decorate(payload, fetched_at, fresh, refreshing):
     if not isinstance(payload, dict):
@@ -432,7 +443,7 @@ async def tab_response(name, params, ttl, producer, fallback, validate=None,
     try:
         data = fallback() if callable(fallback) else fallback
         if asyncio.iscoroutine(data):
-            data = await asyncio.wait_for(data, timeout=6)  # fallback DB salvat: termen propriu, nu placeholder gol
+            data = await asyncio.wait_for(data, timeout=10)  # fallback DB salvat
     except HTTPException:
         raise
     except Exception:
@@ -458,6 +469,8 @@ async def tab_response(name, params, ttl, producer, fallback, validate=None,
 PRECOMP_TTL_SECONDS = 900
 _precomp_mem = {}
 _precomp_jobs = {}
+_build_semaphore = asyncio.Semaphore(1)  # 6.11.5: construcții pe rând
+_essential_semaphore = asyncio.Semaphore(3)  # bilet/pronosticuri/program, în paralel limitat
 _precomp_last_run = 0.0
 _profiles_mem = {'at': 0.0, 'profiles': {}}
 
@@ -515,24 +528,21 @@ def _payload_needs_rebuild(key, payload):
 
 
 def _payload_versions_sync():
-    """Diagnostic health: la ce versiune e construit fiecare payload."""
+    """Diagnostic health ușor: doar cheie + versiune (coloană)."""
     out = {}
     try:
         with db() as con:
             rows = con.execute(
-                'SELECT payload_key,payload FROM tab_payloads').fetchall()
+                'SELECT payload_key,payload_version,payload_rebuild FROM tab_payloads').fetchall()
     except Exception:
         return out
     for row in rows:
-        try:
-            payload = json.loads(row['payload'])
-        except Exception:
-            payload = {}
+        version = row['payload_version']
         out[row['payload_key']] = {
-            'version': payload.get('_payload_version')
-            if isinstance(payload, dict) else None,
-            'needs_rebuild': _payload_needs_rebuild(
-                row['payload_key'], payload)}
+            'version': version,
+            'needs_rebuild': bool(row['payload_rebuild'])
+            if row['payload_rebuild'] is not None
+            else version != APP_VERSION}
     return out
 
 
@@ -550,11 +560,15 @@ def _payload_store_sync(key, payload, day=None):
     with db() as con:
         con.execute(
             'INSERT INTO tab_payloads(payload_key,local_date,updated_at,'
-            'payload) VALUES(?,?,?,?) ON CONFLICT(payload_key) DO UPDATE '
+            'payload,payload_version,payload_rebuild) VALUES(?,?,?,?,?,?) '
+            'ON CONFLICT(payload_key) DO UPDATE '
             'SET local_date=excluded.local_date,'
-            'updated_at=excluded.updated_at,payload=excluded.payload',
+            'updated_at=excluded.updated_at,payload=excluded.payload,'
+            'payload_version=excluded.payload_version,'
+            'payload_rebuild=excluded.payload_rebuild',
             (key, day.isoformat(), stamp,
-             json.dumps(payload, ensure_ascii=False)))
+             json.dumps(payload, ensure_ascii=False), APP_VERSION,
+             1 if _payload_needs_rebuild(key, payload) else 0))
     _precomp_mem[key] = (datetime.now(timezone.utc), payload)
     return payload
 
@@ -728,7 +742,16 @@ def _schedule_payload_build(key, builder):
         return job
     async def _run():
         try:
-            await builder()
+            if key in ('all', 'warm:free-caches'):
+                await builder()
+            else:
+                # 6.11.5: o singură construcție grea odată; citirile
+                # servesc payload-ul salvat între timp, fără 502.
+                sem = _essential_semaphore if key.split(':', 1)[0] in (
+                    'predictions', 'tickets', 'matches') \
+                    else _build_semaphore
+                async with sem:
+                    await builder()
         except Exception:
             logger.warning('Precompute failed (%s)', key)
         finally:
@@ -1047,6 +1070,39 @@ async def _warm_free_caches():
         pass
 
 
+async def _build_predictions_payload(status='TODAY'):
+    # 6.11.5: pronosticurile = payload precalculat, ca celelalte
+    # taburi. Înainte: cache-miss după deploy + producător greu +
+    # fallback greu = timeout/502, deși datele erau salvate.
+    today = day_bounds()[0]
+    try:
+        payload = await _predictions_producer(status)
+    except Exception:
+        # 6.11.5: producător căzut -> rândurile salvate, nu schelet gol.
+        logger.warning('Predictions producer failed; saved rows served')
+        rows = await asyncio.to_thread(_predictions_saved_sync, status)
+        payload = {'predictions': rows, 'local_date': today.isoformat(),
+                   'refresh': None, 'refresh_in_progress': False}
+    await asyncio.to_thread(
+        _payload_store_sync,
+        f'predictions:{today.isoformat()}:{status or "ALL"}',
+        payload, today)
+
+
+async def _build_tickets_payload(offset=0, limit=30):
+    today = day_bounds()[0]
+    try:
+        payload = await _daily_tickets_producer(offset, limit)
+    except Exception:
+        logger.warning('Tickets producer failed; saved ticket served')
+        payload = await asyncio.to_thread(
+            _tickets_fallback_sync, offset, limit)
+    await asyncio.to_thread(
+        _payload_store_sync,
+        f'tickets:{today.isoformat()}:{offset}:{limit}',
+        payload, today)
+
+
 async def _build_history_stats_payload():
     today = day_bounds()[0]
     payload = await asyncio.to_thread(_history_stats_sync)
@@ -1062,21 +1118,27 @@ async def precompute_tabs(force=False):
     # analiza per meci, ca ClubElo/rezultatele istorice să fie în cache.
     warm_job = _schedule_payload_build('warm:free-caches',
                                        _warm_free_caches)
+    # 6.11.5: întâi ce vede utilizatorul (bilet + pronosticuri),
+    # apoi restul; înainte contextul greu bloca prima deschidere.
     steps = [
+        (f'predictions:{today.isoformat()}:TODAY',
+         lambda: _build_predictions_payload('TODAY')),
+        (f'tickets:{today.isoformat()}:0:30',
+         lambda: _build_tickets_payload(0, 30)),
+        (f'matches:{today.isoformat()}', _build_matches_payload),
+        (f'euro:{today.isoformat()}', _build_euro_payload),
+        (f'history:{(today - timedelta(days=1)).isoformat()}',
+         lambda: _build_history_payload(today - timedelta(days=1))),
+        (f'history:{today.isoformat()}',
+         lambda: _build_history_payload(today)),
         ('context:' + today.isoformat() + ':form',
          lambda: _build_context_payload('form')),
         ('context:' + today.isoformat() + ':h2h',
          lambda: _build_context_payload('h2h')),
         ('context:' + today.isoformat() + ':stats',
          lambda: _build_context_payload('stats')),
-        (f'history:{(today - timedelta(days=1)).isoformat()}',
-         lambda: _build_history_payload(today - timedelta(days=1))),
-        (f'history:{today.isoformat()}',
-         lambda: _build_history_payload(today)),
         (f'history-stats:{today.isoformat()}',
          _build_history_stats_payload),
-        (f'euro:{today.isoformat()}', _build_euro_payload),
-        (f'matches:{today.isoformat()}', _build_matches_payload),
         ('badges:today', _build_badges_payload),
     ]
     for key, builder in steps:
@@ -1099,32 +1161,14 @@ async def precompute_tabs(force=False):
         await asyncio.wait_for(asyncio.shield(warm_job), timeout=10)
     except Exception:
         pass
-    # Analiză salvată pentru fiecare meci de azi (fără rețea), apoi
-    # îmbogățire externă doar pentru meciurile cu pronosticuri.
+    # 6.11.5: analiză precalculată doar pentru meciurile cu
+    # pronosticuri (max 10), nu pentru 80 de meciuri: munca aceea
+    # concura cu citirile și producea timeout-uri la pornire.
+    # Restul se construiesc la cerere, în fundal.
     try:
-        saved = await asyncio.to_thread(remembered_matches, today)
-        saved += await asyncio.to_thread(remembered_pitch_matches, today)
-        finished = await asyncio.to_thread(_all_finished_matches)
-        index = await asyncio.to_thread(_finished_index, finished)
-        for m in saved[:80]:
-            try:
-                akey = f"analysis:{today.isoformat()}:{m.get('id')}"
-                existing = await asyncio.to_thread(_payload_read_sync, akey)
-                if existing and not _payload_needs_rebuild(
-                        akey, existing[1]) and \
-                        (datetime.now(timezone.utc)
-                         - existing[0]).total_seconds() < PRECOMP_TTL_SECONDS:
-                    continue
-                payload = await asyncio.to_thread(
-                    _saved_analysis_payload, m, finished, index)
-                await asyncio.to_thread(
-                    _payload_store_sync,
-                    f"analysis:{today.isoformat()}:{m.get('id')}",
-                    payload, today)
-            except Exception:
-                continue
         pick_ids = {str(p.get('match_id'))
-                    for p in _saved_today_pick_matches()
+                    for p in await asyncio.to_thread(
+                        _saved_today_pick_matches)
                     if p.get('match_id') is not None}
         for mid in list(pick_ids)[:10]:
             job = _schedule_payload_build(
@@ -2916,11 +2960,11 @@ async def start_manual_refresh(x_admin_token: Optional[str]=Header(default=None)
         return _refresh_state_payload()
 
 @app.get('/api/refresh/status')
-def manual_refresh_status():
+async def manual_refresh_status():
     # Starea din memorie e instantă; DB doar ca rezervă după restart.
     if refresh_state.get('state')!='idle' or refresh_lock.locked():
         return _refresh_state_payload()
-    last=latest_refresh()
+    last=await asyncio.to_thread(latest_refresh)
     if last:
         result={'ok':last['status']!='ERROR',**last['details'],'status':last['status'],'updated_at':last['updated_at']}
         return {'state':'done' if result['ok'] else 'error','running':False,
@@ -2955,32 +2999,46 @@ def _predictions_saved_sync(status: Optional[str]=None):
             if status != "TODAY" and row["model_version"]==MODEL_VERSION and counts[row["match_id"]]>=MAX_PICKS: continue
             counts[row["match_id"]]+=1
         result.append(dict(row))
-    # 6.11.4: factorii se calculează din datele salvate pentru toate
+    # 6.11.5: factorii se calculează din datele salvate pentru toate
     # pronosticurile afișate, inclusiv meciurile începute (contextul
     # folosește strict rezultate dinainte de start).
     return attach_cached_signals(result)
+
+def _attach_analysis_snapshots(result):
+    mids = list({p['match_id'] for p in result})
+    snapshots = {}
+    with db() as con:
+        for i in range(0, len(mids), 200):
+            batch = mids[i:i+200]
+            for table in ('match_analysis', 'match_analysis_extra'):
+                for r in con.execute(
+                        'SELECT match_id,payload FROM ' + table +
+                        ' WHERE match_id IN (' +
+                        ','.join('?' for _ in batch) + ')', batch):
+                    if table == 'match_analysis_extra' and \
+                            analysis_complete(snapshots.get(r['match_id'])):
+                        continue
+                    try:
+                        context = json.loads(r['payload'])
+                    except (ValueError, TypeError):
+                        continue
+                    if isinstance(context, dict) and isinstance(
+                            context.get('teams'), list) and all(
+                            isinstance(x, dict)
+                            for x in context['teams']):
+                        snapshots[r['match_id']] = context
+    for p in result:
+        p['analysis_context'] = snapshots.get(p['match_id'])
+    return result
+
 
 async def _predictions_producer(status: Optional[str]=None):
     today=day_bounds()[0]
     result=await asyncio.to_thread(_predictions_saved_sync,status)
     if status in ("PENDING", "TODAY") and result:
-        mids=list({p['match_id'] for p in result})
-        snapshots={}
-        with db() as con:
-            for i in range(0,len(mids),200):
-                batch=mids[i:i+200]
-                for r in con.execute('SELECT match_id,payload FROM match_analysis WHERE match_id IN ('+','.join('?' for _ in batch)+')',batch):
-                    try:
-                        context=json.loads(r['payload'])
-                        if isinstance(context,dict) and isinstance(context.get('teams'),list) and all(isinstance(t,dict) for t in context['teams']): snapshots[r['match_id']]=context
-                    except (ValueError,TypeError): pass
-                for r in con.execute('SELECT match_id,payload FROM match_analysis_extra WHERE match_id IN ('+','.join('?' for _ in batch)+')',batch):
-                    if not analysis_complete(snapshots.get(r['match_id'])):
-                        try:
-                            context=json.loads(r['payload'])
-                            if isinstance(context,dict) and isinstance(context.get('teams'),list) and all(isinstance(t,dict) for t in context['teams']): snapshots[r['match_id']]=context
-                        except (ValueError,TypeError): pass
-        for p in result: p['analysis_context']=snapshots.get(p['match_id'])
+        # 6.11.5: citirile DB sincrone nu mai rulează pe bucla de
+        # evenimente (blocau toate taburile pe Postgres lent).
+        await asyncio.to_thread(_attach_analysis_snapshots, result)
     if status in ("PENDING", "TODAY") and result:
         # 6.7.0: risc din echipele de start, doar în fereastra de 90 min,
         # în bugetul Highlightly existent; selecțiile nu se schimbă.
@@ -2992,28 +3050,36 @@ async def _predictions_producer(status: Optional[str]=None):
             await asyncio.wait_for(annotate_today_signals(result),timeout=10)
         except Exception:
             logger.warning('Today signals annotation timed out; predictions unchanged.')
-    return {"predictions":result, "local_date":today.isoformat(), "refresh":latest_refresh(today) if status=="TODAY" else None, "refresh_in_progress":refresh_lock.locked()}
+    refresh_info = await asyncio.to_thread(latest_refresh, today) \
+        if status == "TODAY" else None
+    return {"predictions":result, "local_date":today.isoformat(), "refresh":refresh_info, "refresh_in_progress":refresh_lock.locked()}
 
 
 # --- 6.3.0: valoare vs cotă reală, mișcarea cotelor, variante de bilet ---
 
 @app.get("/api/predictions")
 async def predictions(status: Optional[str]=None):
-    today=day_bounds()[0]
+    today = day_bounds()[0]
+    if status in ("TODAY", "PENDING", None):
+        # 6.11.5: payload precalculat servit instant (chiar vechi,
+        # cu reconstrucție în fundal); niciodată producător greu sau
+        # fallback greu pe calea citirii.
+        key_status = status or "ALL"
+        return await precomputed_response(
+            f'predictions:{today.isoformat()}:{key_status}',
+            lambda: _build_predictions_payload(status),
+            {'predictions': [], 'local_date': today.isoformat(),
+             'refresh': None, 'refresh_in_progress': True}, ttl=120)
     def _fallback():
-        rows=_predictions_saved_sync(status)
-        return {'predictions':rows,'local_date':today.isoformat(),
-                'refresh':latest_refresh(today) if status=='TODAY' else None,
-                'refresh_in_progress':refresh_lock.locked()}
+        rows = _predictions_saved_sync(status)
+        return {'predictions': rows, 'local_date': today.isoformat(),
+                'refresh': None,
+                'refresh_in_progress': refresh_lock.locked()}
     return await tab_response('predictions',
-        {'day':today.isoformat(),'status':status or ''},60,
+        {'day': today.isoformat(), 'status': status or ''}, 60,
         lambda: _predictions_producer(status),
-        lambda: asyncio.to_thread(_fallback),
-        validate=lambda d:isinstance(d,dict) and isinstance(d.get('predictions'),list)
-            and 'refresh' in d
-            and (bool(d['predictions']) or status!='TODAY' or not _saved_count(
-                'SELECT COUNT(*) FROM predictions WHERE date(kickoff)=date(?)',
-                (today.isoformat(),))))
+        lambda: asyncio.to_thread(_fallback))
+
 
 def decorate_selection_value(p):
     """Adaugă calibrare + fair_odds/edge/mișcare fără cote inventate.
@@ -3165,7 +3231,7 @@ async def annotate_today_signals(items):
     items=list(items or [])
     pending=[p for p in items if utc(p.get('kickoff')) and utc(p['kickoff'])>now]
     try:
-        # 6.11.4: factorii din date salvate și pentru meciurile
+        # 6.11.5: factorii din date salvate și pentru meciurile
         # începute; vremea nouă doar pentru cele neîncepute.
         attach_cached_signals(items)
     except Exception:
@@ -3333,7 +3399,7 @@ def schedule_ticket_notifications():
 def _standings_rows_by_team():
     """Rânduri de clasament din cache (fără rețea).
 
-    6.11.4: cheia tabului conține versiunea aplicației, deci după un
+    6.11.5: cheia tabului conține versiunea aplicației, deci după un
     deploy cache-ul din DB al versiunii vechi nu mai e găsit și
     motivația apărea „fără date” deși tabul Clasament avea datele.
     Citim și payload-urile din memorie și cache-ul brut de clasamente.
@@ -3519,6 +3585,46 @@ def _factor_context(p, finished, index, standings, future_matches):
 
 
 
+_factor_res_mem = {'at': 0.0, 'value': None}
+
+
+def _factor_resources():
+    now_ts = datetime.now(timezone.utc).timestamp()
+    if _factor_res_mem['value'] is not None and \
+            now_ts - _factor_res_mem['at'] < 120:
+        return _factor_res_mem['value']
+    try:
+        finished = _all_finished_matches()
+        index = _finished_index(finished)
+    except Exception:
+        finished, index = [], {}
+    standings = _standings_rows_by_team()
+    future = []
+    try:
+        today = day_bounds()[0]
+        with db() as con:
+            future = [json.loads(r['payload']) for r in con.execute(
+                'SELECT payload FROM saved_matches WHERE local_date>=? '
+                'AND local_date<=? ORDER BY local_date',
+                (today.isoformat(),
+                 (today + timedelta(days=14)).isoformat()))]
+    except Exception:
+        future = []
+    ratings = {}
+    try:
+        for back in range(-1, 8):
+            snap = cache_read_stale(cache_key('clubelo-v1', {
+                'day': (datetime.now(timezone.utc).date()
+                        - timedelta(days=back)).isoformat()}))
+            if snap and snap.get('ratings'):
+                ratings = snap['ratings']; break
+    except Exception:
+        ratings = {}
+    value = (finished, index, standings, future, ratings)
+    _factor_res_mem.update(at=now_ts, value=value)
+    return value
+
+
 def attach_cached_signals(candidates):
     """ClubElo din cache-ul zilnic (fără apeluri noi la publicare).
 
@@ -3526,32 +3632,12 @@ def attach_cached_signals(candidates):
     nu inventăm diferențe. Highlightly intră doar dacă payload-ul
     candidatului conține deja accidentări/echipe de start.
     """
-    ratings = {}
-    try:
-        _finished_for_factors = _all_finished_matches()
-        _index_for_factors = _finished_index(_finished_for_factors)
-    except Exception:
-        _finished_for_factors, _index_for_factors = [], {}
-    _standings_for_factors = _standings_rows_by_team()
-    _future_for_factors = []
-    try:
-        _today = day_bounds()[0]
-        with db() as _con:
-            _future_for_factors = [json.loads(r['payload']) for r in _con.execute(
-                'SELECT payload FROM saved_matches WHERE local_date>=? '
-                'AND local_date<=? ORDER BY local_date',
-                (_today.isoformat(),
-                 (_today + timedelta(days=14)).isoformat()))]
-    except Exception:
-        _future_for_factors = []
-    try:
-        for back in range(0, 8):
-            snap = cache_read_stale(cache_key('clubelo-v1',
-                {'day': (datetime.now(timezone.utc).date()-timedelta(days=back)).isoformat()}))
-            if snap and snap.get('ratings'):
-                ratings = snap['ratings']; break
-    except Exception:
-        ratings = {}
+    # 6.11.5: resursele factorilor (istoric, clasament, program,
+    # ClubElo) se încarcă o dată și se refolosesc 2 minute; înainte
+    # fiecare atașare deschidea multe conexiuni DB noi.
+    (_finished_for_factors, _index_for_factors,
+     _standings_for_factors, _future_for_factors,
+     ratings) = _factor_resources()
     # 6.8.0: oboseală din analiza salvată + vreme din cache (fără apeluri
     # noi la publicare; vremea se calculează la deschidere/actualizare și
     # rămâne în cache pentru selecțiile următoare).
@@ -3599,7 +3685,7 @@ def attach_cached_signals(candidates):
                         p['weather_risk']=free_sources.weather_risk(p.get('selection'),p['weather'])
             except Exception:
                 pass
-        # 6.11.4: contextul gol/vechi se recalculează din datele
+        # 6.11.5: contextul gol/vechi se recalculează din datele
         # salvate; înainte, pronosticurile salvate erau decorate fără
         # context și toți factorii apăreau „fără date (neutru)”.
         if not _factor_context_has_data(p.get('factor_context')):
@@ -3985,12 +4071,14 @@ def ticket_views(con, rows):
     return tickets
 
 
-async def _daily_tickets_producer(offset:int=0, limit:int=30):
+def _daily_tickets_sync(offset=0, limit=30):
+    # 6.11.5: tot corpul sincron (DB, candidați, factori) rulează
+    # într-un thread; înainte bloca bucla de evenimente și toate
+    # taburile primeau timeout/502 în timpul construcției.
     # Opening the ticket/history also retries settlement (throttled), so a
     # sleeping free-tier service does not leave yesterday pending forever.
-    schedule_settlement()  # 6.9.0: evaluare în fundal, biletul răspunde imediat
     try:
-        await asyncio.to_thread(publish_daily_ticket)
+        publish_daily_ticket()
     except Exception:
         logger.exception('Daily ticket publication on view failed')
     offset=max(0,offset); limit=max(1,min(90,limit))
@@ -4021,23 +4109,26 @@ async def _daily_tickets_producer(offset:int=0, limit:int=30):
     preview=[p for p in alternatives if p['model_eligible']]
     alternatives=[p for p in alternatives if not p['model_eligible']] if preview else alternatives
     summary={k:sum(r['status']==k for r in rows+([current] if current else [])) for k in ('WON','LOST','PENDING')}
-    # 6.7.0: risc echipe de start pe biletul de azi + preview/alternative,
-    # doar în fereastra de 90 min; istoricul nu se atinge.
+    variants,variants_note=ticket_variants(current['selections'] if current else preview)
+    return {'local_date':today,'today':current,'alternatives':alternatives,'preview':preview,'ticket_max_matches':DAILY_TICKET_MAX,'ticket_min_probability':TICKET_MIN_PROBABILITY,'ticket_min_stress':TICKET_MIN_STRESS,'odds_notice':price_info['notice'],'variants':variants,'variants_note':variants_note,'min_odds':TICKET_MIN_ODDS,'history':rows[offset:offset+limit], 'total':len(rows),'offset':offset,'limit':limit,'summary':summary,'refresh_in_progress':refresh_lock.locked(),'refresh':latest_refresh()}
+
+async def _daily_tickets_producer(offset:int=0, limit:int=30):
+    schedule_settlement()
+    data = await asyncio.to_thread(_daily_tickets_sync, offset, limit)
+    current = data.get('today')
+    items = (current['selections'] if current else []) + \
+        data.get('preview', []) + data.get('alternatives', [])
     try:
         await asyncio.wait_for(free_sources.annotate_lineup_risk(
-            sys.modules[__name__],
-            (current['selections'] if current else []) + preview + alternatives),timeout=4)
+            sys.modules[__name__], items), timeout=4)
     except Exception:
         logger.warning('Lineup risk annotation failed; ticket unchanged.')
     try:
-        await asyncio.wait_for(annotate_today_signals(
-            (current['selections'] if current else []) + preview + alternatives),timeout=4)
+        await asyncio.wait_for(annotate_today_signals(items), timeout=4)
     except Exception:
         logger.warning('Today signals annotation timed out; ticket unchanged.')
-    variants,variants_note=ticket_variants(current['selections'] if current else preview)
     schedule_ticket_notifications()
-    return {'local_date':today,'today':current,'alternatives':alternatives,'preview':preview,'ticket_max_matches':DAILY_TICKET_MAX,'ticket_min_probability':TICKET_MIN_PROBABILITY,'ticket_min_stress':TICKET_MIN_STRESS,'odds_notice':price_info['notice'],'variants':variants,'variants_note':variants_note,'min_odds':TICKET_MIN_ODDS,'history':rows[offset:offset+limit], 'total':len(rows),'offset':offset,'limit':limit,'summary':summary,'refresh_in_progress':refresh_lock.locked(),'refresh':latest_refresh()}
-
+    return data
 
 
 def _tickets_shape_ok(payload):
@@ -4079,12 +4170,24 @@ def _tickets_fallback_sync(offset=0,limit=30):
 
 @app.get('/api/tickets')
 async def daily_tickets(offset:int=0, limit:int=30):
-    today=day_bounds()[0]
-    return await tab_response('tickets',
-        {'day':today.isoformat(),'offset':offset,'limit':limit},60,
-        lambda: _daily_tickets_producer(offset,limit),
-        lambda: asyncio.to_thread(_tickets_fallback_sync,offset,limit),
-        validate=_tickets_shape_ok)
+    today = day_bounds()[0]
+    offset = max(0, offset); limit = max(1, min(90, limit))
+    # 6.11.5: biletul salvat se servește instant din payload
+    # precalculat; reconstrucția rulează în fundal.
+    return await precomputed_response(
+        f'tickets:{today.isoformat()}:{offset}:{limit}',
+        lambda: _build_tickets_payload(offset, limit),
+        {'local_date': today.isoformat(), 'today': None,
+         'alternatives': [], 'preview': [], 'history': [], 'total': 0,
+         'offset': offset, 'limit': limit,
+         'summary': {'WON': 0, 'LOST': 0, 'PENDING': 0},
+         'ticket_max_matches': DAILY_TICKET_MAX,
+         'ticket_min_probability': TICKET_MIN_PROBABILITY,
+         'ticket_min_stress': TICKET_MIN_STRESS,
+         'min_odds': TICKET_MIN_ODDS, 'variants': [],
+         'variants_note': '', 'odds_notice': '',
+         'refresh_in_progress': True, 'refresh': None}, ttl=120)
+
 
 def prediction_won(market, selection, hg, ag):
     actual = "1" if hg > ag else ("X" if hg == ag else "2")
@@ -4360,6 +4463,7 @@ async def settle(x_admin_token: Optional[str]=Header(default=None)):
     return await settle_pending()
 
 async def automatic_settlement():
+    await asyncio.sleep(45)  # 6.11.5: citirile/precalcularea întâi
     while True:
         try:
             result = await asyncio.wait_for(settle_pending(),timeout=90)
@@ -4410,6 +4514,7 @@ def log_refresh_failure(exc):
 
 
 async def automatic_daily_refresh():
+    await asyncio.sleep(25)  # 6.11.5: prima deschidere nu concurează cu refresh-ul
     while True:
         try:
             if not refresh_lock.locked():
@@ -4948,7 +5053,8 @@ def _fdco_finished_matches():
     salvate (6.10.5). Fără rețea pe calea citirii: dacă lipsesc,
     descărcarea pornește în fundal și apar la următoarea precalculare."""
     now_ts = datetime.now(timezone.utc).timestamp()
-    if _fdco_mem['rows'] and now_ts - _fdco_mem['at'] < 600:
+    if _fdco_mem['rows'] is not None and now_ts - _fdco_mem['at'] < \
+            (600 if _fdco_mem['rows'] else 60):
         return _fdco_mem['rows']
     out = []
     try:
@@ -4971,8 +5077,9 @@ def _fdco_finished_matches():
             'competition': {'name': r.get('competition')},
             'score': {'fullTime': {'home': r['home_goals'],
                                    'away': r['away_goals']}}})
-    if out:
-        _fdco_mem.update(at=now_ts, rows=out)
+    # 6.11.5: cache și pentru gol (60s prin at+rows=[] verificat
+    # mai jos), altfel fiecare apel recitea DB-ul.
+    _fdco_mem.update(at=now_ts, rows=out)
     return out
 
 
@@ -5594,7 +5701,7 @@ def _saved_analysis_payload(m, finished=None, index=None):
         pass
     # ClubElo doar din cache (fără rețea în fallback).
     try:
-        for back in range(0, 8):
+        for back in range(-1, 8):
             day = datetime.now(timezone.utc).date() - timedelta(days=back)
             snap = cache_read_stale(cache_key('clubelo-v1',
                                               {'day': day.isoformat()}))

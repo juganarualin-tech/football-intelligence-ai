@@ -1,4 +1,4 @@
-"""Teste 6.11.4: marcaje mari ✓ verde / ✕ roșu la selecții.
+"""Teste 6.11.5: marcaje mari ✓ verde / ✕ roșu la selecții.
 
 La cererea utilizatorului (poză cu X roșu mare și ✓ verde mare),
 selecțiile Corect arată un ✓ verde mare, cele Greșit un ✕ roșu mare,
@@ -11,11 +11,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 os.environ.pop('DATABASE_URL', None)
 import app
 
-assert app.APP_VERSION == '6.11.4'
+assert app.APP_VERSION == '6.11.5'
 root = os.path.join(os.path.dirname(__file__), '..')
 html = open(os.path.join(root, 'static/index.html'), encoding='utf-8').read()
 sw = open(os.path.join(root, 'static/sw.js'), encoding='utf-8').read()
-assert 'AI 6.11.4' in html and 'football-offline-v6114' in sw
+assert 'AI 6.11.5' in html and 'football-offline-v6115' in sw
 # CSS: marcaj mare, culori clare, mobil fără depășire
 assert '.result-mark{' in html and 'width:36px' in html
 assert '.result-mark.won{color:#35e065' in html
@@ -89,4 +89,4 @@ assert 'class="result-mark won"' in d['optionWon'] and 'Corect · 3-3' in d['opt
 assert 'class="result-mark lost"' in d['optionLost'] and 'Greșit · 1-0' in d['optionLost']
 assert 'result-mark' not in d['optionPending'] and 'În așteptare' in d['optionPending']
 print('PASS marcaje: ✓ verde mare Corect, ✕ roșu mare Greșit, fără marcaj în așteptare')
-print('TOATE TESTELE 6.11.4 AU TRECUT')
+print('TOATE TESTELE 6.11.5 AU TRECUT')
