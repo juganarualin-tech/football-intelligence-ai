@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.11.3"
+APP_VERSION = "6.11.4"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -1941,7 +1941,16 @@ def _euro_predictions_sync(day: Optional[date]=None):
     selected=day or day_bounds()[0]
     last=latest_refresh(selected)
     detail=(last or {}).get('details',{}).get('euro',{})
-    return {"day":selected.isoformat(),"predictions":euro_model.rows(sys.modules[__name__],selected),"model_version":euro_model.VERSION,"running":refresh_lock.locked(),"diagnostics":detail}
+    rows=euro_model.rows(sys.modules[__name__],selected)
+    variants=[]
+    for row in rows:
+        for v in row.get('variants') or []:
+            for k in ('match_id','kickoff','home_team','away_team','competition'):
+                v.setdefault(k,row.get(k))
+            variants.append(v)
+    if variants:
+        attach_cached_signals(variants)
+    return {"day":selected.isoformat(),"predictions":rows,"model_version":euro_model.VERSION,"running":refresh_lock.locked(),"diagnostics":detail}
 
 
 def _saved_count(sql,params=()):
@@ -2945,8 +2954,11 @@ def _predictions_saved_sync(status: Optional[str]=None):
         if row["status"]=="PENDING":
             if status != "TODAY" and row["model_version"]==MODEL_VERSION and counts[row["match_id"]]>=MAX_PICKS: continue
             counts[row["match_id"]]+=1
-        item=dict(row); calibration.decorate(item); result.append(item)
-    return result
+        result.append(dict(row))
+    # 6.11.4: factorii se calculează din datele salvate pentru toate
+    # pronosticurile afișate, inclusiv meciurile începute (contextul
+    # folosește strict rezultate dinainte de start).
+    return attach_cached_signals(result)
 
 async def _predictions_producer(status: Optional[str]=None):
     today=day_bounds()[0]
@@ -3150,18 +3162,19 @@ async def annotate_today_signals(items):
     noi. Revizuirea biletului rămâne regula 6.6.0.
     """
     now=datetime.now(timezone.utc)
-    pending=[p for p in items or [] if utc(p.get('kickoff')) and utc(p['kickoff'])>now]
-    if not pending:
-        return items
+    items=list(items or [])
+    pending=[p for p in items if utc(p.get('kickoff')) and utc(p['kickoff'])>now]
     try:
-        attach_cached_signals(pending)  # oboseală + vreme din cache, fără apeluri
+        # 6.11.4: factorii din date salvate și pentru meciurile
+        # începute; vremea nouă doar pentru cele neîncepute.
+        attach_cached_signals(items)
     except Exception:
         logger.warning('Fatigue signal attach failed; selections unchanged.')
     try:
         await free_sources.annotate_weather(sys.modules[__name__],pending,VENUE_COORDS)
     except Exception:
         logger.warning('Weather annotation failed; selections unchanged.')
-    for p in pending:
+    for p in items:
         decorate_selection_value(p) if 'probability' in p else calibration.decorate(p)
     return items
 
@@ -3318,13 +3331,16 @@ def schedule_ticket_notifications():
 
 
 def _standings_rows_by_team():
-    """Rânduri de clasament din cache-ul tabului Clasament (fără rețea)."""
+    """Rânduri de clasament din cache (fără rețea).
+
+    6.11.4: cheia tabului conține versiunea aplicației, deci după un
+    deploy cache-ul din DB al versiunii vechi nu mai e găsit și
+    motivația apărea „fără date” deși tabul Clasament avea datele.
+    Citim și payload-urile din memorie și cache-ul brut de clasamente.
+    """
     rows = {}
-    try:
-        today = day_bounds()[0]
-        wrapper = cache_read_stale(_tab_key('standings', {'day': today.isoformat()}))
-        payload = (wrapper or {}).get('payload') or {}
-        for comp in payload.get('competitions') or []:
+    def absorb(payload):
+        for comp in (payload or {}).get('competitions') or []:
             for table in comp.get('tables') or []:
                 table_rows = table.get('rows') or []
                 for row in table_rows:
@@ -3333,9 +3349,75 @@ def _standings_rows_by_team():
                     if key:
                         rows[key] = {**row, 'table_size': len(table_rows),
                                      'competition': comp.get('name')}
+    try:
+        today = day_bounds()[0]
+        for back in range(0, 3):
+            day = (today - timedelta(days=back)).isoformat()
+            wrapper = cache_read_stale(_tab_key('standings', {'day': day}))
+            absorb((wrapper or {}).get('payload') or {})
+            if rows:
+                break
+        if not rows:
+            for _fetched, payload in list(_tab_mem.values()):
+                if isinstance(payload, dict) and payload.get('competitions'):
+                    absorb(payload)
+        if not rows:
+            for _key, cached in list(standings_cache.items()):
+                data = cached[1] if isinstance(cached, tuple) and len(cached) > 1 else None
+                for standing in (data or {}).get('standings', []):
+                    if standing.get('type') != 'TOTAL':
+                        continue
+                    table = standing.get('table') or []
+                    for entry in table:
+                        team = entry.get('team') or {}
+                        name = team.get('name') or team.get('shortName')
+                        key = free_sources.team_key(sys.modules[__name__], name)
+                        if key:
+                            rows[key] = {
+                                **{k: entry.get(k) for k in (
+                                    'position', 'playedGames', 'points')},
+                                'team': name, 'table_size': len(table)}
     except Exception:
-        return {}
+        return rows
     return rows
+
+
+def _factor_context_has_data(ctx):
+    if not isinstance(ctx, dict) or not ctx:
+        return False
+    if any(isinstance(x, (int, float)) and x > 0
+           for x in (ctx.get('sample') or [])):
+        return True
+    return bool(ctx.get('h2h') or ctx.get('motivation')
+                or ctx.get('schedule') or ctx.get('referee'))
+
+
+def _fatigue_from_finished(p, finished, index):
+    """Oboseală din rezultate salvate: repaus + meciuri în 7 zile,
+    strict înainte de start (fără scurgere de rezultate ulterioare)."""
+    cutoff = utc(p.get('kickoff'))
+    if not cutoff:
+        return None
+    out = {}
+    for side, name in (('home', p.get('home_team')),
+                       ('away', p.get('away_team'))):
+        games = _saved_team_games(finished, name, cutoff, 10, index)
+        if not games:
+            continue
+        last = utc(games[0].get('date'))
+        if not last:
+            continue
+        out[side] = {
+            'team': name,
+            'rest_days': round((cutoff - last).total_seconds() / 86400, 1),
+            'games_7d': sum(1 for g in games
+                            if utc(g.get('date'))
+                            and cutoff - timedelta(days=7) <= utc(g['date']) < cutoff),
+            'games_14d': sum(1 for g in games
+                             if utc(g.get('date'))
+                             and cutoff - timedelta(days=14) <= utc(g['date']) < cutoff),
+        }
+    return out or None
 
 
 def _motivation_score(row):
@@ -3456,15 +3538,15 @@ def attach_cached_signals(candidates):
         _today = day_bounds()[0]
         with db() as _con:
             _future_for_factors = [json.loads(r['payload']) for r in _con.execute(
-                'SELECT payload FROM saved_matches WHERE local_date>? '
+                'SELECT payload FROM saved_matches WHERE local_date>=? '
                 'AND local_date<=? ORDER BY local_date',
                 (_today.isoformat(),
                  (_today + timedelta(days=14)).isoformat()))]
     except Exception:
         _future_for_factors = []
     try:
-        for back in range(0, 3):
-            snap = cache_read(cache_key('clubelo-v1',
+        for back in range(0, 8):
+            snap = cache_read_stale(cache_key('clubelo-v1',
                 {'day': (datetime.now(timezone.utc).date()-timedelta(days=back)).isoformat()}))
             if snap and snap.get('ratings'):
                 ratings = snap['ratings']; break
@@ -3494,10 +3576,17 @@ def attach_cached_signals(candidates):
                                     for side,t in zip(('home','away'),teams)}
     except Exception:
         fatigue_by_match={}
+    _context_cache = {}
     for p in candidates:
-        if p.get('fatigue') is None and fatigue_by_match.get(p.get('match_id')):
+        if not p.get('fatigue') and fatigue_by_match.get(p.get('match_id')):
             p['fatigue']=fatigue_by_match[p['match_id']]
-        if p.get('weather') is None:
+        if not p.get('fatigue'):
+            try:
+                p['fatigue'] = _fatigue_from_finished(
+                    p, _finished_for_factors, _index_for_factors)
+            except Exception:
+                pass
+        if not p.get('weather'):
             try:
                 kickoff=utc(p.get('kickoff'))
                 if kickoff:
@@ -3510,13 +3599,20 @@ def attach_cached_signals(candidates):
                         p['weather_risk']=free_sources.weather_risk(p.get('selection'),p['weather'])
             except Exception:
                 pass
-        if p.get('factor_context') is None:
-            try:
-                p['factor_context'] = _factor_context(
-                    p, _finished_for_factors, _index_for_factors,
-                    _standings_for_factors, _future_for_factors)
-            except Exception:
-                p['factor_context'] = {}
+        # 6.11.4: contextul gol/vechi se recalculează din datele
+        # salvate; înainte, pronosticurile salvate erau decorate fără
+        # context și toți factorii apăreau „fără date (neutru)”.
+        if not _factor_context_has_data(p.get('factor_context')):
+            cache_id = (str(p.get('match_id')), p.get('home_team'),
+                        p.get('away_team'), str(p.get('kickoff')))
+            if cache_id not in _context_cache:
+                try:
+                    _context_cache[cache_id] = _factor_context(
+                        p, _finished_for_factors, _index_for_factors,
+                        _standings_for_factors, _future_for_factors)
+                except Exception:
+                    _context_cache[cache_id] = {}
+            p['factor_context'] = _context_cache[cache_id]
         if ratings and p.get('clubelo_difference') is None:
             h = ratings.get(free_sources.team_key(sys.modules[__name__], p.get('home_team')))
             v = ratings.get(free_sources.team_key(sys.modules[__name__], p.get('away_team')))
@@ -3866,6 +3962,7 @@ def ticket_views(con, rows):
             actual=results.get(p['id'])
             p['status']=actual['status'] if actual and actual['status'] in ('WON','LOST','PENDING') else 'PENDING'
             p['actual_result']=actual['actual_result'] if actual else None
+        attach_cached_signals(t['selections'])
         for p in t['selections']: decorate_selection_value(p)
         statuses=[p['status'] for p in t['selections']]
         t['status']='LOST' if 'LOST' in statuses else 'WON' if statuses and all(x=='WON' for x in statuses) else 'PENDING'
@@ -4113,6 +4210,7 @@ def _history_saved_payload(selected,start,end,sources,notices):
             AND julianday(source_updated)<julianday(kickoff)
             AND julianday(created_at)<julianday(kickoff)
             ORDER BY kickoff,match_id,probability DESC""", (start.isoformat(),end.isoformat()))]
+    attach_cached_signals(predictions)
     grouped=defaultdict(list)
     for p in predictions:
         p['market_ro']=_market_ro(p.get('market'),p.get('selection'))
@@ -5845,6 +5943,17 @@ def _saved_archive_sync(offset:int=0, limit:int=100, status:Optional[str]=None, 
             variant['market_ro'] = _market_ro(variant.get('market'),
                                               variant.get('selection'))
         predictions.append(item)
+    _attach_items=[]
+    for item in predictions:
+        if item.get('variants'):
+            for v in item['variants']:
+                for k in ('match_id','kickoff','home_team','away_team','competition'):
+                    v.setdefault(k,item.get(k))
+                _attach_items.append(v)
+        elif item.get('probability') is not None:
+            _attach_items.append(item)
+    if _attach_items:
+        attach_cached_signals(_attach_items)
     return {'total':count,'offset':offset,'limit':limit,'predictions':predictions}
 
 

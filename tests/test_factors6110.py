@@ -92,13 +92,13 @@ print('PASS total plafonat ±3 pp')
 # Frontend: detalii pliabile cu săgeată, factori în interior.
 root = os.path.join(os.path.dirname(__file__), '..')
 home = open(os.path.join(root, 'static/index.html'), encoding='utf-8').read()
-assert '6.11.3' in home and 'AI 6.11.3' in home
+assert '6.11.4' in home and 'AI 6.11.4' in home
 assert 'selDetails' in home and 'sel-details' in home
 assert 'aria-label="Arată sau ascunde detaliile selecției"' in home
 assert 'factorsHtml' in home and 'Factori luați în calcul' in home
 assert '<details class="sel-details">' in home
 sw = open(os.path.join(root, 'static/sw.js'), encoding='utf-8').read()
-assert 'football-offline-v6113' in sw
+assert 'football-offline-v6114' in sw
 print('PASS frontend detalii pliabile + factori')
 # Responsive: încadrare mobil/desktop fără depășire orizontală.
 for needle in ('overflow-x:hidden', 'max-width:100%',
@@ -108,4 +108,4 @@ for needle in ('overflow-x:hidden', 'max-width:100%',
                'overflow-wrap:anywhere'):
     assert needle in home, needle
 print('PASS responsive mobil/desktop (CSS, lățimi 360/640/900+)')
-print('TOATE TESTELE 6.11.3 AU TRECUT')
+print('TOATE TESTELE 6.11.4 AU TRECUT')

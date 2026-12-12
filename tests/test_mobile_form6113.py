@@ -1,4 +1,4 @@
-"""Teste 6.11.3: text încadrat pe mobil + formă ultimele 5 meciuri.
+"""Teste 6.11.4: text încadrat pe mobil + formă ultimele 5 meciuri.
 
 Din poza utilizatorului: în Analiză avansată textul era tăiat la
 dreapta (titlu meci, tabel Probabilități salvate, surse) și forma
@@ -14,11 +14,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 os.environ.pop('DATABASE_URL', None)
 import app
 
-assert app.APP_VERSION == '6.11.3'
+assert app.APP_VERSION == '6.11.4'
 root = os.path.join(os.path.dirname(__file__), '..')
 html = open(os.path.join(root, 'static/index.html'), encoding='utf-8').read()
 sw = open(os.path.join(root, 'static/sw.js'), encoding='utf-8').read()
-assert 'AI 6.11.3' in html and 'football-offline-v6113' in sw
+assert 'AI 6.11.4' in html and 'football-offline-v6114' in sw
 
 # --- CSS anti-tăiere ---
 for needle in ('grid-template-columns:minmax(0,1fr)',
@@ -108,4 +108,4 @@ assert d['form'].count('class="context-game"') == 5, d['form']
 assert '5 meciuri' in d['form'] and '10 meciuri' not in d['form'], d['form']
 assert 'eșantion: SC Heerenveen 5 meciuri' in d['compare'], d['compare']
 print('PASS frontend: payload vechi de 10 afișat pe ultimele 5')
-print('TOATE TESTELE 6.11.3 AU TRECUT')
+print('TOATE TESTELE 6.11.4 AU TRECUT')

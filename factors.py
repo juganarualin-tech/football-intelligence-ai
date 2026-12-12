@@ -326,12 +326,12 @@ def compute_factors(p):
 
     # 12. Alte riscuri: eșantion mic / scenarii adverse / surse lipsă.
     sample = ctx.get('sample') or []
-    small = [s for s in sample if isinstance(s, (int, float)) and s < 8]
+    small = [s for s in sample if isinstance(s, (int, float)) and 0 < s < 8]
     if small:
         factors.append(_factor(
             'alte_riscuri', -0.004, 'Istoric disponibil',
             f'eșantion mic de rezultate ({min(small)} meciuri) — prudență'))
-    elif sample:
+    elif sample and any(isinstance(s, (int, float)) and s >= 8 for s in sample):
         factors.append(_factor(
             'alte_riscuri', 0.0, 'Istoric disponibil',
             'eșantion suficient, fără risc suplimentar identificat'))

@@ -204,8 +204,8 @@ assert ctx['status'] == 'published' and len(ctx['lineups']) == 2, ctx
 print('PASS echipe citite și din detaliul meciului')
 
 import app
-assert app.APP_VERSION == '6.11.3'
+assert app.APP_VERSION == '6.11.4'
 home = open(os.path.join(os.path.dirname(__file__), '..', 'static', 'index.html'),
             encoding='utf-8').read()
-assert '6.11.3' in home and 'AI 6.11.3' in home
-print('TOATE TESTELE 6.11.3 AU TRECUT')
+assert '6.11.4' in home and 'AI 6.11.4' in home
+print('TOATE TESTELE 6.11.4 AU TRECUT')

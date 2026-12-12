@@ -18,7 +18,7 @@ for var in ('FOOTBALL_DATA_TOKEN', 'API_FOOTBALL_KEY', 'PITCHAPI_KEY',
 import app
 import free_sources as fs
 
-assert app.APP_VERSION == '6.11.3'
+assert app.APP_VERSION == '6.11.4'
 app.init_db()
 app.TAB_WAIT_SECONDS = 0.3
 today = app.day_bounds()[0]
@@ -203,13 +203,13 @@ with TestClient(app.app) as client:
     print('PASS performanță pe perioade din payload precalculat')
 
     home = client.get('/').text
-    assert '6.11.3' in home and 'payloadEmpty' in home
+    assert '6.11.4' in home and 'payloadEmpty' in home
     assert 'status_label' in home
     assert 'Nicio întâlnire directă găsită' in home
     assert 'eșantion:' in home
     sw = client.get('/sw.js').text
-    assert 'football-offline-v6113' in sw
-    print('PASS frontend 6.11.3')
+    assert 'football-offline-v6114' in sw
+    print('PASS frontend 6.11.4')
 
 # fdco: rezultatele se rețin la calcul și se citesc din cache.
 rows = [{'Date': '12/12/2026', 'HomeTeam': 'Barcelona',
@@ -221,4 +221,4 @@ assert compact == [{'date': '2026-12-12', 'home': 'Barcelona',
 assert fs.fdco_results(app), 'rezultate fdco din cache'
 print('PASS rezultate football-data.co.uk reținute în cache')
 
-print('TOATE TESTELE 6.11.3 AU TRECUT')
+print('TOATE TESTELE 6.11.4 AU TRECUT')
