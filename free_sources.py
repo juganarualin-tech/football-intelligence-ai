@@ -758,6 +758,12 @@ async def _fdco_compute(a, seasons):
                      'Nu dovedește performanța viitoare.')}, bool(all_rows)
 
 
+def _fdco_valid(payload):
+    return (isinstance(payload,dict)
+            and isinstance(payload.get('total'),dict)
+            and (payload['total'].get('matches') or 0) > 0
+            and bool(payload.get('leagues')))
+
 async def fdco_backtest(a):
     """Calibrare istorică, cache săptămânal, stale-while-revalidate (6.8.0).
 
@@ -766,19 +772,19 @@ async def fdco_backtest(a):
     Prima calculare (fără nimic în cache) descarcă CSV-urile în paralel.
     """
     seasons = fdco_seasons()
-    key = a.cache_key('fdco-backtest-v2', {'seasons': ','.join(seasons)})
+    key = a.cache_key('fdco-backtest-v3', {'seasons': ','.join(seasons)})
     cached = a.cache_read(key)
-    if cached is not None:
+    if _fdco_valid(cached):
         return cached
     stale = a.cache_read_stale(key) if hasattr(a, 'cache_read_stale') else None
-    if stale is not None:
+    if _fdco_valid(stale):
         if key not in _fdco_refreshing:
             _fdco_refreshing.add(key)
 
             async def refresh():
                 try:
                     result, ok = await _fdco_compute(a, seasons)
-                    a.cache_write(key, result, 7 * 86400 if ok else 3600)
+                    a.cache_write(key, result, 7 * 86400) if ok and _fdco_valid(result) else None
                 except Exception:
                     pass
                 finally:
@@ -798,7 +804,7 @@ async def fdco_backtest(a):
         async def compute():
             try:
                 result, ok = await _fdco_compute(a, seasons)
-                a.cache_write(key, result, 7 * 86400 if ok else 3600)
+                a.cache_write(key, result, 7 * 86400) if ok and _fdco_valid(result) else None
             except Exception:
                 pass
             finally:
@@ -862,20 +868,36 @@ async def team_profile(a, name):
     clean = ' '.join(str(name or '').split())[:80]
     if not clean:
         return None
-    key = a.cache_key('thesportsdb-profile-v1', {'team': team_key(a, clean)})
+    key = a.cache_key('thesportsdb-profile-v2', {'team': team_key(a, clean)})
     cached = a.cache_read(key)
     if cached is not None:
         return cached.get('profile')
     if not _budget_take(a, 'thesportsdb', THESPORTSDB_DAILY_LIMIT):
         return None
+    # 6.10.1: eroarea de rețea NU se cache-uiește negativ (otrăvea siglele
+    # 7 zile); încercăm și variantele fără sufix FC/CF/SC.
+    variants = [clean]
+    stripped = re.sub(r'^(FC|CF|SC|AC)\s+', '', clean, flags=re.I)
+    stripped = re.sub(r'\s+(FC|CF|SC|AFC)$', '', stripped, flags=re.I)
+    if stripped and stripped != clean:
+        variants.append(stripped)
     profile = None
-    try:
-        data = await _http_json(
-            f'{THESPORTSDB_BASE}/{thesportsdb_key(a)}/searchteams.php', {'t': clean})
+    responded = False
+    for variant in variants:
+        try:
+            data = await _http_json(
+                f'{THESPORTSDB_BASE}/{thesportsdb_key(a)}/searchteams.php',
+                {'t': variant})
+        except Exception:
+            continue
+        responded = True
         profile = parse_team_profile(a, data, clean)
-    except Exception:
-        profile = None
-    a.cache_write(key, {'profile': profile}, 30 * 86400 if profile else 7 * 86400)
+        if profile:
+            break
+    if profile:
+        a.cache_write(key, {'profile': profile}, 30 * 86400)
+    elif responded:
+        a.cache_write(key, {'profile': None}, 86400)
     return profile
 
 

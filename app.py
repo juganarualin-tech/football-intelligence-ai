@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.10.0"
+APP_VERSION = "6.10.1"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -305,7 +305,7 @@ def _tab_expire_all():
     for key, (fetched, payload) in list(_tab_mem.items()):
         _tab_mem[key] = (fetched - timedelta(days=3650), payload)
 
-async def _tab_run(key, producer):
+async def _tab_run(key, producer, validate=None):
     try:
         # Un singur job greu odată; refresh-ul are prioritate.
         while refresh_lock.locked():
@@ -316,6 +316,10 @@ async def _tab_run(key, producer):
                                              timeout=TAB_PRODUCER_TIMEOUT)
         finally:
             heavy_semaphore.release()
+        if validate is not None and not validate(payload):
+            # 6.10.1: un placeholder/răspuns incomplet nu devine niciodată
+            # cache „bun” și nu înlocuiește datele reale anterioare.
+            raise ValueError('incomplete tab payload')
         fetched = datetime.now(timezone.utc)
         _tab_mem[key] = (fetched, payload)
         _tab_errors.pop(key, None)
@@ -335,7 +339,7 @@ async def _tab_run(key, producer):
     finally:
         _tab_jobs.pop(key, None)
 
-def _schedule_tab_refresh(key, producer):
+def _schedule_tab_refresh(key, producer, validate=None):
     job = _tab_jobs.get(key)
     if job and not job.done():
         return job
@@ -343,13 +347,13 @@ def _schedule_tab_refresh(key, producer):
     failed = _tab_errors.get(key)
     if failed and (datetime.now(timezone.utc) - failed[0]).total_seconds() < 60:
         return None
-    job = asyncio.create_task(_tab_run(key, producer))
+    job = asyncio.create_task(_tab_run(key, producer, validate))
     _tab_jobs[key] = job
     background_tasks.add(job)
     job.add_done_callback(background_tasks.discard)
     return job
 
-async def tab_response(name, params, ttl, producer, fallback):
+async def tab_response(name, params, ttl, producer, fallback, validate=None):
     """Stale-while-revalidate pentru taburi (6.10.0).
 
     - cache proaspăt: răspuns instant;
@@ -361,14 +365,19 @@ async def tab_response(name, params, ttl, producer, fallback):
     """
     key = _tab_key(name, params)
     entry = await _tab_load(key)
+    if entry and validate is not None and not validate(entry[1]):
+        # Cache vechi/incomplet (ex. placeholder fără summary): îl ignorăm,
+        # nu îl servim ca adevăr și nu îl lăsăm să acopere datele salvate.
+        _tab_mem.pop(key, None)
+        entry = None
     now = datetime.now(timezone.utc)
     if entry:
         fetched, payload = entry
         fresh = (now - fetched).total_seconds() < ttl
-        job = None if fresh else _schedule_tab_refresh(key, producer)
+        job = None if fresh else _schedule_tab_refresh(key, producer, validate)
         return _tab_decorate(payload, fetched.isoformat(), fresh,
                              bool(job and not job.done()))
-    job = _schedule_tab_refresh(key, producer)
+    job = _schedule_tab_refresh(key, producer, validate)
     if job:
         try:
             await asyncio.wait_for(asyncio.shield(job),
@@ -376,13 +385,15 @@ async def tab_response(name, params, ttl, producer, fallback):
         except (asyncio.TimeoutError, TimeoutError):
             pass
         entry = _tab_mem.get(key)
+        if entry and validate is not None and not validate(entry[1]):
+            entry = None
         if entry:
             return _tab_decorate(entry[1], entry[0].isoformat(), True,
                                  False)
     try:
         data = fallback() if callable(fallback) else fallback
         if asyncio.iscoroutine(data):
-            data = await asyncio.wait_for(data, timeout=TAB_WAIT_SECONDS)
+            data = await asyncio.wait_for(data, timeout=max(TAB_WAIT_SECONDS, 8))  # fallback DB salvat: termen propriu, nu placeholder gol
     except HTTPException:
         raise
     except Exception:
@@ -1175,12 +1186,37 @@ def _euro_predictions_sync(day: Optional[date]=None):
     return {"day":selected.isoformat(),"predictions":euro_model.rows(sys.modules[__name__],selected),"model_version":euro_model.VERSION,"running":refresh_lock.locked(),"diagnostics":detail}
 
 
+def _saved_count(sql,params=()):
+    try:
+        with db() as con:
+            return con.execute(sql,params).fetchone()[0]
+    except Exception:
+        return 0
+
+def _saved_today_pick_matches():
+    today,start,end=day_bounds()
+    picks=todays_standings_picks(start,end) if 'todays_standings_picks' in globals() else {}
+    out=[dict(v) for v in picks.values()]
+    try:
+        for p in euro_context.picks(sys.modules[__name__],today).values():
+            item={k:p[k] for k in ('home_team','away_team','kickoff','competition')}
+            if item not in [{k:x.get(k) for k in item} for x in out]:
+                out.append(item)
+    except Exception:
+        pass
+    return out
+
 @app.get("/api/euro/predictions")
 async def euro_predictions(day: Optional[date]=None):
     selected=day or day_bounds()[0]
     return await tab_response('euro',{'day':selected.isoformat()},60,
         lambda: asyncio.to_thread(_euro_predictions_sync,day),
-        {'day':selected.isoformat(),'predictions':[],'running':refresh_lock.locked()})
+        lambda: asyncio.to_thread(_euro_predictions_sync,day),
+        validate=lambda d:isinstance(d,dict) and isinstance(d.get('predictions'),list)
+            and 'model_version' in d
+            and (bool(d['predictions']) or not _saved_count(
+                'SELECT COUNT(*) FROM euro_predictions WHERE local_date=?',
+                (selected.isoformat(),))))
 
 async def _matches_producer(date_from: Optional[str]=None, date_to: Optional[str]=None):
     today, start, end = day_bounds()
@@ -1431,9 +1467,19 @@ async def _daily_news_producer():
 @app.get("/api/news/today")
 async def daily_news():
     today=day_bounds()[0]
+    def _news_fallback():
+        _,start,end=day_bounds()
+        teams=todays_news_teams(start,end)
+        return {'local_date':today.isoformat(),
+                'teams':[{'team':n,'matches':f,'items':[],'error':True}
+                         for n,f in teams.items()],
+                'source':'Google News RSS',
+                'updated_at':datetime.now(timezone.utc).isoformat()}
     return await tab_response('news-today',{'day':today.isoformat()},900,
-        _daily_news_producer,
-        {'local_date':today.isoformat(),'teams':[],'source':'Google News RSS'})
+        _daily_news_producer, lambda: asyncio.to_thread(_news_fallback),
+        validate=lambda d:isinstance(d,dict) and isinstance(d.get('teams'),list)
+            and 'updated_at' in d
+            and (bool(d['teams']) or not _saved_today_pick_matches()))
 
 def todays_standings_picks(start, end):
     # Aceleași criterii ca pentru știrile zilei; și pronosticurile deja evaluate.
@@ -1860,7 +1906,7 @@ def manual_refresh_status():
                 'retry_after':0,'job_id':None,'started_at':None,'finished_at':last['updated_at']}
     return _refresh_state_payload()
 
-async def _predictions_producer(status: Optional[str]=None):
+def _predictions_saved_sync(status: Optional[str]=None):
     today, start, end = day_bounds()
     bounds = (start.isoformat(), end.isoformat(), MODEL_VERSION, MIN_PROBABILITY)
     with db() as con:
@@ -1886,6 +1932,11 @@ async def _predictions_producer(status: Optional[str]=None):
             if status != "TODAY" and row["model_version"]==MODEL_VERSION and counts[row["match_id"]]>=MAX_PICKS: continue
             counts[row["match_id"]]+=1
         item=dict(row); calibration.decorate(item); result.append(item)
+    return result
+
+async def _predictions_producer(status: Optional[str]=None):
+    today=day_bounds()[0]
+    result=await asyncio.to_thread(_predictions_saved_sync,status)
     if status in ("PENDING", "TODAY") and result:
         mids=list({p['match_id'] for p in result})
         snapshots={}
@@ -1923,10 +1974,20 @@ async def _predictions_producer(status: Optional[str]=None):
 @app.get("/api/predictions")
 async def predictions(status: Optional[str]=None):
     today=day_bounds()[0]
+    def _fallback():
+        rows=_predictions_saved_sync(status)
+        return {'predictions':rows,'local_date':today.isoformat(),
+                'refresh':latest_refresh(today) if status=='TODAY' else None,
+                'refresh_in_progress':refresh_lock.locked()}
     return await tab_response('predictions',
         {'day':today.isoformat(),'status':status or ''},60,
         lambda: _predictions_producer(status),
-        {'predictions':[],'local_date':today.isoformat(),'refresh_in_progress':refresh_lock.locked()})
+        lambda: asyncio.to_thread(_fallback),
+        validate=lambda d:isinstance(d,dict) and isinstance(d.get('predictions'),list)
+            and 'refresh' in d
+            and (bool(d['predictions']) or status!='TODAY' or not _saved_count(
+                'SELECT COUNT(*) FROM predictions WHERE date(kickoff)=date(?)',
+                (today.isoformat(),))))
 
 def decorate_selection_value(p):
     """Adaugă calibrare + fair_odds/edge/mișcare fără cote inventate.
@@ -2651,6 +2712,19 @@ def ticket_views(con, rows):
         t['calibrated_probability_product']=calibration.combined_probability(t['selections'])
         t['probability_product']=t['calibrated_probability_product']
         t['risk_note']='Probabilitate combinată calibrată; pierderile nu pot fi eliminate, chiar și la selecții aparent sigure.'
+        # 6.10.1: starea revizuirii e mereu explicită, nu doar revision=null.
+        if t.get('revision'):
+            t['revision_status']=('Revizuit o singură dată înainte de primul start: '
+                +(t['revision'].get('reason') or 'set mai sigur după calibrare.'))
+        elif t['local_date']==day_bounds()[0].isoformat():
+            started=any(not utc(x.get('kickoff')) or utc(x['kickoff'])<=datetime.now(timezone.utc)
+                        for x in t['selections'])
+            t['revision_status']=('Nerevizuit: meciurile din bilet au început, selecțiile rămân cele publicate.'
+                if started else
+                'Nerevizuit până acum: selecțiile actuale rămân cele mai bune după calibrare; '
+                'revizuirea unică ar avea loc doar pentru un set clar mai bun (+1,5 pp) înainte de primul start.')
+        else:
+            t['revision_status']='Nerevizuit: selecțiile publicate au rămas cele mai bune după calibrare.'
     return tickets
 
 
@@ -2709,15 +2783,51 @@ async def _daily_tickets_producer(offset:int=0, limit:int=30):
 
 
 
+def _tickets_shape_ok(payload):
+    if not (isinstance(payload,dict)
+            and isinstance(payload.get('summary'),dict)
+            and all(k in payload['summary'] for k in ('WON','LOST','PENDING'))
+            and isinstance(payload.get('history'),list)
+            and bool(payload.get('local_date'))):
+        return False
+    if payload.get('today') is None and _saved_count(
+            'SELECT COUNT(*) FROM daily_tickets WHERE local_date=?',
+            (payload['local_date'],)):
+        return False
+    return True
+
+def _tickets_fallback_sync(offset=0,limit=30):
+    # 6.10.1: fallback-ul citește biletul salvat din DB, în forma completă;
+    # biletul publicat se afișează mereu, chiar dacă producătorul e lent.
+    offset=max(0,offset); limit=max(1,min(90,limit))
+    day=day_bounds()[0]; today=day.isoformat()
+    with db() as con:
+        tickets=ticket_views(con,con.execute(
+            'SELECT * FROM daily_tickets WHERE local_date<=? ORDER BY local_date DESC',
+            (today,)).fetchall())
+    current=next((t for t in tickets if t['local_date']==today),None)
+    rows=[t for t in tickets if t['local_date']<today]
+    summary={k:sum(r['status']==k for r in rows+([current] if current else []))
+             for k in ('WON','LOST','PENDING')}
+    variants,variants_note=ticket_variants(current['selections'] if current else [])
+    return {'local_date':today,'today':current,'alternatives':[],'preview':[],
+            'ticket_max_matches':DAILY_TICKET_MAX,
+            'ticket_min_probability':TICKET_MIN_PROBABILITY,
+            'ticket_min_stress':TICKET_MIN_STRESS,
+            'odds_notice':'Se afișează biletul salvat; verificarea cotelor rulează în fundal.',
+            'variants':variants,'variants_note':variants_note,
+            'min_odds':TICKET_MIN_ODDS,'history':rows[offset:offset+limit],
+            'total':len(rows),'offset':offset,'limit':limit,'summary':summary,
+            'refresh_in_progress':refresh_lock.locked(),'refresh':latest_refresh()}
+
 @app.get('/api/tickets')
 async def daily_tickets(offset:int=0, limit:int=30):
     today=day_bounds()[0]
     return await tab_response('tickets',
         {'day':today.isoformat(),'offset':offset,'limit':limit},60,
         lambda: _daily_tickets_producer(offset,limit),
-        {'local_date':today.isoformat(),'today':None,'history':[],'total':0,
-         'offset':offset,'limit':limit,'variants':[],'preview':[],'alternatives':[],
-         'refresh_in_progress':refresh_lock.locked()})
+        lambda: asyncio.to_thread(_tickets_fallback_sync,offset,limit),
+        validate=_tickets_shape_ok)
 
 def prediction_won(market, selection, hg, ag):
     actual = "1" if hg > ag else ("X" if hg == ag else "2")
@@ -2789,7 +2899,11 @@ async def history_results(day: Optional[date]=None, saved_only: bool=False):
                                        ['Istoric salvat'],[])
     return await tab_response('history',
         {'day':selected.isoformat(),'saved_only':str(saved_only)},20,
-        lambda: _history_results_producer(day,saved_only),fallback)
+        lambda: _history_results_producer(day,saved_only),fallback,
+        validate=lambda d:isinstance(d,dict)
+            and isinstance(d.get('matches'),list)
+            and isinstance(d.get('summary'),dict)
+            and 'won' in d['summary'] and 'ticket' in d['summary'])
 
 def schedule_history_background(selected,start,end):
     key=selected.isoformat()
@@ -3217,7 +3331,11 @@ async def history_stats():
     today=day_bounds()[0]
     return await tab_response('history-stats',{'day':today.isoformat()},300,
         lambda: asyncio.to_thread(_history_stats_sync),
-        {'local_date':today.isoformat(),'periods':{}})
+        lambda: asyncio.to_thread(_history_stats_sync),
+        validate=lambda d:isinstance(d,dict)
+            and isinstance(d.get('periods'),dict)
+            and isinstance(d['periods'].get('90'),dict)
+            and isinstance(d['periods']['90'].get('predictions'),dict))
 
 def _csv_safe(value):
     text = '' if value is None else str(value)
@@ -3315,7 +3433,10 @@ async def stats():
     today=day_bounds()[0]
     return await tab_response('stats',{'day':today.isoformat()},300,
         lambda: asyncio.to_thread(_stats_sync),
-        {'settled':0,'won':0,'lost':0,'pending':0,'by_competition':[]})
+        lambda: asyncio.to_thread(_stats_sync),
+        validate=lambda d:isinstance(d,dict)
+            and all(k in d for k in ('settled','won','lost','pending',
+                                     'by_competition','calibration','detail')))
 
 async def context_cached(today, kind, key, ttl, path, params):
     now = datetime.now(timezone.utc)
@@ -3500,9 +3621,26 @@ async def daily_context(view: str = 'form'):
     if view not in ('form','h2h','stats'):
         raise HTTPException(400,'Tip de analiză necunoscut.')
     today=day_bounds()[0]
+    def _context_fallback():
+        matches=[]
+        for m in _saved_today_pick_matches():
+            item={**m,'teams':[],'scope':'Date salvate; statisticile comparative se încarcă în fundal.'}
+            if view=='stats':
+                item['live']={'status':'SCHEDULED','home_goals':None,'away_goals':None,
+                              'minute':None,'updated_at':None,
+                              'fetched_at':datetime.now(timezone.utc).isoformat()}
+            if view=='h2h':
+                item['h2h']=[];item['h2h_summary']=context_summary([])
+            matches.append(item)
+        return {'local_date':today.isoformat(),'matches':matches,
+                'history_days':HISTORY_DAYS,'source':'Date salvate',
+                'updated_at':datetime.now(timezone.utc).isoformat()}
     return await tab_response('context',{'day':today.isoformat(),'view':view},300,
         lambda: _daily_context_producer(view),
-        {'local_date':today.isoformat(),'matches':[],'history_days':HISTORY_DAYS})
+        lambda: asyncio.to_thread(_context_fallback),
+        validate=lambda d:isinstance(d,dict) and isinstance(d.get('matches'),list)
+            and 'updated_at' in d
+            and (bool(d['matches']) or not _saved_today_pick_matches()))
 
 def elo_ratings(games, national=False):
     ratings=defaultdict(lambda:1500.0); counts=defaultdict(int)
@@ -3716,8 +3854,21 @@ async def team_badges(teams: str = ''):
         profiles=await free_sources.team_profiles(sys.modules[__name__],names)
         return {'badges':{k:(v or {}).get('badge') for k,v in profiles.items()},
                 'profiles':profiles,'source':'TheSportsDB'}
+    def _badges_fallback():
+        profiles={}
+        for n in names:
+            try:
+                cached=cache_read(cache_key('thesportsdb-profile-v2',
+                    {'team':free_sources.team_key(sys.modules[__name__],n)}))
+            except Exception:
+                cached=None
+            profiles[n]=(cached or {}).get('profile') if isinstance(cached,dict) else None
+        return {'badges':{k:(v or {}).get('badge') for k,v in profiles.items()},
+                'profiles':profiles,'source':'TheSportsDB'}
     payload=await tab_response('badges',{'teams':','.join(names)},3600,producer,
-        {'badges':{},'profiles':{},'source':'TheSportsDB'})
+        lambda: asyncio.to_thread(_badges_fallback),
+        validate=lambda d:isinstance(d,dict) and isinstance(d.get('profiles'),dict)
+            and set(names)<=set(d['profiles']))
     return JSONResponse(payload,headers={'Cache-Control':'public, max-age=3600'})
 
 
@@ -3927,7 +4078,13 @@ async def saved_archive(offset:int=0, limit:int=100, status:Optional[str]=None, 
     return await tab_response('archive-saved',
         {'offset':offset,'limit':limit,'status':status or '','q':q},60,
         lambda: asyncio.to_thread(_saved_archive_sync,offset,limit,status,q),
-        {'total':0,'offset':offset,'limit':limit,'predictions':[]})
+        lambda: asyncio.to_thread(_saved_archive_sync,offset,limit,status,q),
+        validate=lambda d:isinstance(d,dict) and isinstance(d.get('predictions'),list)
+            and isinstance(d.get('total'),int)
+            and (d['total']>0 and (len(d['predictions'])>0 or offset>=d['total'])
+                 or (d['total']==0 and not q and not status and not _saved_count(
+                     'SELECT (SELECT COUNT(*) FROM predictions)+'
+                     '(SELECT COUNT(*) FROM euro_predictions)'))))
 
 def _export_archive_sync():
     # Public data only, same predictions as the public archive. No credentials or cache.

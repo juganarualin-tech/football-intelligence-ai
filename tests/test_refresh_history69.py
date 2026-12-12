@@ -15,7 +15,7 @@ for var in ('FOOTBALL_DATA_TOKEN', 'API_FOOTBALL_KEY', 'PITCHAPI_KEY',
 import app
 import ticket_odds
 
-assert app.APP_VERSION == '6.10.0'
+assert app.APP_VERSION == '6.10.1'
 app.init_db()
 today = app.day_bounds()[0]
 yesterday = today - timedelta(days=1)
@@ -112,7 +112,7 @@ with TestClient(app.app) as client:
     h = client.get('/api/history/results',
                    params={'day': yesterday.isoformat(), 'saved_only': True})
     assert h.status_code == 200 and h.json()['summary']['won'] == 1
-    assert client.get('/api/health').json()['version'] == '6.10.0'
+    assert client.get('/api/health').json()['version'] == '6.10.1'
     assert client.get('/api/tickets').status_code == 200
     assert time.monotonic() - t0 < 3
 
@@ -153,6 +153,6 @@ with TestClient(app.app) as client:
     print('PASS Actualizează: eroare raportată, istoricul păstrat')
 
     home = client.get('/').text
-    assert '6.10.0' in home and 'resumeRefreshIfRunning' in home
+    assert '6.10.1' in home and 'resumeRefreshIfRunning' in home
     assert 'apiRetry' in home and 'pollRefresh' in home
 print('TOATE TESTELE 6.9.0 AU TRECUT')

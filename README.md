@@ -1,3 +1,10 @@
+# Actualizare 6.10.1 — placeholder-urile goale nu mai acoperă datele salvate
+
+- Biletul zilei: fallback-ul citește biletul salvat din baza de date în forma completă (inclusiv `summary` WON/LOST/PENDING); frontend-ul e defensiv (valori implicite 0) și păstrează biletul afișat la reîmprospătare. Starea revizuirii e mereu explicită: revizuit cu motiv sau nerevizuit cu motiv.
+- Calibrarea istorică football-data.co.uk: un calcul eșuat/gol nu se mai cache-uiește ca rezultat 0; placeholder-ul arată „se calculează” cu reîncercare automată, iar ultimul rezultat bun rămâne afișat.
+- Istoric, statistici, pronosticuri azi, arhivă, știri și Statistici & Live: cache-ul incomplet/gol este respins când baza de date are date salvate, iar fallback-ul servește datele salvate corect, niciodată zero-uri la eroare.
+- Sigle TheSportsDB: eroarea de rețea nu se mai cache-uiește negativ, se încearcă variantele fără sufix FC/CF/SC, iar frontend-ul reîncearcă hidratarea în loc să marcheze definitiv echipele fără siglă.
+
 # Actualizare 6.10.0 — performanță: fiecare tab răspunde rapid din date salvate
 
 Repară timeout-urile și erorile 502 raportate live în aproape toate taburile (Program, Istoric, Știri, Clasament, Formă, H2H, Statistici & Live, Analiză avansată, Arhivă) pe serverul gratuit. Nu se șterge nimic, nu sunt necesare chei sau setări noi.

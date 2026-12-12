@@ -1,4 +1,4 @@
-"""Teste mock 6.10.0: performanță taburi cu surse lente/căzute.
+"""Teste mock 6.10.1: performanță taburi cu surse lente/căzute.
 
 Fără rețea, fără chei reale. Fiecare tab principal trebuie să răspundă
 rapid din date salvate/cache (stale-while-revalidate), niciodată 502
@@ -16,7 +16,7 @@ for var in ('FOOTBALL_DATA_TOKEN', 'API_FOOTBALL_KEY', 'PITCHAPI_KEY',
 import app
 import free_sources
 
-assert app.APP_VERSION == '6.10.0'
+assert app.APP_VERSION == '6.10.1'
 app.init_db()
 app.TAB_WAIT_SECONDS = 0.5          # test rapid; producție: 3s
 today = app.day_bounds()[0]
@@ -81,33 +81,34 @@ def slow_sync(payload, delay=1.2):
 app._matches_producer = slow({'matches': [{'id': 777}], 'count': 1,
     'local_date': today.isoformat(), 'source': 'mock', 'notices': []})
 app._daily_news_producer = slow({'local_date': today.isoformat(),
-    'teams': [{'team': 'Arsenal', 'items': []}], 'source': 'mock'})
+    'teams': [{'team': 'Arsenal', 'items': []}], 'source': 'mock', 'updated_at': '2026-12-12T00:00:00+00:00'})
 app._daily_standings_producer = slow({'local_date': today.isoformat(),
     'competitions': [{'name': 'Liga Test'}], 'match_count': 1,
     'unresolved_matches': []})
 async def slow_context(view='form'):
     await asyncio.sleep(1.2)
     return {'local_date': today.isoformat(), 'view': view,
-            'matches': [{'home_team': 'Echipa A'}], 'history_days': 180}
+            'matches': [{'home_team': 'Echipa A'}], 'history_days': 180, 'updated_at': '2026-12-12T00:00:00+00:00'}
 app._daily_context_producer = slow_context
 app._advanced_analysis_producer = slow({'match': {'id': 777},
     'analysis': {'complete': True}, 'weather': 'mock', 'notices': []})
 app._history_results_producer = slow({'day': yesterday.isoformat(),
-    'matches': [], 'summary': {'won': 1, 'lost': 0, 'pending': 0},
+    'matches': [{'match_id': 4242}],
+    'summary': {'won': 1, 'lost': 0, 'pending': 0, 'ticket': {'status': 'WON'}},
     'sources': ['mock'], 'notices': [], 'storage': 'sqlite'})
 app._history_stats_sync = slow_sync({'local_date': today.isoformat(),
-    'periods': {'30': {'won': 1}}})
+    'periods': {'90': {'predictions': {'won': 1}}}})
 app._stats_sync = slow_sync({'settled': 1, 'won': 1, 'lost': 0,
-    'pending': 0, 'by_competition': []})
+    'pending': 0, 'by_competition': [], 'calibration': {}, 'detail': {}})
 app._saved_archive_sync = slow_sync({'total': 1, 'offset': 0, 'limit': 100,
     'predictions': [{'id': 1}]})
 app._predictions_producer = slow({'predictions': [{'id': 1}],
-    'local_date': today.isoformat()})
+    'local_date': today.isoformat(), 'refresh': None})
 app._daily_tickets_producer = slow({'local_date': today.isoformat(),
     'today': None, 'history': [{'local_date': yesterday.isoformat()}],
-    'total': 1, 'offset': 0, 'limit': 30, 'variants': []})
+    'total': 1, 'offset': 0, 'limit': 30, 'variants': [], 'summary': {'WON': 1, 'LOST': 0, 'PENDING': 0}})
 app._euro_predictions_sync = slow_sync({'day': today.isoformat(),
-    'predictions': [{'match_id': 1}], 'running': False})
+    'predictions': [{'match_id': 1}], 'running': False, 'model_version': 'EURO-TEST'})
 async def slow_fdco(a, seasons):
     await asyncio.sleep(1.2)
     return {'leagues': {'PL': {}}, 'total': {'matches': 10},
@@ -133,9 +134,9 @@ with TestClient(app.app) as client:
     assert d['sources'] == ['mock'], d
 
     d = timed(client, 'Istoric statistici (fallback)', '/api/history/stats')
-    assert d['refreshing'], d
+    assert d['periods']['90']['predictions'], d  # date salvate, nu placeholder
     d = timed(client, 'Statistici (fallback)', '/api/stats')
-    assert d['refreshing'], d
+    assert 'detail' in d and 'calibration' in d, d
     d = timed(client, 'Calibrare istorică (placeholder)',
               '/api/history/backtest')
     assert d.get('refreshing') or d.get('leagues'), d
@@ -153,18 +154,18 @@ with TestClient(app.app) as client:
               '/api/analysis/777')
     assert d['match']['id'] == 777 and d['notices'], d
     d = timed(client, 'Arhivă completă (fallback)', '/api/archive/saved')
-    assert d['refreshing'] and d['total'] == 0, d
+    assert d['total'] >= 1 and d['predictions'], d  # fallback = arhiva salvată
     d = timed(client, 'Pronosticuri (fallback)', '/api/predictions')
-    assert d['refreshing'], d
+    assert 'predictions' in d and 'refresh' in d, d
     d = timed(client, 'Bilet (fallback)', '/api/tickets')
-    assert d['refreshing'], d
+    assert d['summary']['WON'] >= 1, d  # forma completă din datele salvate
     d = timed(client, 'Pronosticuri europene (fallback)',
               '/api/euro/predictions')
-    assert d['refreshing'], d
+    assert 'model_version' in d, d
     d = timed(client, 'Health', '/api/health')
-    assert d['version'] == '6.10.0', d
+    assert d['version'] == '6.10.1', d
     d = timed(client, 'Health (cache)', '/api/health')
-    assert d['version'] == '6.10.0', d
+    assert d['version'] == '6.10.1', d
 
     # după terminarea joburilor de fundal (unul câte unul, în coadă),
     # cache-ul e proaspăt și instant; așteptăm prin polling mărginit
@@ -198,9 +199,9 @@ with TestClient(app.app) as client:
     assert d['teams'] == [], d
 
     home = client.get('/').text
-    assert '6.10.0' in home
+    assert '6.10.1' in home
     sw = client.get('/static/sw.js').text
-    assert 'football-offline-v6100' in sw
+    assert 'football-offline-v6101' in sw
 
 # --- dedupe: deschideri simultane = un singur producător
 calls = {'n': 0}
@@ -243,4 +244,4 @@ print('Refresh deadline: stare finală =', state['state'],
 print('\nTimpi de răspuns în teste (secunde):')
 for label, dt in TIMES.items():
     print(f'  {label}: {dt}')
-print('TOATE TESTELE 6.10.0 AU TRECUT')
+print('TOATE TESTELE 6.10.1 AU TRECUT')
