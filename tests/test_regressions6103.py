@@ -1,4 +1,4 @@
-"""Teste mock 6.10.7: prima actualizare, context salvat, analiză, sigle.
+"""Teste mock 6.10.8: prima actualizare, context salvat, analiză, sigle.
 
 Fără rețea/chei: estimările opționale se amână (nu eșec) când
 pronosticurile+biletul există; Formă/H2H/Statistici și Analiză avansată
@@ -17,7 +17,7 @@ import app
 import free_sources as fs
 import ticket_odds
 
-assert app.APP_VERSION == '6.10.7'
+assert app.APP_VERSION == '6.10.8'
 app.init_db()
 app.TAB_WAIT_SECONDS = 0.3
 today = app.day_bounds()[0]
@@ -177,7 +177,7 @@ with TestClient(app.app) as client:
     print('PASS /api/context/today fallback salvat pentru toate vederile')
 
     home = client.get('/').text
-    assert '6.10.7' in home and 'AI 6.10.7' in home
+    assert '6.10.8' in home and 'AI 6.10.8' in home
     assert 'AI 6.10.1' not in home and 'AI 6.10.2' not in home
     for snippet in ('badgeSpan(r.team)', 'badgeSpan(t.team)',
                     'badgeSpan(m.homeTeam?.name)', 'În așteptare',
@@ -186,8 +186,8 @@ with TestClient(app.app) as client:
         assert snippet in home, snippet
     assert 'Server indisponibil' not in home
     sw = client.get('/sw.js').text
-    assert 'football-offline-v6107' in sw
-    print('PASS frontend 6.10.7: versiune, sigle, reîncercări, etichete')
+    assert 'football-offline-v6108' in sw
+    print('PASS frontend 6.10.8: versiune, sigle, reîncercări, etichete')
 
 # --- prima apăsare: estimări lente + esențial existent -> amânare, nu eșec
 def fixture(mid, code):
@@ -290,4 +290,4 @@ first = len(SEARCHED)
 profile = asyncio.run(fs.team_profile(app, 'Echipă Necunoscută XYZ'))
 assert len(SEARCHED) > first, SEARCHED
 print('PASS sigle Racing Santander + negativul gol nu otrăvește cache-ul')
-print('TOATE TESTELE 6.10.7 AU TRECUT')
+print('TOATE TESTELE 6.10.8 AU TRECUT')

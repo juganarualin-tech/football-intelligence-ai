@@ -1,7 +1,10 @@
-"""Teste 6.10.7: selecțiile biletului ca pronosticurile.
+"""Teste 6.10.8: selecțiile biletului ca pronosticurile.
 
-Fiecare selecție din Biletul zilei, variantele Sigur/Echilibrat/Cotă
-mare și biletul din Istoric (același ticketCard) arată procentul mare
+Fiecare selecție din Biletul zilei și biletul din Istoric (același
+ticketCard) arată procentul mare. Rubrica „Variante de bilet din
+selecțiile existente” (Sigur/Echilibrat/Cotă mare) a fost eliminată
+din interfață la cererea utilizatorului (6.10.8); backend-ul păstrează
+datele în API pentru compatibilitate, dar UI-ul nu le afișează.
 vizibil (.prob) și dunga verde de progres (.track) sub el, ca în
 Pronosticuri, fără a pierde cota teoretică/reală, operatorul sau
 semnalele. Randare reală a funcțiilor JS prin node, cu stub-uri.
@@ -12,13 +15,17 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 os.environ.pop('DATABASE_URL', None)
 import app
 
-assert app.APP_VERSION == '6.10.7'
+assert app.APP_VERSION == '6.10.8'
 root = os.path.join(os.path.dirname(__file__), '..')
 html = open(os.path.join(root, 'static/index.html'), encoding='utf-8').read()
 sw = open(os.path.join(root, 'static/sw.js'), encoding='utf-8').read()
-assert 'AI 6.10.7' in html and 'football-offline-v6107' in sw
+assert 'AI 6.10.8' in html and 'football-offline-v6108' in sw
 assert '.ticket-selection-line .track{height:7px}' in html
 assert '.ticket-selection-line .prob{font-size:21px}' in html
+# 6.10.8: rubrica de variante nu mai există în frontend
+assert 'ticketVariantsHtml' not in html
+assert 'Variante de bilet din selecțiile existente' not in html
+assert 'd.variants' not in html
 
 lines = html.splitlines()
 def fn(name):
@@ -39,7 +46,7 @@ const weatherHtml=()=>'[weather]';
 const fatigueHtml=()=>'[fatigue]';
 const clvHtml=()=>'';
 """ + '\n'.join(fn(n) for n in
-                 ('ticketProbLine', 'ticketCard', 'ticketVariantsHtml')) + """
+                 ('ticketProbLine', 'ticketCard')) + """
 const sel={competition:'Primera Division',kickoff:'2026-12-12T19:30:00',
  model_version:'4.4.0',home_team:'Málaga CF',away_team:'FC Barcelona',
  selection:'Oaspeții marchează',probability:0.987,
@@ -51,11 +58,7 @@ const selReal={...sel,selection:'Peste 1,5 goluri',probability:0.92,
 const ticket={local_date:'2026-12-12',status:'PENDING',
  created_at:'2026-12-12T11:46:00',calibrated_probability_product:0.637,
  selections:[sel,selReal]};
-const variants=[{label:'Sigur',note:'2 selecții',odds_status:'ESTIMATIV',
- calibrated_probability_product:0.893,theoretical_product:1.11,
- selections:[sel,selReal]}];
-console.log(JSON.stringify({card:ticketCard(ticket),
- variants:ticketVariantsHtml(variants,'notă')}));
+console.log(JSON.stringify({card:ticketCard(ticket)}));
 """
 out = subprocess.run(['node', '-e', js], capture_output=True, text=True,
                      timeout=30)
@@ -77,8 +80,5 @@ assert 'Cotă reală 1.09 (Operator X)' in card
 assert '[lineup][weather][fatigue]' in card
 assert 'Probabilitate combinată calibrată' in card and '63.7%' in card
 assert 'nominal 98.7%' in card
-variants = data['variants']
-assert 'Sigur' in variants and 'Cotă teoretică totală' in variants
-assert 'Cotă reală 1.09 (Operator X)' in variants
-print('PASS bilet/variante/istoric: procent mare + dungă verde per selecție')
-print('TOATE TESTELE 6.10.7 AU TRECUT')
+print('PASS bilet/istoric: procent mare + dungă verde; variante eliminate din UI')
+print('TOATE TESTELE 6.10.8 AU TRECUT')

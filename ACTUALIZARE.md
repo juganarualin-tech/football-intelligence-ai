@@ -1,3 +1,9 @@
+# Actualizare 6.10.8 — Rubrica „Variante de bilet” eliminată din interfață
+
+La cererea utilizatorului, secțiunea „Variante de bilet din selecțiile existente” (Sigur/Echilibrat/Cotă mare) nu se mai afișează nicăieri în frontend: funcția de randare și apelul ei au fost scoase din `static/index.html`. Backend-ul păstrează datele `variants`/`variants_note` în răspunsul API pentru compatibilitate, dar interfața nu le arată. Biletul zilei rămâne cu procent mare + dungă verde per selecție, cotă, operator și semnale. Fără push din această etapă, fără chei, fără ștergerea datelor/istoricului.
+
+- **Teste**: `tests/test_ticket_prob6106.py` actualizat (verifică absența rubricii/funcției din frontend și randarea biletului prin node) plus regresia completă, `py_compile` și verificare JS. Service worker `football-offline-v6108`, insignă AI 6.10.8.
+
 # Actualizare 6.10.7 — Payload-uri vechi invalidate, istoric cu reîncercare, diagnostic
 
 Repară ce a rămas live după 6.10.6: biletul avea procent + dungă verde și actualizarea/istoricul mergeau, dar siglele reale erau 0 imagini, H2H gol, forma detaliată inconsistentă, procentele „—”, Analiza avansată timeout fără ClubElo, procentul biletului din Istoric tăiat pe mobil și Arhiva cu intrări fără etichetă/piețe în engleză. Cauza confirmată în cod: payload-urile construite de versiuni anterioare erau „proaspete” (<TTL) și nu se reconstruiau la upgrade, deci îmbunătățirile nu ajungeau în datele servite; descărcarea istoricului football-data.co.uk putea eșua silențios. Fără push din această etapă, fără chei, fără ștergerea datelor/istoricului.

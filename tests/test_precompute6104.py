@@ -1,4 +1,4 @@
-"""Teste mock 6.10.7: payload-uri precalculate, citiri instant, sigle.
+"""Teste mock 6.10.8: payload-uri precalculate, citiri instant, sigle.
 
 Fără rețea/chei: citirile servesc payload-ul salvat în DB chiar cu
 producătorul extern căzut/lent; istoricul ieri/azi vine din payload;
@@ -17,7 +17,7 @@ for var in ('FOOTBALL_DATA_TOKEN', 'API_FOOTBALL_KEY', 'PITCHAPI_KEY',
 import app
 import free_sources as fs
 
-assert app.APP_VERSION == '6.10.7'
+assert app.APP_VERSION == '6.10.8'
 app.init_db()
 app.TAB_WAIT_SECONDS = 0.3
 today = app.day_bounds()[0]
@@ -170,14 +170,14 @@ with TestClient(app.app) as client:
     print('PASS sigle instant + inițiale colorate, fără spațiu gol')
 
     home = client.get('/').text
-    assert '6.10.7' in home and 'AI 6.10.7' in home
+    assert '6.10.8' in home and 'AI 6.10.8' in home
     assert 'Data serverului nu corespunde' not in home
     assert 'Date salvate din' in home
     assert 'badge-initials' in home and 'teamInitials' in home
     assert 'se reîncearcă automat' in home
     sw = client.get('/sw.js').text
-    assert 'football-offline-v6107' in sw
-    print('PASS frontend 6.10.7: dată veche randată, inițiale, retry')
+    assert 'football-offline-v6108' in sw
+    print('PASS frontend 6.10.8: dată veche randată, inițiale, retry')
 
 # --- sigle Barcelona/Racing din răspunsuri plauzibile TheSportsDB
 RESPONSES = {
@@ -220,4 +220,4 @@ try:
 finally:
     fs._http_json = orig_http
 
-print('TOATE TESTELE 6.10.7 AU TRECUT')
+print('TOATE TESTELE 6.10.8 AU TRECUT')
