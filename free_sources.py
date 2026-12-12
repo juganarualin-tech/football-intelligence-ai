@@ -109,14 +109,59 @@ ALIASES = {
     'benfica': 'benfica', 'porto': 'porto',
     'celtic': 'celtic', 'rangers': 'rangers',
     'galatasaray': 'galatasaray', 'fenerbahce': 'fenerbahce', 'besiktas': 'besiktas',
+    # 6.10.5: denumiri football-data.co.uk / ClubElo -> nume din program.
+    'ath madrid': 'atletico madrid', 'ath bilbao': 'athletic bilbao',
+    'espanol': 'espanyol', 'vallecano': 'rayo vallecano',
+    'alaves': 'deportivo alaves', 'mallorca': 'mallorca',
+    'aston villa': 'aston villa', 'bournemouth': 'bournemouth',
+    'crystal palace': 'crystal palace', 'ipswich': 'ipswich town',
+    'leicester': 'leicester city', 'luton': 'luton town',
+    'mgladbach': 'borussia monchengladbach',
+    'monchengladbach': 'borussia monchengladbach',
+    'eintracht frankfurt': 'eintracht frankfurt', 'frankfurt': 'eintracht frankfurt',
+    'freiburg': 'freiburg', 'hoffenheim': 'hoffenheim', 'mainz': 'mainz',
+    'augsburg': 'augsburg', 'wolfsburg': 'wolfsburg', 'stuttgart': 'stuttgart',
+    'werder bremen': 'werder bremen', 'union berlin': 'union berlin',
+    'heidenheim': 'heidenheim', 'st pauli': 'st pauli', 'bochum': 'bochum',
+    'holstein kiel': 'holstein kiel', 'darmstadt': 'darmstadt',
+    'cologne': 'cologne', 'koln': 'cologne',
+    'atalanta': 'atalanta', 'bologna': 'bologna', 'como': 'como',
+    'empoli': 'empoli', 'fiorentina': 'fiorentina', 'genoa': 'genoa',
+    'juventus': 'juventus', 'lazio': 'lazio', 'lecce': 'lecce',
+    'monza': 'monza', 'parma': 'parma', 'torino': 'torino',
+    'udinese': 'udinese', 'venezia': 'venezia', 'verona': 'verona',
+    'cagliari': 'cagliari', 'sassuolo': 'sassuolo',
+    'monaco': 'monaco', 'lille': 'lille', 'nice': 'nice', 'lens': 'lens',
+    'rennes': 'rennes', 'reims': 'reims', 'toulouse': 'toulouse',
+    'brest': 'brest', 'nantes': 'nantes', 'strasbourg': 'strasbourg',
+    'montpellier': 'montpellier', 'le havre': 'le havre',
+    'auxerre': 'auxerre', 'angers': 'angers',
+    'saint etienne': 'saint etienne',
+    'az alkmaar': 'az alkmaar', 'twente': 'twente',
+    'groningen': 'groningen', 'heracles': 'heracles almelo',
+    'nac breda': 'nac breda', 'nec nijmegen': 'nec nijmegen',
+    'pec zwolle': 'pec zwolle', 'rkc waalwijk': 'rkc waalwijk',
+    'sparta rotterdam': 'sparta rotterdam', 'willem ii': 'willem ii',
+    'almere city': 'almere city',
 }
 
 
+_team_key_cache = {}
+
+
 def team_key(a, name):
+    # 6.10.5: cache pe nume — indexarea a ~9.000 de rezultate istorice
+    # recalcula normalizarea per meci și bloca răspunsurile.
+    cached = _team_key_cache.get(name)
+    if cached is not None:
+        return cached
     base = a.canonical_team(name)
     # canonical_team păstrează '&'/'and' diferit între surse; uniformizăm.
     base = ' '.join(base.replace('&', ' and ').split())
-    return ALIASES.get(base, base)
+    result = ALIASES.get(base, base)
+    if len(_team_key_cache) < 5000:
+        _team_key_cache[name] = result
+    return result
 
 
 def _same_match(a, home1, away1, home2, away2):
@@ -125,9 +170,27 @@ def _same_match(a, home1, away1, home2, away2):
 
 
 # ---------------------------------------------------------------- HTTP (injectabil în teste)
+_shared_client = {'loop': None, 'client': None}
+
+
+def _client():
+    # 6.10.5: client partajat. Crearea unui AsyncClient per cerere
+    # încarcă contextul SSL sincron pe bucla de evenimente și bloca
+    # răspunsurile taburilor câteva secunde la descărcările în lot.
+    loop = asyncio.get_running_loop()
+    if _shared_client['client'] is None or \
+            _shared_client['loop'] is not loop or \
+            _shared_client['client'].is_closed:
+        _shared_client.update(
+            loop=loop,
+            client=httpx.AsyncClient(timeout=6, follow_redirects=True,
+                                     trust_env=False))
+    return _shared_client['client']
+
+
 async def _http_get(url, params=None, headers=None, timeout=6):
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-        r = await client.get(url, params=params or {}, headers=headers or {})
+    r = await _client().get(url, params=params or {},
+                            headers=headers or {}, timeout=timeout)
     r.raise_for_status()
     return r
 
@@ -731,35 +794,120 @@ def fdco_market_stats(rows):
 _fdco_refreshing = set()
 
 
+def fdco_results_rows(rows, league_name):
+    """Rezultate compacte din CSV (6.10.5): H2H/formă/statistici le
+    refolosesc, nu doar calibrarea agregată."""
+    out = []
+    for r in rows or []:
+        day = _fdco_date(r.get('Date'))
+        home = (r.get('HomeTeam') or '').strip()
+        away = (r.get('AwayTeam') or '').strip()
+        try:
+            hg, ag = int(r['FTHG']), int(r['FTAG'])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not day or not home or not away or min(hg, ag) < 0:
+            continue
+        out.append({'date': day.isoformat(), 'home': home, 'away': away,
+                    'home_goals': hg, 'away_goals': ag,
+                    'competition': league_name})
+    return out
+
+
+def fdco_results_key(a, seasons=None):
+    seasons = seasons or fdco_seasons()
+    return a.cache_key('fdco-results-v1', {'seasons': ','.join(seasons)})
+
+
+def fdco_results(a):
+    """Rezultatele istorice din cache (chiar expirate); [] dacă lipsesc,
+    caz în care programăm descărcarea în fundal (fără blocare)."""
+    try:
+        cached = a.cache_read_stale(fdco_results_key(a))
+    except Exception:
+        cached = None
+    if isinstance(cached, list) and cached:
+        return cached
+    ensure_fdco_results(a)
+    return []
+
+
+def ensure_fdco_results(a):
+    """Descărcare în fundal dacă rezultatele lipsesc din cache."""
+    seasons = fdco_seasons()
+    key = a.cache_key('fdco-backtest-v3', {'seasons': ','.join(seasons)})
+    if key in _fdco_refreshing:
+        return False
+    try:
+        if isinstance(a.cache_read_stale(fdco_results_key(a, seasons)), list):
+            return False
+    except Exception:
+        pass
+    _fdco_refreshing.add(key)
+
+    async def compute():
+        try:
+            result, ok = await _fdco_compute(a, seasons)
+            if ok and _fdco_valid(result):
+                a.cache_write(key, result, 7 * 86400)
+        except Exception:
+            pass
+        finally:
+            _fdco_refreshing.discard(key)
+
+    try:
+        asyncio.get_running_loop().create_task(compute())
+    except RuntimeError:
+        _fdco_refreshing.discard(key)
+        return False
+    return True
+
+
 async def _fdco_compute(a, seasons):
-    semaphore = asyncio.Semaphore(8)
+    semaphore = asyncio.Semaphore(3)
 
     async def fetch(code, name, season):
         async with semaphore:
             try:
                 text = await _http_text(f'{FDCO_BASE}/{season}/{code}.csv')
-                return code, name, list(csv.DictReader(io.StringIO(text))), None
+                return code, name, text, None
             except Exception:
-                return code, name, [], f'{name} {season}'
+                return code, name, '', f'{name} {season}'
 
     jobs = [fetch(code, name, season)
             for code, name in FDCO_LEAGUES.items() for season in seasons]
-    per_league_rows, failures = {}, []
-    for code, name, rows, failure in await asyncio.gather(*jobs):
-        per_league_rows.setdefault((code, name), []).extend(rows)
+    per_league_texts, failures = {}, []
+    for code, name, text, failure in await asyncio.gather(*jobs):
+        # Parsarea CSV în thread (6.10.5): pe bucla de evenimente bloca
+        # răspunsurile taburilor câteva secunde pe serverul slab.
+        per_league_texts.setdefault((code, name), []).append(text)
         if failure:
             failures.append(failure)
     def _stats():
-        per_league, all_rows = [], []
+        per_league_rows = {
+            key: [row for text in texts if text
+                  for row in csv.DictReader(io.StringIO(text))]
+            for key, texts in per_league_texts.items()}
+        per_league, all_rows, results = [], [], []
         for (code, name), rows in per_league_rows.items():
             stats = fdco_market_stats(rows)
             if stats['matches']:
                 per_league.append({'code': code, 'league': name, **stats})
                 all_rows.extend(rows)
-        return per_league, all_rows
-    per_league, all_rows = await asyncio.to_thread(_stats)
+                results.extend(fdco_results_rows(rows, name))
+        return per_league, all_rows, results, fdco_market_stats(all_rows)
+    per_league, all_rows, results, total = await asyncio.to_thread(_stats)
+    if results:
+        # 6.10.5: reținem rezultatele compacte (3 sezoane x 11 ligi)
+        # pentru H2H/formă/statistici, cache săptămânal ca backtestul.
+        try:
+            await asyncio.to_thread(a.cache_write,
+                                    fdco_results_key(a, seasons),
+                                    results, 7 * 86400)
+        except Exception:
+            pass
     return {'source': 'football-data.co.uk', 'seasons': seasons,
-            'leagues': per_league, 'total': fdco_market_stats(all_rows),
+            'leagues': per_league, 'total': total,
             'failures': failures,
             'updated_at': datetime.now(timezone.utc).isoformat(),
             'note': ('Calibrare pe rezultate istorice (CSV gratuite), separat de '
@@ -786,6 +934,9 @@ async def fdco_backtest(a):
     key = a.cache_key('fdco-backtest-v3', {'seasons': ','.join(seasons)})
     cached = a.cache_read(key)
     if _fdco_valid(cached):
+        # 6.10.5: backtest vechi în cache, dar fără rezultate reținute:
+        # le descărcăm o dată în fundal pentru H2H/formă/statistici.
+        ensure_fdco_results(a)
         return cached
     stale = a.cache_read_stale(key) if hasattr(a, 'cache_read_stale') else None
     if _fdco_valid(stale):
