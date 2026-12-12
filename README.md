@@ -1,3 +1,14 @@
+# Actualizare 6.9.0 — buton „Actualizează” fiabil și istoric rapid, fără timeout
+
+Repară problemele raportate live: apăsarea „Actualizează” depășea timpul de răspuns, serverul devenea temporar indisponibil, iar istoricul de azi afișa „Rezultate indisponibile / Serverul nu a răspuns la timp”. Nu se șterge nimic din istoric și nu sunt necesare setări sau chei noi.
+
+- **Cauzele găsite**: (1) munca grea sincronă din actualizare (fit de model, salvare analize/pronosticuri, publicare bilet, cache-uri DB) rula pe bucla de evenimente și bloca health/istoric/bilet; (2) istoricul aștepta sursele externe și evaluarea (până la ~25s+) înainte să răspundă; (3) starea actualizării nu era explicită, iar polling-ul frontend renunța după 3 erori de conexiune.
+- **Butonul Actualizează funcționează de fiecare dată**: pornirea răspunde imediat cu stare explicită (`running` / `done` / `error` cu motiv / `cached` cu timpul de așteptare al protecției API), apăsările repetate întorc aceeași stare și același job (fără dublă pornire), frontend-ul urmărește starea prin polling tolerant la întreruperi temporare și **recuperează automat starea după reîncărcarea paginii** dacă actualizarea încă rulează. La eroare se afișează motivul și datele salvate rămân vizibile; reîncercarea este sigură.
+- **Serverul rămâne responsive în timpul actualizării**: calculele grele și scrierile DB din refresh rulează în thread-uri separate, cu cedarea buclei între competiții; health, istoricul și biletul răspund în paralel. Colectarea cotelor și evaluarea au timeout-uri proprii, ca actualizarea să se încheie mereu cu un rezultat sau o eroare clară.
+- **Istoricul se încarcă rapid și sigur**: `/api/history/results` răspunde imediat din datele salvate (citire DB în thread), iar sursele externe + evaluarea rezultatelor rulează în fundal, deduplicate; pagina reîncarcă datele salvate de câteva ori ca să prindă evaluarea. Dacă o sursă externă pică sau e lentă, istoricul salvat tot se afișează, cu avertisment — niciodată pagină goală. Același principiu la bilet/pronosticuri: evaluarea și adnotările (echipe de start, vreme) nu mai blochează răspunsul.
+- **Statisticile** își păstrează datele afișate la o eroare temporară de rețea, în loc să fie înlocuite cu un mesaj de eroare.
+- Service worker nou: `football-offline-v690`.
+
 # Actualizare 6.8.0 — vreme, oboseală, arbitru, viteză, sigle/culori, copie de siguranță
 
 Totul gratuit, fără chei noi. Semnalele se aplică și meciurilor de astăzi: pentru selecțiile de azi neîncepute din bilet și pronosticuri, riscul se calculează la deschidere/actualizare, fără rescrierea selecțiilor după start și fără ștergerea istoricului. Revizuirea biletului rămâne regula din 6.6.0 (o singură dată, înainte de primul start, doar dacă e clar mai bun).

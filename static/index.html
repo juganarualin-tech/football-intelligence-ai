@@ -72,7 +72,7 @@ details summary{cursor:pointer;color:var(--green);font-weight:600;padding:8px 0}
 </style>
 </head>
 <body>
-<header><div class="head-inner"><div class="row"><div><div class="sub">⚽ FOOTBALL INTELLIGENCE AI · 6.8.0</div><h1>Analiză fotbalistică pentru ALIN</h1><div class="sub">Acoperire globală · date verificabile · istoric transparent</div></div><div class="row"><button id="installApp" hidden>Instalează aplicația</button><button id="theme" aria-label="Schimbă tema">Temă</button><span class="pill">AI 6.8.0</span></div></div>
+<header><div class="head-inner"><div class="row"><div><div class="sub">⚽ FOOTBALL INTELLIGENCE AI · 6.9.0</div><h1>Analiză fotbalistică pentru ALIN</h1><div class="sub">Acoperire globală · date verificabile · istoric transparent</div></div><div class="row"><button id="installApp" hidden>Instalează aplicația</button><button id="theme" aria-label="Schimbă tema">Temă</button><span class="pill">AI 6.9.0</span></div></div>
 <nav><button class="active" data-tab="picks">Pronosticuri</button><button data-tab="schedule">Program meciuri</button><button data-tab="stats">Istoric și Rezultate</button><button data-tab="news">Știri</button><button data-tab="standings">Clasament</button><button data-tab="form">Formă echipe</button><button data-tab="h2h">H2H</button><button data-tab="comparison">Statistici &amp; Live</button><button data-tab="advanced">Analiză avansată</button><button data-tab="saved">Arhivă completă</button></nav></div></header>
 <main>
 <section class="panel"><div class="row"><div><h2>Conexiune date</h2><div id="health" class="small">Se verifică...</div></div><div><button class="primary" id="refresh">Actualizează</button> <button id="refreshAdmin" hidden>Recalculare administrator</button></div></div><p class="small">Pronosticuri automate: football-data.org și API-Football (dacă este activ). Cote reale: API-Football sau The Odds API gratuit (dacă este configurat), de preferat de la același operator pentru tot biletul; altfel cea mai bună cotă reală per selecție, cu operatorul afișat. PitchAPI: program, statistici și pronosticuri europene experimentale EURO-1.2, separate de modelul selectiv. Prognoze: Open-Meteo (când stadionul este identificat). Model Poisson regularizat + Dixon–Coles. Model 4.4.0 selectiv · maximum cinci selecții noi per meci · 85% nominal și minimum 80% în scenariile testate · minimum 14 rezultate per echipă. Doar ligi cu istoric suficient.</p><p id="refreshNote" class="small" role="status" aria-live="polite"></p></section>
@@ -123,6 +123,7 @@ async function loadSaved(){const n=++savedRequest;$('#savedNote').textContent='S
 $('#savedFind').onclick=()=>{savedOffset=0;loadSaved()};$('#savedSearch').onkeydown=e=>{if(e.key==='Enter')$('#savedFind').click()};$('#savedStatus').onchange=()=>{savedOffset=0;loadSaved()};$('#savedPrev').onclick=()=>{savedOffset=Math.max(0,savedOffset-100);loadSaved()};$('#savedNext').onclick=()=>{if(savedOffset+100<savedTotal){savedOffset+=100;loadSaved()}};
 function renderDetail(d){if(!d)return '';const rows=x=>x.map(r=>[r.label??r.days+' zile',r.settled,r.won,r.lost,pct(r.hit_rate)]);const headers=['Perioadă / tip','Evaluate','Corecte','Greșite','Reușită'];return `<div class="analysis-block"><h3>Rapoarte pe perioade</h3>${advancedTable(headers,rows(d.periods))}<h3>Evoluție lunară</h3>${d.monthly.map(r=>`<div class="chart-row"><span>${esc(r.label)}</span><div class="monthly-bar"><i style="width:${width(r.hit_rate)}%"></i></div><span class="small">${pct(r.hit_rate)} · ${esc(r.settled)}</span></div>`).join('')||'<p class="small">Fără date.</p>'}<h3>Pe tip de pronostic</h3>${advancedTable(headers,rows(d.by_selection))}<p class="small">${esc(d.note)}</p></div>`}
 function selectiveHtml(d){if(!d)return '';return block('Test retrospectiv · modelul selectiv',advancedTable(['Indicator','Valoare'],[['Meciuri în fișier',d.fixtures],['Selecții evaluate',d.settled],['Fără selecție',d.not_selected],['Acoperire',pct(d.coverage)],['Corecte',d.won],['Greșite',d.lost],['Reușită',pct(d.hit_rate)],['Probabilitate medie',pct(d.mean_probability)],['Brier',d.brier_score]])+'<p class="small">'+esc(d.note)+'</p>')}
+const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 let historyRows=[],historySummary=null;
 let loadingHistory=false;
 let newsRequest=0;
@@ -133,11 +134,12 @@ let standingsRequest=0;
 let standingsLastLoaded=0;
 let standingsLoadedDay='';
 let standingsLoading=false;
-async function api(path,opts={}){
-    const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),45000);
+async function api(path,opts={},timeoutMs=45000){
+    const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),timeoutMs);
     try{const r=await fetch(path,{cache:'no-store',...opts,signal:controller.signal});if(!r.ok){let detail;try{detail=(await r.json()).detail}catch{}throw Error(typeof detail==='string'?detail:r.statusText||`HTTP ${r.status}`)}return await r.json()}
     catch(e){if(e.name==='AbortError')throw Error('Serverul nu a răspuns la timp');throw e}finally{clearTimeout(timer)}
 }
+async function apiRetry(path,opts={},timeoutMs=30000,tries=3){let last;for(let i=0;i<tries;i++){try{return await api(path,opts,timeoutMs)}catch(e){last=e;if(i<tries-1)await new Promise(r=>setTimeout(r,1500*(i+1)))}}throw last}
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function pct(p){return p==null||p===''||!Number.isFinite(Number(p))?'—':(Number(p)*100).toFixed(1)+'%'}
 function width(p){return Math.max(0,Math.min(100,Number(p)*100||0))}
@@ -226,7 +228,7 @@ let historyStatsRequest=0;
 function periodCard(key,per){const pr=per.predictions,t=per.tickets;return `<article class="context-card"><h3>Ultimele ${esc(per.days)} zile</h3><p class="small">${esc(per.from.split('-').reverse().join('.'))} – ${esc(per.to.split('-').reverse().join('.'))}</p><div class="overview" style="grid-template-columns:repeat(2,minmax(0,1fr))"><div class="metric won"><span class="small">Pronosticuri corecte</span><b>${esc(pr.won)}</b></div><div class="metric lost"><span class="small">Greșite</span><b>${esc(pr.lost)}</b></div><div class="metric pending"><span class="small">În așteptare</span><b>${esc(pr.pending)}</b></div><div class="metric"><span class="small">Rată reușită</span><b>${pct(pr.hit_rate)}</b></div></div><p class="small">Bilete: ${esc(t.won)} câștigate · ${esc(t.lost)} pierdute · ${esc(t.pending)} în așteptare · rată ${pct(t.hit_rate)}</p></article>`}
 let backtestLoaded=false;
 async function loadBacktest(){if(backtestLoaded)return;backtestLoaded=true;try{const d=await api('/api/history/backtest');const t=d.total||{};const rows=(t.markets||[]).map(x=>`<tr><td>${esc(x.market)}</td><td>${esc(x.n)}</td><td>${pct(x.rate)}</td></tr>`).join('');const cal=t.closing_odds_calibration||{};$('#fdcoBacktest').innerHTML=`<p class="small">Sursa: ${esc(d.source)} · sezoane ${esc((d.seasons||[]).join(', '))} · ${esc(t.matches||0)} meciuri · ${(d.leagues||[]).length} ligi · actualizat ${esc(dateText(d.updated_at))} (cache săptămânal)</p><div class="table-scroll"><table class="analysis-table"><thead><tr><th>Piață</th><th>Meciuri</th><th>Frecvență istorică</th></tr></thead><tbody>${rows}</tbody></table></div><p class="small">Favoritul cotelor de închidere 1X2 a câștigat în ${pct(t.favourite_1x2?.rate)} din ${esc(t.favourite_1x2?.n||0)} meciuri. Brier cote de închidere: 1X2 ${esc(cal['1X2']?.brier??'—')} (${esc(cal['1X2']?.n||0)} meciuri) · Over 2.5 ${esc(cal['Over 2.5']?.brier??'—')} (${esc(cal['Over 2.5']?.n||0)} meciuri); mai mic = cote mai bine calibrate.</p><p class="small">${esc(d.note||'')}</p>`}catch(e){backtestLoaded=false;$('#fdcoBacktest').innerHTML='<p class="small warn">Calibrarea istorică este momentan indisponibilă; istoricul pronosticurilor nu este afectat.</p>'}}
-async function loadHistoryStats(){const req=++historyStatsRequest;try{const d=await api('/api/history/stats');if(req!==historyStatsRequest)return;const periods=['7','30','90'].map(k=>d.periods[k]).filter(Boolean);const p90=d.periods['90']||periods[periods.length-1];const mini=(title,rows,key)=>rows?.length?`<h3>${esc(title)} · 90 de zile</h3><div class="table-scroll"><table class="analysis-table"><thead><tr><th>${esc(key==='type'?'Tip':'Competiție')}</th><th>Corecte</th><th>Greșite</th><th>În așteptare</th><th>Rată</th></tr></thead><tbody>${rows.slice(0,12).map(r=>`<tr><td>${esc(r[key])}</td><td>${esc(r.won)}</td><td>${esc(r.lost)}</td><td>${esc(r.pending)}</td><td>${pct(r.hit_rate)}</td></tr>`).join('')}</tbody></table></div>`:'<p class="small">Fără date în ultimele 90 de zile.</p>';const calib=p90?.calibration?.length?`<h3>Calibrare descriptivă · 90 de zile</h3><div class="table-scroll"><table class="analysis-table"><thead><tr><th>Probabilitate</th><th>Evaluate</th><th>Prob. medie</th><th>Reușită reală</th><th>Diferență</th></tr></thead><tbody>${p90.calibration.map(b=>`<tr><td>${esc(b.label)}</td><td>${esc(b.count)}</td><td>${pct(b.mean_probability)}</td><td>${pct(b.hit_rate)}</td><td>${b.gap==null?'—':(Number(b.gap)>0?'+':'')+(Number(b.gap)*100).toFixed(1)+' pp'}</td></tr>`).join('')}</tbody></table></div><p class="small">Diferență pozitivă = rezultatele au fost mai bune decât probabilitatea medie; negativă = modelul a fost optimist. Eșantioanele mici nu sunt concluzii.</p>`:'';const clv=p90?.tickets?.clv;const clvHtmlBlock=clv?`<h3>Cotă de închidere și CLV · 90 de zile</h3><p class="small">${clv.count?`Selecții de bilet cu cotă reală de închidere: <b>${esc(clv.count)}</b> · au bătut cota de închidere: <b>${esc(clv.beat_closing)}</b> (${pct(clv.beat_rate)}) · egale: ${esc(clv.equal_closing)} · sub închidere: ${esc(clv.below_closing)} · CLV mediu: <b>${clv.average_clv_percent==null?'—':(Number(clv.average_clv_percent)>0?'+':'')+Number(clv.average_clv_percent).toFixed(2)+'%'}</b> · CLV median: ${clv.median_clv_percent==null?'—':(Number(clv.median_clv_percent)>0?'+':'')+Number(clv.median_clv_percent).toFixed(2)+'%'}`:'Nicio selecție de bilet cu cotă reală de închidere încă în ultimele 90 de zile.'} Selecții estimative excluse: ${esc(clv.estimative_excluded||0)}. ${esc(clv.note||'')}</p>`:'';$('#historyStats').innerHTML=`<div class="period-grid">${periods.map(per=>periodCard(per.days,per)).join('')}</div>${clvHtmlBlock}${mini('Pe tip de pronostic',p90?.by_type,'type')}${mini('Pe competiție',p90?.by_competition,'competition')}${calib}<p class="small">${esc(d.note||'')}</p>`}catch(e){if(req===historyStatsRequest)$('#historyStats').textContent='Statisticile pe perioade nu au putut fi încărcate: '+e.message}}
+async function loadHistoryStats(){const req=++historyStatsRequest;try{const d=await api('/api/history/stats');if(req!==historyStatsRequest)return;const periods=['7','30','90'].map(k=>d.periods[k]).filter(Boolean);const p90=d.periods['90']||periods[periods.length-1];const mini=(title,rows,key)=>rows?.length?`<h3>${esc(title)} · 90 de zile</h3><div class="table-scroll"><table class="analysis-table"><thead><tr><th>${esc(key==='type'?'Tip':'Competiție')}</th><th>Corecte</th><th>Greșite</th><th>În așteptare</th><th>Rată</th></tr></thead><tbody>${rows.slice(0,12).map(r=>`<tr><td>${esc(r[key])}</td><td>${esc(r.won)}</td><td>${esc(r.lost)}</td><td>${esc(r.pending)}</td><td>${pct(r.hit_rate)}</td></tr>`).join('')}</tbody></table></div>`:'<p class="small">Fără date în ultimele 90 de zile.</p>';const calib=p90?.calibration?.length?`<h3>Calibrare descriptivă · 90 de zile</h3><div class="table-scroll"><table class="analysis-table"><thead><tr><th>Probabilitate</th><th>Evaluate</th><th>Prob. medie</th><th>Reușită reală</th><th>Diferență</th></tr></thead><tbody>${p90.calibration.map(b=>`<tr><td>${esc(b.label)}</td><td>${esc(b.count)}</td><td>${pct(b.mean_probability)}</td><td>${pct(b.hit_rate)}</td><td>${b.gap==null?'—':(Number(b.gap)>0?'+':'')+(Number(b.gap)*100).toFixed(1)+' pp'}</td></tr>`).join('')}</tbody></table></div><p class="small">Diferență pozitivă = rezultatele au fost mai bune decât probabilitatea medie; negativă = modelul a fost optimist. Eșantioanele mici nu sunt concluzii.</p>`:'';const clv=p90?.tickets?.clv;const clvHtmlBlock=clv?`<h3>Cotă de închidere și CLV · 90 de zile</h3><p class="small">${clv.count?`Selecții de bilet cu cotă reală de închidere: <b>${esc(clv.count)}</b> · au bătut cota de închidere: <b>${esc(clv.beat_closing)}</b> (${pct(clv.beat_rate)}) · egale: ${esc(clv.equal_closing)} · sub închidere: ${esc(clv.below_closing)} · CLV mediu: <b>${clv.average_clv_percent==null?'—':(Number(clv.average_clv_percent)>0?'+':'')+Number(clv.average_clv_percent).toFixed(2)+'%'}</b> · CLV median: ${clv.median_clv_percent==null?'—':(Number(clv.median_clv_percent)>0?'+':'')+Number(clv.median_clv_percent).toFixed(2)+'%'}`:'Nicio selecție de bilet cu cotă reală de închidere încă în ultimele 90 de zile.'} Selecții estimative excluse: ${esc(clv.estimative_excluded||0)}. ${esc(clv.note||'')}</p>`:'';$('#historyStats').innerHTML=`<div class="period-grid">${periods.map(per=>periodCard(per.days,per)).join('')}</div>${clvHtmlBlock}${mini('Pe tip de pronostic',p90?.by_type,'type')}${mini('Pe competiție',p90?.by_competition,'competition')}${calib}<p class="small">${esc(d.note||'')}</p>`}catch(e){if(req===historyStatsRequest&&!$('#historyStats').querySelector('.period-grid'))$('#historyStats').textContent='Statisticile pe perioade nu au putut fi încărcate: '+e.message+' · Apasă Reîncarcă pentru reîncercare.'}}
 let statsRequest=0;
 async function loadStats(){const req=++statsRequest;try{const s=await api('/api/stats');if(req!==statsRequest)return;$('#statsNote').textContent='';const decided=Number(s.won)+Number(s.lost);const wonShare=decided>0?Number(s.won)/decided*100:0;const lostShare=decided>0?Number(s.lost)/decided*100:0;$('#statsBox').innerHTML=`<div class="rate-card"><div class="ring" style="--rate:${width(s.hit_rate)}%"><div class="ring-inner"><b>${pct(s.hit_rate)}</b><span class="small">Rată reușită</span></div></div><div class="rate-copy"><h3>Rezultatele modelului</h3><p class="small">${decided>0?'Distribuția pronosticurilor câștigate și pierdute.':'Rata va fi calculată după primele pronosticuri încheiate.'}</p><div class="split"><span class="won" style="width:${width(wonShare/100)}%"></span><span class="lost" style="width:${width(lostShare/100)}%"></span></div><div class="row small"><span class="green">${esc(s.won)} câștigate</span><span class="red">${esc(s.lost)} pierdute</span></div></div></div><div class="overview"><div class="metric"><span class="small">Încheiate</span><b>${esc(s.settled)}</b><span class="small">Pronosticuri evaluate</span></div><div class="metric won"><span class="small">Câștigate</span><b>${esc(s.won)}</b><span class="small">Predicții corecte</span></div><div class="metric lost"><span class="small">Pierdute</span><b>${esc(s.lost)}</b><span class="small">Predicții incorecte</span></div><div class="metric pending"><span class="small">În așteptare</span><b>${esc(s.pending)}</b><span class="small">Rezultat neconfirmat</span></div></div><p class="small">Scor Brier (0 este ideal, 1 este cel mai slab): ${s.brier_score==null?'—':esc(Number(s.brier_score).toFixed(4))}<br>Date reîncărcate la ${esc(new Date().toLocaleTimeString('ro-RO'))} · ${esc(s.warning||'')}</p>${renderEvaluation(s)}${renderDetail(s.detail)}`}catch(e){if(req===statsRequest)$('#statsNote').textContent='Statisticile nu au putut fi actualizate: '+e.message}}
 function shiftDay(day,offset){const d=new Date(day+'T12:00:00Z');d.setUTCDate(d.getUTCDate()+offset);return d.toISOString().slice(0,10)}
@@ -239,15 +241,33 @@ async function loadHistory(force=false,live=true){
     const day=historyBounds();if(!force&&(loadingHistory||(historyLastDay===day&&Date.now()-historyLoaded<180000)))return;
     const request=++historyRequest;loadingHistory=true;$('#historyRefresh').disabled=true;
     $('#historyNote').textContent='Se încarcă istoricul salvat...';
-    if(historyLastDay!==day){historyRows=[];$('#daySummary').textContent='';$('#historyList').textContent='Se încarcă rezultatele...'}
-    function apply(data){if(request!==historyRequest)return;historyRows=data.matches||[];historySummary=data.summary||null;historyLastDay=day;renderHistory();$('#historyStorage').textContent=data.storage==='postgresql'?'Istoric stocat în PostgreSQL.':'Atenție: SQLite local pe Render Free poate pierde istoricul la repornire. Configurează DATABASE_URL pentru stocare persistentă.';$('#historyNote').textContent='Data: '+day.split('-').reverse().join('.')+' · '+historyRows.length+' meciuri · '+(data.sources||[]).join(' + ')+((data.notices||[]).length?' · '+data.notices.join(' · '):'')+' · Modelul selectiv: 90 minute; Europa: scor final PitchAPI.'}
+    const hadRows=historyLastDay===day&&historyRows.length>0;
+    if(historyLastDay!==day&&!hadRows){$('#historyList').textContent='Se încarcă rezultatele salvate...'}
+    function apply(data){if(request!==historyRequest)return false;historyRows=data.matches||[];historySummary=data.summary||null;historyLastDay=day;renderHistory();$('#historyStorage').textContent=data.storage==='postgresql'?'Istoric stocat în PostgreSQL.':'Atenție: SQLite local pe Render Free poate pierde istoricul la repornire. Configurează DATABASE_URL pentru stocare persistentă.';$('#historyNote').textContent='Data: '+day.split('-').reverse().join('.')+' · '+historyRows.length+' meciuri · '+(data.sources||[]).join(' + ')+((data.notices||[]).length?' · '+data.notices.join(' · '):'')+' · Modelul selectiv: 90 minute; Europa: scor final PitchAPI.';return true}
     const path='/api/history/results?day='+encodeURIComponent(day);
     try{
-        const saved=await api(path+'&saved_only=true');if(request!==historyRequest)return;apply(saved);
-        if(live){$('#historyNote').textContent+=' Se verifică și sursele de rezultate...';const data=await api(path);if(request!==historyRequest)return;apply(data);historyLoaded=Date.now();}
-        else historyLoaded=0;
+        // 6.9.0: întâi datele salvate (rapid, cu reîncercare), niciodată pagină goală.
+        const saved=await apiRetry(path+'&saved_only=true',{},30000,3);
+        if(!apply(saved))return;
+        historyLoaded=Date.now();
+        if(live){
+            try{
+                const trig=await api(path,{},20000);if(!apply(trig))return;
+                if(trig.settlement_running){
+                    $('#historyNote').textContent+=' Evaluarea rezultatelor rulează în fundal...';
+                    for(let i=0;i<3;i++){
+                        await pause(6000);if(request!==historyRequest)return;
+                        try{const again=await api(path+'&saved_only=true',{},20000);if(!apply(again))return;}catch(e){break}
+                    }
+                }
+            }catch(e){$('#historyNote').textContent+=' Sursele externe nu au răspuns; istoricul salvat rămâne afișat.'}
+        }
         await Promise.allSettled([loadStats(),loadTickets(),loadPicks()]);
-    }catch(e){if(request!==historyRequest)return;$('#historyNote').textContent='Eroare: '+e.message+' · Datele salvate disponibile rămân afișate.';if(historyLastDay!==day)$('#historyList').textContent='Rezultate indisponibile.'}
+    }catch(e){
+        if(request!==historyRequest)return;
+        $('#historyNote').textContent='Istoricul salvat nu a putut fi reîncărcat: '+e.message+' · '+(hadRows?'Datele afișate anterior rămân vizibile. ':'')+'Apasă Reîncarcă pentru reîncercare.';
+        if(!hadRows&&historyLastDay!==day)$('#historyList').innerHTML='<div class="empty">Rezultatele salvate nu au putut fi încărcate momentan. Apasă „Reîncarcă”.</div>';
+    }
     finally{if(request===historyRequest){loadingHistory=false;$('#historyRefresh').disabled=false}}
 }
 $('#historyDay').onchange=()=>loadHistory(true);$('#historyYesterday').onclick=()=>{$('#historyDay').value=shiftDay(localDay(),-1);loadHistory(true)};$('#historyToday').onclick=()=>{$('#historyDay').value=localDay();loadHistory(true)};
@@ -331,30 +351,50 @@ async function reload(force=false){
 }
 $('#historyFilter').onchange=renderHistory;
 $('#historyRefresh').onclick=()=>loadHistory(true);
-const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 let refreshing=false;
-async function runRefresh(token=null){
+async function pollRefresh(note,btn){
+    const deadline=Date.now()+20*60*1000;let errors=0,lastReload=0,job=null;
+    while(Date.now()<deadline){
+        await pause(3000);
+        try{job=await api('/api/refresh/status',{},20000);errors=0;}
+        catch(e){errors++;note.textContent='Conexiune temporar întreruptă ('+errors+'). Actualizarea continuă pe server; se reverifică starea...';if(errors>=12)throw Error('Starea actualizării nu a putut fi citită; datele salvate rămân afișate. Apasă Actualizează pentru reverificare.');continue;}
+        if(job.running){
+            note.textContent=(job.message||'Actualizare în curs.')+' Pronosticurile și istoricul salvate rămân vizibile.';
+            if(Date.now()-lastReload>15000){lastReload=Date.now();await Promise.allSettled([loadPicks(),loadTickets(),loadEuro(),loadHealth()]);}
+            continue;
+        }
+        break;
+    }
+    if(!job||job.running){note.textContent='Actualizarea continuă pe server. Poți reîncărca pagina; starea se recuperează automat.';return null;}
+    return job;
+}
+async function runRefresh(token=null,resume=false){
     if(refreshing)return;refreshing=true;const btn=$('#refresh'),note=$('#refreshNote');btn.disabled=true;$('#refreshAdmin').disabled=true;btn.textContent='Actualizez...';
     try{
-        note.textContent='Se preiau datele. Pronosticurile și istoricul deja salvate rămân vizibile.';
-        const started=await api('/api/refresh/start',{method:'POST',...(token!==null?{headers:{'X-Admin-Token':token}}:{})});
-        if(started.cached){note.textContent='Protecție API: recalcularea poate fi pornită din nou în '+Math.ceil(started.retry_after/60)+' minute. Se reîncarcă datele salvate.';return;}
-        await Promise.allSettled([loadEuro(),loadSchedule(),loadHealth()]);
-        const deadline=Date.now()+15*60*1000;let job,errors=0;
-        do{
-            await pause(3000);
-            try{job=await api('/api/refresh/status');errors=0;}
-            catch(e){errors++;if(errors>=3)throw e;note.textContent='Conexiune temporar întreruptă. Se reverifică starea actualizării...';continue;}
-            if(job.running){note.textContent='Actualizare în curs. Se afișează și selecțiile salvate pe măsură ce apar.';await Promise.allSettled([loadPicks(),loadTickets(),loadEuro(),loadHealth(),loadSchedule()]);}
-            if(!job.running)break;
-        }while(Date.now()<deadline);
-        if(!job||job.running){note.textContent='Actualizarea continuă pe server; afișarea se reîncarcă automat.';return;}
-        const r=job.result;if(!r?.ok)throw Error(r?.error||'Actualizarea nu a returnat un rezultat.');
+        let started;
+        if(resume){
+            started=await api('/api/refresh/status',{},20000);
+            if(!started.running){return;}
+            note.textContent='Am găsit o actualizare în curs pe server; urmăresc starea ei.';
+        }else{
+            note.textContent='Se pornește actualizarea. Pronosticurile și istoricul deja salvate rămân vizibile.';
+            started=await apiRetry('/api/refresh/start',{method:'POST',...(token!==null?{headers:{'X-Admin-Token':token}}:{})},20000,3);
+            if(started.state==='cached'||started.cached){note.textContent=started.message||('Protecție API: recalcularea poate fi pornită din nou în '+Math.ceil((started.retry_after||300)/60)+' minute. Se reîncarcă datele salvate.');return;}
+            if(started.state==='error')throw Error(started.error||started.message||'Actualizarea nu a pornit.');
+            note.textContent=started.message||'Actualizare pornită.';
+        }
+        const job=await pollRefresh(note,btn);
+        if(!job)return;
+        const r=job.result;
+        if(job.state==='error'||!r?.ok)throw Error(job.error||r?.error||'Actualizarea nu a returnat un rezultat.');
         note.textContent='Actualizare finalizată: '+(r.new_predictions??0)+' estimări noi; '+(r.settled??0)+' rezultate evaluate; '+(r.already_published_matches??0)+' meciuri deja publicate; '+(r.below_threshold_matches??0)+' neeligibile; '+(r.skipped_matches??0)+' fără date suficiente. '+'Meciuri în program: '+(r.schedule_total??r.fixtures??0)+'; dintre acestea, '+(r.context_only_matches??0)+' din PitchAPI. Pronosticuri europene noi: '+(r.euro?.new??0)+'; fără istoric suficient: '+(r.euro?.insufficient??0)+'. '+(r.fixtures===0?'Niciun meci viitor în modelul selectiv; vezi secțiunea Europa. ':'')+(r.competition_errors?.length?'Probleme surse: '+r.competition_errors.join('; '):'');
-    }catch(e){note.textContent='Actualizare nereușită: '+e.message+' · Se reîncarcă datele deja salvate.';}
+    }catch(e){note.textContent='Actualizare nereușită: '+e.message+' · Datele salvate rămân afișate; poți apăsa din nou Actualizează.';}
     finally{
         try{await reload(true);if(historyVisible())loadHistory(true);}finally{btn.textContent='Actualizează';btn.disabled=false;$('#refreshAdmin').disabled=false;refreshing=false;}
     }
+}
+async function resumeRefreshIfRunning(){
+    try{const st=await api('/api/refresh/status',{},15000);if(st.running)runRefresh(null,true);}catch(e){}
 }
 $('#refresh').onclick=()=>runRefresh();
 $('#refreshAdmin').onclick=()=>{const token=prompt('Introdu ADMIN_TOKEN configurat în Render (nu este salvat în browser).');if(token!==null&&token.trim())runRefresh(token.trim());};
@@ -400,7 +440,7 @@ $('#pitchLoad').onclick=async()=>{const mid=$('#pitchMatch').value,part=$('#pitc
 $('#pitchProfile').onclick=async()=>{const id=$('#pitchId').value.trim(),kind=$('#pitchKind').value,mid=$('#pitchMatch').value;if(!id)return;const profile=['teams','players','leagues'].includes(kind);if(!profile&&!mid){$('#pitchNotice').textContent='Alege și meciul.';return}const path=profile?'/api/pitch/profile/'+kind+'/'+encodeURIComponent(id):'/api/pitch/item/'+encodeURIComponent(mid)+'/'+kind+'/'+encodeURIComponent(id);const d=await pitchAction(()=>api(path));if(d)pitchDisplay(d,'Detalii PitchAPI')};
 document.addEventListener('click',e=>{const b=e.target.closest('[data-pitch-match]');if(!b)return;const mid=b.dataset.pitchMatch;document.querySelector('[data-tab="advanced"]').click();const sel=$('#advancedMatch');if(![...sel.options].some(o=>o.value===mid))sel.add(new Option('Meci asociat · '+mid,mid));sel.value=mid;$('#advancedLoad').click()});
 
-reload();
+reload();resumeRefreshIfRunning();
 // Reîncarcă secțiunile vizibile, fără a suprascrie cereri manuale în curs.
 setInterval(()=>{if(!document.hidden&&!refreshing){if(!$('#advanced').classList.contains('hidden')&&advancedDay!==localDay())loadAdvancedSchedule();reload()}},60000);
 setInterval(()=>{if(!document.hidden&&showDay()&&!refreshing)reload()},1000);

@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.8.0"
+APP_VERSION = "6.9.0"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -70,6 +70,15 @@ MAX_PICKS = 5
 HISTORY_DAYS = 150
 HALF_LIFE_DAYS = 55
 refresh_lock = asyncio.Lock()
+refresh_start_lock = asyncio.Lock()
+# 6.9.0: stare explicită a actualizării manuale, citită instant de frontend
+# (polling + recuperare după reîncărcarea paginii), fără acces la DB.
+refresh_state = {'state':'idle','running':False,'job_id':None,'started_at':None,
+                 'finished_at':None,'message':'Nicio actualizare pornită în această sesiune.',
+                 'result':None,'error':None,'retry_after':0}
+_refresh_job_counter = 0
+background_tasks = set()
+history_background_days = set()
 # Numai coordonate verificate, introduse de administrator, după numele stadionului.
 try:
     VENUE_COORDS = json.loads(os.getenv("VENUE_COORDS_JSON", "{}"))
@@ -338,13 +347,13 @@ async def af_get(path, params, ttl=900):
         if key in af_error_cache:
             _, status, message=af_error_cache[key]; raise HTTPException(status,message)
         disk_key=cache_key('af:'+hashlib.sha256(AF_TOKEN.encode()).hexdigest()+path,params)
-        cached=cache_read(disk_key)
+        cached=await asyncio.to_thread(cache_read,disk_key)
         if cached is not None: return cached
         while af_calls and clock()-af_calls[0]>=61: af_calls.popleft()
         if len(af_calls)>=10:
             await asyncio.sleep(max(0.1,61-(clock()-af_calls[0])))
             while af_calls and clock()-af_calls[0]>=61: af_calls.popleft()
-        quota_take()
+        await asyncio.to_thread(quota_take)
         af_calls.append(clock())
         async with httpx.AsyncClient(timeout=25) as client:
             r=await client.get(AF_BASE+path,params=params,headers={'x-apisports-key':AF_TOKEN})
@@ -371,7 +380,7 @@ async def af_get(path, params, ttl=900):
         rows=data.get('response')
         if not isinstance(rows,list): raise HTTPException(502,'API-Football: răspuns invalid.')
         af_cache[key]=(clock()+ttl,rows)
-        cache_write(disk_key,rows,ttl)
+        await asyncio.to_thread(cache_write,disk_key,rows,ttl)
         return rows
 
 def af_match(raw):
@@ -530,8 +539,8 @@ async def pitch_day_schedule(today,start,end):
         except Exception as exc:
             notices.append('PitchAPI '+day.isoformat()+': '+(str(exc.detail) if isinstance(exc,HTTPException) else 'date indisponibile'))
     rows={m['id']:m for r in raw if (m:=pitch_schedule_match(r)) and in_day(m['utcDate'],start,end)}
-    remember_pitch_matches(rows.values())
-    return remembered_pitch_matches(today),notices,successes,len(raw)
+    await asyncio.to_thread(remember_pitch_matches,list(rows.values()))
+    return await asyncio.to_thread(remembered_pitch_matches,today),notices,successes,len(raw)
 
 
 async def combined_schedule(today,start,end):
@@ -571,8 +580,8 @@ async def combined_schedule(today,start,end):
         except Exception as exc:
             notices.append('API-Football: date indisponibile (verifică cheia, sezonul și limita)'); logger.warning('AF schedule: %s',type(exc).__name__)
     rows=list({m['id']:m for m in rows if type(m.get('id')) is int}.values())
-    remember_matches(rows)
-    context=remembered_pitch_matches(today)
+    await asyncio.to_thread(remember_matches,rows)
+    context=await asyncio.to_thread(remembered_pitch_matches,today)
     if pitch.KEY:
         context,pitch_notices,successes,returned=await pitch_day_schedule(today,start,end)
         notices.extend(pitch_notices)
@@ -591,7 +600,7 @@ async def competition_history(code, today):
     path=f'/competitions/{code}/matches'
     params={'status':'FINISHED','dateFrom':(today-timedelta(days=HISTORY_DAYS)).isoformat(),'dateTo':today.isoformat()}
     key=cache_key('competition-history-v2:'+hashlib.sha256((FD_TOKEN+'|'+AF_TOKEN).encode()).hexdigest()+path,params)
-    cached=cache_read(key)
+    cached=await asyncio.to_thread(cache_read,key)
     if isinstance(cached,list): return cached
     try:
         data=await fd_get(path,params)
@@ -603,7 +612,7 @@ async def competition_history(code, today):
     rows=data.get('matches') if isinstance(data,dict) else None
     if not isinstance(rows,list): raise HTTPException(502,'Istoric competiție invalid.')
     rows=[m for m in rows if isinstance(m,dict)]
-    cache_write(key,rows,1800 if rows else 300)
+    await asyncio.to_thread(cache_write,key,rows,1800 if rows else 300)
     return rows
 
 
@@ -621,7 +630,7 @@ async def team_history(tid,today,national=False):
         path=f'/teams/{tid}/matches'
         params={'status':'FINISHED','dateFrom':(today-timedelta(days=days)).isoformat(),'dateTo':today.isoformat(),'limit':40 if national else 25}
         disk_key=cache_key('fd:team:'+hashlib.sha256(FD_TOKEN.encode()).hexdigest()+path,params)
-        rows=cache_read(disk_key)
+        rows=await asyncio.to_thread(cache_read,disk_key)
         if rows is None:
             try:
                 rows=(await original_fd_get(path,params)).get('matches',[])
@@ -630,7 +639,7 @@ async def team_history(tid,today,national=False):
                 if status not in (400,403): raise
                 # Unele planuri refuză intervalul explicit. Datele sunt filtrate local înainte de calcul.
                 rows=(await original_fd_get(path,{'status':'FINISHED','limit':40 if national else 25})).get('matches',[])
-            cache_write(disk_key,rows,3600)
+            await asyncio.to_thread(cache_write,disk_key,rows,3600)
     fd_history_cache[key]=(now+timedelta(hours=1),rows)
     return rows
 
@@ -1307,6 +1316,14 @@ def save_forecast(match, picks):
     return min(len(picks), MAX_PICKS)
 
 
+def _fit_competition(history,now):
+    games=historical_games(history,now)
+    return games,fit_strengths(games),fit_strengths(historical_games(history,now,90,35))
+
+def _fit_mixed(history,now,national):
+    games=historical_games(history,now,730 if national else 365,180 if national else 100)
+    return games,fit_strengths(games)
+
 async def refresh(x_admin_token=None):
     if not (FD_TOKEN or AF_TOKEN or pitch.KEY):
         raise HTTPException(503,"Configurează FOOTBALL_DATA_TOKEN, API_FOOTBALL_KEY sau PITCHAPI_KEY.")
@@ -1316,7 +1333,7 @@ async def refresh(x_admin_token=None):
         now=datetime.now(timezone.utc)
         today, day_start, day_end=day_bounds(now)
         data=await combined_schedule(today,day_start,day_end)
-        settled=settle_from_results(data['matches'])
+        settled=await asyncio.to_thread(settle_from_results,data['matches'])
         fixtures=[m for m in data['matches'] if m.get('status') in ('TIMED','SCHEDULED') and utc(m.get('utcDate')) and utc(m['utcDate'])>now]
         context=data.get('context_matches',[])
         status_counts=defaultdict(int)
@@ -1330,8 +1347,8 @@ async def refresh(x_admin_token=None):
         skipped=len(fixtures)-sum(map(len,groups.values())); rejection_counts=defaultdict(int); already_published=0
         euro={'new':0,'insufficient':0,'notices':[]}
         try:
-            pitch_matches=remembered_pitch_matches(today)
-            euro_model.settle(sys.modules[__name__],pitch_matches)
+            pitch_matches=await asyncio.to_thread(remembered_pitch_matches,today)
+            await asyncio.to_thread(euro_model.settle,sys.modules[__name__],pitch_matches)
             euro=await euro_model.generate(sys.modules[__name__],pitch_matches,today,datetime.now(timezone.utc))
             errors.extend(euro['notices'])
         except Exception:
@@ -1339,6 +1356,7 @@ async def refresh(x_admin_token=None):
             errors.append('Pronosticuri europene: calcul indisponibil.')
             euro['notices'].append('Calcul indisponibil; verifică logurile Render.')
         for code, matches in groups.items():
+            await asyncio.sleep(0)  # 6.9.0: nu blocăm health/istoric/bilet
             # Cups/national fixtures cannot qualify under 4.4.0; analysis remains available on demand.
             if all(str((m.get('competition') or {}).get('type') or '').casefold() not in ('league','league competition') for m in matches):
                 below_threshold+=len(matches)
@@ -1350,8 +1368,7 @@ async def refresh(x_admin_token=None):
             except Exception as exc:
                 history_failed=True; logger.warning('History %s: %s',code,type(exc).__name__)
                 errors.append(str(code)+': istoric competiție indisponibil')
-            games=historical_games(history,now); fit=fit_strengths(games)
-            recent_fit=fit_strengths(historical_games(history,now,90,35))
+            games,fit,recent_fit=await asyncio.to_thread(_fit_competition,history,now)
             for m in matches:
                 try:
                     h,a=team_id(m,'home'),team_id(m,'away')
@@ -1364,8 +1381,7 @@ async def refresh(x_admin_token=None):
                     if national or not fit or any(len(team_form(games,t)[0])<MIN_TEAM_MATCHES for t in (h,a)):
                         try:
                             hh=await team_history(h,today,national); aa=await team_history(a,today,national)
-                            selected_games=historical_games(history+hh+aa,now,730 if national else 365,180 if national else 100)
-                            selected_fit=fit_strengths(selected_games); mixed=True
+                            selected_games,selected_fit=await asyncio.to_thread(_fit_mixed,history+hh+aa,now,national); mixed=True
                         except Exception as exc:
                             # Istoricul vechi nu este șters la o eroare temporară de furnizor.
                             if not fit or any(len(team_form(games,t)[0])<MIN_TEAM_MATCHES for t in (h,a)):
@@ -1374,7 +1390,7 @@ async def refresh(x_admin_token=None):
                                 if msg not in errors: errors.append(msg)
                                 continue
                     try:
-                        save_analysis(m, selected_games, mixed, national, now)
+                        await asyncio.to_thread(save_analysis,m,selected_games,mixed,national,now)
                     except Exception as exc:
                         logger.warning('Analysis snapshot: %s',type(exc).__name__)
                     if not selected_fit or any(len(team_form(selected_games,t)[0])<MIN_TEAM_MATCHES for t in (h,a)):
@@ -1383,12 +1399,12 @@ async def refresh(x_admin_token=None):
                         continue
                     weather_note=await weather_for_match(m)
                     reasons=[]
-                    picks=choose_picks(m,selected_games,selected_fit,weather_note,mixed=mixed,national=national,recent_fit=recent_fit,rejection=reasons)
+                    picks=await asyncio.to_thread(choose_picks,m,selected_games,selected_fit,weather_note,mixed=mixed,national=national,recent_fit=recent_fit,rejection=reasons)
                     if mixed: mixed_matches+=1
                     if not picks:
                         below_threshold+=1
                         for reason in reasons: rejection_counts[reason]+=1
-                    saved=save_forecast(m,picks)
+                    saved=await asyncio.to_thread(save_forecast,m,picks)
                     if picks and not saved:
                         with db() as con:
                             if con.execute('SELECT id FROM predictions WHERE match_id=?',(m['id'],)).fetchone(): already_published+=1
@@ -1409,8 +1425,8 @@ async def refresh(x_admin_token=None):
             con.execute("INSERT INTO refresh_log(refreshed_at,status,details) VALUES(?,?,?)",
                         (stamp,"PARTIAL" if skipped or errors or euro.get("insufficient") else "EMPTY" if not fixtures and not euro.get("new") and not euro.get("already_saved") else "OK",json.dumps(details)))
         try:
-            await ticket_odds.collect(sys.modules[__name__])
-            publish_daily_ticket()
+            await asyncio.wait_for(ticket_odds.collect(sys.modules[__name__]),timeout=60)
+            await asyncio.to_thread(publish_daily_ticket)
         except Exception:
             logger.exception("Daily ticket publication failed")
         return {"ok":True,**details,"updated_at":stamp,
@@ -1429,26 +1445,48 @@ async def refresh_endpoint(x_admin_token: Optional[str]=Header(default=None)):
 manual_refresh_task = None
 manual_refresh_result = None
 
+def _set_refresh_state(state,message,result=None,error=None,retry_after=0):
+    global refresh_state
+    now_iso=datetime.now(timezone.utc).isoformat()
+    refresh_state={**refresh_state,'state':state,'running':state=='running',
+                   'message':message,'result':result,'error':error,
+                   'retry_after':retry_after,
+                   'finished_at':None if state=='running' else now_iso}
+    return dict(refresh_state)
+
+def _refresh_state_payload():
+    payload=dict(refresh_state)
+    payload['running']=bool(payload.get('running') or refresh_lock.locked()
+                            or (manual_refresh_task and not manual_refresh_task.done()))
+    if payload['running'] and payload.get('state')!='running':
+        payload['state']='running'
+        payload['message']='Actualizare în curs pe server.'
+    return payload
+
 async def run_manual_refresh():
     global manual_refresh_result
+    _set_refresh_state('running','Actualizare în curs. Datele salvate rămân vizibile.')
     try:
-        manual_refresh_result = await refresh(x_admin_token=None)
+        manual_refresh_result = await refresh()
         try:
             if not settle_lock.locked():
                 settlement = await asyncio.wait_for(settle_pending(), timeout=20)
-                manual_refresh_result['settled'] += settlement['settled']
+                manual_refresh_result['settled'] = manual_refresh_result.get('settled',0) + settlement['settled']
         except Exception:
             logger.warning('Manual settlement incomplete; automatic settlement will retry.')
+        _set_refresh_state('done','Actualizare finalizată.',result=manual_refresh_result)
     except HTTPException as exc:
         log_refresh_failure(exc)
         manual_refresh_result = {'ok':False,'error':str(exc.detail),'updated_at':datetime.now(timezone.utc).isoformat()}
-    except Exception:
+        _set_refresh_state('error','Actualizare nereușită: '+str(exc.detail),result=manual_refresh_result,error=str(exc.detail))
+    except Exception as exc:
         logger.exception('Manual refresh failed')
         log_refresh_failure(exc)
         manual_refresh_result = {'ok':False,'error':'Actualizare nereușită. Verifică logurile Render.','updated_at':datetime.now(timezone.utc).isoformat()}
+        _set_refresh_state('error','Actualizare nereușită. Datele salvate sunt păstrate; poți reîncerca.',result=manual_refresh_result,error=manual_refresh_result['error'])
     finally:
         try:
-            await ticket_odds.collect(sys.modules[__name__])
+            await asyncio.wait_for(ticket_odds.collect(sys.modules[__name__]),timeout=45)
             await asyncio.to_thread(publish_daily_ticket)
         except Exception:
             logger.exception('Ticket recovery after manual refresh failed')
@@ -1468,37 +1506,42 @@ def claim_public_refresh(now=None):
 
 @app.post('/api/refresh/start')
 async def start_manual_refresh(x_admin_token: Optional[str]=Header(default=None)):
-    global manual_refresh_task, manual_refresh_result
+    """6.9.0: răspunde imediat; apăsările repetate întorc aceeași stare."""
+    global manual_refresh_task, manual_refresh_result, _refresh_job_counter
     if not (FD_TOKEN or AF_TOKEN or pitch.KEY):
         raise HTTPException(503,'Configurează cel puțin un furnizor de date.')
     if x_admin_token is not None:
         require_admin(x_admin_token)
-    if refresh_lock.locked() or (manual_refresh_task and not manual_refresh_task.done()):
-        return {'running':True}
-    # Administratorul poate recalcula imediat, fără a elimina protecția publică.
-    if x_admin_token is not None:
-        retry_after=0
-    else:
-        retry_after=claim_public_refresh()
-    if retry_after:
-        return {'running':False,'cached':True,'retry_after':retry_after}
-    manual_refresh_result=None
-    manual_refresh_task=asyncio.create_task(run_manual_refresh())
-    return {'running':True}
+    async with refresh_start_lock:
+        if refresh_lock.locked() or (manual_refresh_task and not manual_refresh_task.done()):
+            return _refresh_state_payload()
+        retry_after=0 if x_admin_token is not None else await asyncio.to_thread(claim_public_refresh)
+        if retry_after:
+            return _set_refresh_state('cached',
+                'Datele sunt deja proaspete; recalcularea poate fi pornită din nou în '
+                +str(max(1,round(retry_after/60)))+' minute. Se afișează datele salvate.',
+                result=manual_refresh_result,retry_after=retry_after)
+        manual_refresh_result=None
+        _refresh_job_counter+=1
+        refresh_state.update({'job_id':_refresh_job_counter,
+                              'started_at':datetime.now(timezone.utc).isoformat()})
+        _set_refresh_state('running','Actualizare pornită. Datele salvate rămân vizibile.')
+        manual_refresh_task=asyncio.create_task(run_manual_refresh())
+        return _refresh_state_payload()
 
 @app.get('/api/refresh/status')
 def manual_refresh_status():
-    running=refresh_lock.locked() or bool(manual_refresh_task and not manual_refresh_task.done())
-    if running: return {'running':True}
-    if manual_refresh_result is not None:
-        last=latest_refresh()
-        if not last or manual_refresh_result.get("updated_at", "") >= last["updated_at"]:
-            return {"running":False,"result":manual_refresh_result}
-    # Dacă a rulat actualizarea automată, arătăm ultimul rezultat din ziua curentă.
+    # Starea din memorie e instantă; DB doar ca rezervă după restart.
+    if refresh_state.get('state')!='idle' or refresh_lock.locked():
+        return _refresh_state_payload()
     last=latest_refresh()
     if last:
-        return {'running':False,'result':{'ok':last['status']!='ERROR',**last['details'],'status':last['status'],'updated_at':last['updated_at']}}
-    return {'running':False,'result':None}
+        result={'ok':last['status']!='ERROR',**last['details'],'status':last['status'],'updated_at':last['updated_at']}
+        return {'state':'done' if result['ok'] else 'error','running':False,
+                'message':'Ultima actualizare înregistrată.','result':result,
+                'error':None if result['ok'] else (result.get('error') or 'Ultima actualizare a eșuat.'),
+                'retry_after':0,'job_id':None,'started_at':None,'finished_at':last['updated_at']}
+    return _refresh_state_payload()
 
 @app.get("/api/predictions")
 async def predictions(status: Optional[str]=None):
@@ -1549,10 +1592,13 @@ async def predictions(status: Optional[str]=None):
         # 6.7.0: risc din echipele de start, doar în fereastra de 90 min,
         # în bugetul Highlightly existent; selecțiile nu se schimbă.
         try:
-            await free_sources.annotate_lineup_risk(sys.modules[__name__], result)
+            await asyncio.wait_for(free_sources.annotate_lineup_risk(sys.modules[__name__], result),timeout=10)
         except Exception:
             logger.warning('Lineup risk annotation failed; predictions unchanged.')
-        await annotate_today_signals(result)
+        try:
+            await asyncio.wait_for(annotate_today_signals(result),timeout=10)
+        except Exception:
+            logger.warning('Today signals annotation timed out; predictions unchanged.')
     return {"predictions":result, "local_date":today.isoformat(), "refresh":latest_refresh(today) if status=="TODAY" else None, "refresh_in_progress":refresh_lock.locked()}
 
 
@@ -2287,9 +2333,9 @@ def ticket_views(con, rows):
 async def daily_tickets(offset:int=0, limit:int=30):
     # Opening the ticket/history also retries settlement (throttled), so a
     # sleeping free-tier service does not leave yesterday pending forever.
-    await maybe_settle_history()
+    schedule_settlement()  # 6.9.0: evaluare în fundal, biletul răspunde imediat
     try:
-        publish_daily_ticket()
+        await asyncio.to_thread(publish_daily_ticket)
     except Exception:
         logger.exception('Daily ticket publication on view failed')
     offset=max(0,offset); limit=max(1,min(90,limit))
@@ -2323,13 +2369,16 @@ async def daily_tickets(offset:int=0, limit:int=30):
     # 6.7.0: risc echipe de start pe biletul de azi + preview/alternative,
     # doar în fereastra de 90 min; istoricul nu se atinge.
     try:
-        await free_sources.annotate_lineup_risk(
+        await asyncio.wait_for(free_sources.annotate_lineup_risk(
             sys.modules[__name__],
-            (current['selections'] if current else []) + preview + alternatives)
+            (current['selections'] if current else []) + preview + alternatives),timeout=10)
     except Exception:
         logger.warning('Lineup risk annotation failed; ticket unchanged.')
-    await annotate_today_signals(
-        (current['selections'] if current else []) + preview + alternatives)
+    try:
+        await asyncio.wait_for(annotate_today_signals(
+            (current['selections'] if current else []) + preview + alternatives),timeout=10)
+    except Exception:
+        logger.warning('Today signals annotation timed out; ticket unchanged.')
     variants,variants_note=ticket_variants(current['selections'] if current else preview)
     schedule_ticket_notifications()
     return {'local_date':today,'today':current,'alternatives':alternatives,'preview':preview,'ticket_max_matches':DAILY_TICKET_MAX,'ticket_min_probability':TICKET_MIN_PROBABILITY,'ticket_min_stress':TICKET_MIN_STRESS,'odds_notice':price_info['notice'],'variants':variants,'variants_note':variants_note,'min_odds':TICKET_MIN_ODDS,'history':rows[offset:offset+limit], 'total':len(rows),'offset':offset,'limit':limit,'summary':summary,'refresh_in_progress':refresh_lock.locked(),'refresh':latest_refresh()}
@@ -2373,26 +2422,49 @@ def settle_from_results(matches):
 
 @app.get("/api/history/results")
 async def history_results(day: Optional[date]=None, saved_only: bool=False):
+    """6.9.0: istoricul salvat răspunde imediat; sursele externe și
+    evaluarea rulează în fundal și nu pot bloca sau goli pagina."""
     today = day_bounds()[0]
     selected = day or today-timedelta(days=1)
     if selected > today:
         raise HTTPException(400, "Alege ziua curentă sau o zi anterioară.")
     _, start, end = day_bounds(datetime.combine(selected, datetime.min.time(), tzinfo=LOCAL_TZ))
-    notices=[]; sources=[]
-    if not saved_only and selected >= today-timedelta(days=365):
+    notices=[]; sources=['Istoric salvat']
+    running=False
+    if not saved_only:
+        if selected >= today-timedelta(days=365):
+            running=schedule_history_background(selected,start,end)
+            notices.append('Se verifică sursele de rezultate în fundal; datele salvate sunt afișate imediat.')
+        else:
+            notices.append('Pentru date mai vechi de 365 de zile se afișează arhiva locală.')
+    payload=await asyncio.to_thread(_history_saved_payload,selected,start,end,sources,notices)
+    payload['settlement_running']=running
+    payload['refresh_in_progress']=refresh_lock.locked()
+    return payload
+
+def schedule_history_background(selected,start,end):
+    key=selected.isoformat()
+    if key in history_background_days:
+        return True
+    history_background_days.add(key)
+    async def job():
         try:
-            data=await combined_schedule(selected,start,end)
-            sources=data['sources']; notices=data['notices']
-        except Exception:
-            notices.append('Sursele de rezultate nu sunt disponibile; se afișează numai datele salvate.')
-    elif not saved_only:
-        notices.append('Pentru date mai vechi de 365 de zile se afișează arhiva locală.')
+            try:
+                data=await asyncio.wait_for(combined_schedule(selected,start,end),timeout=30)
+                await asyncio.to_thread(settle_from_results,data.get('matches',[]))
+            except Exception:
+                logger.warning('History background sources unavailable; saved history kept.')
+            await _settle_history_once(selected)
+        finally:
+            history_background_days.discard(key)
+    task=asyncio.create_task(job()); background_tasks.add(task)
+    task.add_done_callback(background_tasks.discard)
+    return True
+
+def _history_saved_payload(selected,start,end,sources,notices):
     matches=remembered_matches(selected)
     context=supplemental_matches(matches,remembered_pitch_matches(selected))
-    if (matches or context) and not sources: sources=['Istoric salvat']
     settle_from_results(matches)
-    if selected < today:
-        await maybe_settle_history(selected)
     with db() as con:
         predictions=[dict(r) for r in con.execute("""SELECT * FROM predictions
             WHERE julianday(kickoff)>=julianday(?) AND julianday(kickoff)<julianday(?)
@@ -2409,8 +2481,7 @@ async def history_results(day: Optional[date]=None, saved_only: bool=False):
         final_text=f"{final[0]}-{final[1]}" if m.get("status")=="FINISHED" and all(type(x) is int and x>=0 for x in final) else None
         reg=regulation_score(m) if m.get("status")=="FINISHED" else None
         saved_score=next((p["actual_result"] for p in grouped.get(mid,[]) if p["actual_result"]),None)
-        results.append({"match_id":mid,"kickoff":m.get("utcDate"),"home_team":(m.get("homeTeam") or {}).get("name"),"away_team":(m.get("awayTeam") or {}).get("name"),"competition":(m.get("competition") or {}).get("name"),"status":"FINISHED" if saved_score else m.get("status"),"final_score":final_text,"regulation_score":f"{reg[0]}-{reg[1]}" if reg else saved_score,"duration":score.get("duration"),"predictions":grouped.get(mid,[]),"source":"API-Football" if mid<0 else "football-data.org"})
-    # Preserve saved forecasts even if a provider is down or returns a different set of fixtures.
+        results.append({"match_id":mid,"kickoff":m.get("utcDate"),"home_team":(m.get("homeTeam") or {}).get("name"),"away_team":(m.get("awayTeam") or {}).get("name"),"competition":(m.get("competition") or {}).get("name"),"status":"FINISHED" if saved_score else m.get("status"),"final_score":final_text,"regulation_score":f"{reg[0]}-{reg[1]}" if reg else saved_score,"duration":score.get("duration"),"predictions":grouped.get(mid,[]),"source":"API-Football" if isinstance(mid,int) and mid<0 else "football-data.org"})
     for mid, picks in grouped.items():
         if mid in seen: continue
         p=picks[0]; saved=next((x["actual_result"] for x in picks if x["actual_result"]),None)
@@ -2430,11 +2501,7 @@ async def history_results(day: Optional[date]=None, saved_only: bool=False):
         if mid not in seen_euro:
             results.append({**{k:p[k] for k in ('match_id','kickoff','home_team','away_team','competition')},'status':'FINISHED' if p.get('actual_result') else 'UNKNOWN','final_score':p.get('actual_result'),'regulation_score':None,'duration':None,'predictions':[p],'source':'Istoric PitchAPI salvat'})
     results.sort(key=lambda x:(x.get("kickoff") or "",str(x["match_id"])))
-    # Won/lost counts for the selected day, from saved rows only. European
-    # variants are the selections shown to the user, so count those instead
-    # of only the main 1X2 row; regular selections are already separate rows.
-    counted=[]
-    for p in predictions: counted.append(p.get('status'))
+    counted=[p.get('status') for p in predictions]
     for p in euro_rows.values():
         variants=p.get('variants') or []
         counted.extend(v.get('status') for v in variants) if variants else counted.append(p.get('status'))
@@ -2452,27 +2519,43 @@ async def history_results(day: Optional[date]=None, saved_only: bool=False):
     return {"day":selected.isoformat(),"matches":results,"summary":summary,"sources":sources,"notices":notices,"storage":"postgresql" if DATABASE_URL else "sqlite","updated_at":datetime.now(timezone.utc).isoformat()}
 
 
+def schedule_settlement(day=None):
+    """Pornește evaluarea în fundal (dedupe + throttle), fără a bloca citirea."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    if settle_lock.locked():
+        return True
+    task=asyncio.create_task(_settle_history_once(day))
+    background_tasks.add(task); task.add_done_callback(background_tasks.discard)
+    return True
+
 async def maybe_settle_history(day=None):
-    """Retry settlement when history/tickets are opened, at most every 5 min."""
+    return schedule_settlement(day)
+
+async def _settle_history_once(day=None):
+    """Retry settlement at most every 5 min; rulează doar în fundal."""
     global last_history_settle_attempt
     if settle_lock.locked():
         return
     now_ts=datetime.now(timezone.utc).timestamp()
     if now_ts-last_history_settle_attempt < SETTLE_INTERVAL:
         return
-    with db() as con:
-        pending=con.execute("""SELECT COUNT(*) AS n FROM predictions
-            WHERE status='PENDING' AND julianday(kickoff) <= julianday('now')""").fetchone()['n']
-        pending+=con.execute("""SELECT COUNT(*) AS n FROM euro_predictions
-            WHERE status='PENDING' AND julianday(kickoff) <= julianday('now')""").fetchone()['n']
-    if not pending:
+    def pending_count():
+        with db() as con:
+            n=con.execute("""SELECT COUNT(*) AS n FROM predictions
+                WHERE status='PENDING' AND julianday(kickoff) <= julianday('now')""").fetchone()['n']
+            n+=con.execute("""SELECT COUNT(*) AS n FROM euro_predictions
+                WHERE status='PENDING' AND julianday(kickoff) <= julianday('now')""").fetchone()['n']
+        return n
+    if not await asyncio.to_thread(pending_count):
         return
     last_history_settle_attempt=now_ts
     try:
         await asyncio.wait_for(settle_pending(day), timeout=25)
     except Exception:
         logger.warning('History settlement retry incomplete; automatic settlement will retry.')
-
 
 async def settle_pending(day=None):
     global last_settlement
