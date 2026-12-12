@@ -17,11 +17,11 @@ import app
 import free_sources as fs
 import ticket_odds
 
-assert app.APP_VERSION == '6.11.2'
+assert app.APP_VERSION == '6.11.3'
 app.init_db()
 app.TAB_WAIT_SECONDS = 0.3
 today = app.day_bounds()[0]
-# 6.11.2: kickoff la finalul zilei (cu ora fixă 20:00 testul cădea seara,
+# 6.11.3: kickoff la finalul zilei (cu ora fixă 20:00 testul cădea seara,
 # după startul mock; mâine ar ieși din programul zilei)
 kickoff = (datetime.combine(today, datetime.min.time(), tzinfo=app.LOCAL_TZ)
            + timedelta(hours=23, minutes=59))
@@ -179,17 +179,17 @@ with TestClient(app.app) as client:
     print('PASS /api/context/today fallback salvat pentru toate vederile')
 
     home = client.get('/').text
-    assert '6.11.2' in home and 'AI 6.11.2' in home
+    assert '6.11.3' in home and 'AI 6.11.3' in home
     assert 'AI 6.10.1' not in home and 'AI 6.10.2' not in home
     for snippet in ('badgeSpan(r.team)', 'badgeSpan(t.team)',
                     'badgeSpan(m.homeTeam?.name)', 'În așteptare',
                     'se reîncearcă automat', 'Probabilități salvate',
-                    'Formă și medii din date salvate'):
+                    'Formă și medii · ultimele 5 meciuri'):
         assert snippet in home, snippet
     assert 'Server indisponibil' not in home
     sw = client.get('/sw.js').text
-    assert 'football-offline-v6112' in sw
-    print('PASS frontend 6.11.2: versiune, sigle, reîncercări, etichete')
+    assert 'football-offline-v6113' in sw
+    print('PASS frontend 6.11.3: versiune, sigle, reîncercări, etichete')
 
 # --- prima apăsare: estimări lente + esențial existent -> amânare, nu eșec
 def fixture(mid, code):
@@ -292,4 +292,4 @@ first = len(SEARCHED)
 profile = asyncio.run(fs.team_profile(app, 'Echipă Necunoscută XYZ'))
 assert len(SEARCHED) > first, SEARCHED
 print('PASS sigle Racing Santander + negativul gol nu otrăvește cache-ul')
-print('TOATE TESTELE 6.11.2 AU TRECUT')
+print('TOATE TESTELE 6.11.3 AU TRECUT')

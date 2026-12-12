@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.11.2"
+APP_VERSION = "6.11.3"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -4998,8 +4998,9 @@ def _saved_team_block(finished, team_name, cutoff, limit, analysis_team=None, in
                 'source': ' + '.join(sources) or 'Rezultate salvate'}
     # Fără rezultate salvate: rezumatul din analiza salvată la publicare.
     if isinstance(analysis_team, dict):
-        w = (analysis_team.get('windows') or {}).get('10') or \
-            (analysis_team.get('windows') or {}).get('5') or {}
+        # 6.11.3: afișarea formei = ultimele 5 meciuri, nu 10.
+        w = (analysis_team.get('windows') or {}).get('5') or \
+            (analysis_team.get('windows') or {}).get('10') or {}
         n = w.get('n') or 0
         if n:
             gf_avg, ga_avg = w.get('gf'), w.get('ga')
@@ -5013,7 +5014,7 @@ def _saved_team_block(finished, team_name, cutoff, limit, analysis_team=None, in
             form = analysis_team.get('form')
             return {'team': team_name, 'games': [], 'summary': summary,
                     'home': context_summary([]), 'away': context_summary([]),
-                    'form': form if form and form != 'n/d' else None,
+                    'form': form[-5:] if form and form != 'n/d' else None,
                     'source': 'Analiză salvată la publicare'}
     return {'team': team_name, 'games': [], 'summary': context_summary([]),
             'home': context_summary([]), 'away': context_summary([]),
@@ -5044,7 +5045,7 @@ def _saved_context_sync(view):
             except Exception:
                 analysis = None
         a_teams = (analysis or {}).get('teams') or []
-        limit = 5 if view == 'form' else 10
+        limit = 5 if view in ('form', 'h2h') else 10
         blocks = [
             _saved_team_block(finished, pick.get('home_team'), cutoff, limit,
                               a_teams[0] if len(a_teams) > 0 else None, index),
@@ -5075,7 +5076,7 @@ def _saved_context_sync(view):
                                'source': m.get('source') or 'Rezultate salvate',
                                'competition': (m.get('competition') or {}).get('name')})
             direct.sort(key=lambda g: g['date'] or '', reverse=True)
-            item['h2h'] = direct[:10]
+            item['h2h'] = direct[:5]
             item['h2h_summary'] = context_summary(item['h2h'])
             item['teams'] = blocks
             item['scope'] = (
@@ -5487,9 +5488,9 @@ def _saved_analysis_payload(m, finished=None, index=None):
         cutoff = utc(m.get('utcDate')) or datetime.now(timezone.utc)
         a_teams = (out['analysis'] or {}).get('teams') or []
         out['saved_form'] = [
-            _saved_team_block(finished, home, cutoff, 10,
+            _saved_team_block(finished, home, cutoff, 5,
                               a_teams[0] if len(a_teams) > 0 else None, index),
-            _saved_team_block(finished, away, cutoff, 10,
+            _saved_team_block(finished, away, cutoff, 5,
                               a_teams[1] if len(a_teams) > 1 else None, index)]
     except Exception:
         pass

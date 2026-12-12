@@ -15,11 +15,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 os.environ.pop('DATABASE_URL', None)
 import app
 
-assert app.APP_VERSION == '6.11.2'
+assert app.APP_VERSION == '6.11.3'
 root = os.path.join(os.path.dirname(__file__), '..')
 html = open(os.path.join(root, 'static/index.html'), encoding='utf-8').read()
 sw = open(os.path.join(root, 'static/sw.js'), encoding='utf-8').read()
-assert 'AI 6.11.2' in html and 'football-offline-v6112' in sw
+assert 'AI 6.11.3' in html and 'football-offline-v6113' in sw
 assert '.ticket-selection-line .track{height:7px}' in html
 assert '.ticket-selection-line .prob{font-size:21px}' in html
 # 6.11.1: rubrica de variante nu mai există în frontend
@@ -81,4 +81,4 @@ assert '[lineup][weather][fatigue]' in card
 assert 'Probabilitate combinată calibrată' in card and '63.7%' in card
 assert 'nominal 98.7%' in card
 print('PASS bilet/istoric: procent mare + dungă verde; variante eliminate din UI')
-print('TOATE TESTELE 6.11.2 AU TRECUT')
+print('TOATE TESTELE 6.11.3 AU TRECUT')

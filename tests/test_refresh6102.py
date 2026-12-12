@@ -18,12 +18,12 @@ import app
 import free_sources as fs
 import ticket_odds
 
-assert app.APP_VERSION == '6.11.2'
+assert app.APP_VERSION == '6.11.3'
 assert app.REFRESH_DEADLINE_SECONDS <= 180, app.REFRESH_DEADLINE_SECONDS
 app.init_db()
 app.TAB_WAIT_SECONDS = 0.3
 today = app.day_bounds()[0]
-# 6.11.2: kickoff la finalul zilei (cu ora fixă 20:00 testul cădea seara,
+# 6.11.3: kickoff la finalul zilei (cu ora fixă 20:00 testul cădea seara,
 # după startul mock; mâine ar ieși din programul zilei)
 kickoff = (datetime.combine(today, datetime.min.time(), tzinfo=app.LOCAL_TZ)
            + timedelta(hours=23, minutes=59))
@@ -193,13 +193,13 @@ with TestClient(app.app) as client:
     print('PASS Clasament fallback din meciuri salvate')
 
     home = client.get('/').text
-    assert '6.11.2' in home
+    assert '6.11.3' in home
     for snippet in ('badgeSpan(g.team)', 'badgeSpan(m.home_team)',
                     'badgeSpan(p.home_team)'):
         assert snippet in home, snippet
     sw = client.get('/sw.js').text
-    assert 'football-offline-v6112' in sw
-    print('PASS frontend 6.11.2 + sigle în taburi + service worker nou')
+    assert 'football-offline-v6113' in sw
+    print('PASS frontend 6.11.3 + sigle în taburi + service worker nou')
 
 # --- sigle alias: căutarea canonică găsește Barcelona/Betis/Racing
 SEARCHED = []
@@ -225,4 +225,4 @@ for wanted in ('FC Barcelona', 'Real Betis Balompié',
     profile = asyncio.run(fs.team_profile(app, wanted))
     assert profile and profile['badge'], (wanted, profile, SEARCHED)
 print('PASS sigle alias Barcelona/Betis/Racing Santander:', SEARCHED)
-print('TOATE TESTELE 6.11.2 AU TRECUT')
+print('TOATE TESTELE 6.11.3 AU TRECUT')
