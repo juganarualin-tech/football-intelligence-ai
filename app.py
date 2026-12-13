@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.11.10"
+APP_VERSION = "6.11.11"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -336,6 +336,34 @@ def seed_known_history(con):
               "odds_status":"ESTIMATIV_FARA_COTA_REALA","status":status,"actual_result":result})
         con.execute("INSERT INTO daily_tickets(local_date,created_at,selections) VALUES(?,?,?) ON CONFLICT(local_date) DO UPDATE SET selections=excluded.selections",
           ("2026-12-12","2026-12-12T09:46:00+00:00",json.dumps(sels,ensure_ascii=False)))
+    # 6.11.11: biletul 2026-12-13 (publicat 07:57 UTC, inainte de primul
+    # start 11:15 UTC) seed insert-only: daca DB se goleste la redeploy,
+    # biletul revine PENDING; daca exista deja (inclusiv evaluat), NU se
+    # suprascrie niciodata inapoi la pending.
+    _today=[
+     (558805,"2026-12-13T11:15:00+00:00","PSV","Telstar 1963","Eredivisie","Home goals","Home Over 0.5",0.9532,0.9522,0.926),
+     (558495,"2026-12-13T14:00:00+00:00","FC Internazionale Milano","Torino FC","Serie A","Home goals","Home Over 0.5",0.9435,0.9435,0.913),
+     (558803,"2026-12-13T13:30:00+00:00","FC Groningen","Feyenoord Rotterdam","Eredivisie","Over/Under","Over 1.5",0.925,0.925,0.875),
+     (558801,"2026-12-13T19:00:00+00:00","AFC Ajax","SC Cambuur-Leeuwarden","Eredivisie","Home goals","Home Over 0.5",0.9144,0.9144,0.876),
+     (564780,"2026-12-13T20:00:00+00:00","Real Madrid CF","CA Osasuna","Primera Division","Home goals","Home Over 0.5",0.8743,0.8743,0.8012),
+    ]
+    _saved="2026-12-13T07:57:48+00:00"
+    _tids={}
+    for mid,kick,home,away,comp,market,sel,prob,cal,stress in _today:
+        con.execute("""INSERT INTO predictions(match_id,kickoff,home_team,away_team,competition,market,selection,probability,confidence,rationale,source_updated,created_at,model_version,status,actual_result)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL) ON CONFLICT(match_id,market,selection) DO NOTHING""",
+          (mid,kick,home,away,comp,market,sel,prob,"RIDICATĂ","Bilet 13.12.2026 restaurat permanent (seed 6.11.11).",_saved,_saved,MODEL_VERSION,"PENDING"))
+        r=con.execute("SELECT id FROM predictions WHERE match_id=? AND market=? AND selection=?",(mid,market,sel)).fetchone()
+        if r: _tids[mid]=r["id"]
+    _tsels=[{"id":_tids.get(mid),"match_id":mid,"kickoff":kick,"home_team":home,"away_team":away,
+      "competition":comp,"market":market,"selection":sel,"probability":prob,
+      "calibrated_probability":cal,"calibrated_base_probability":cal,
+      "calibrated_stress":stress,"scenario_min":stress,
+      "fair_odds":round(1/cal,2),"odds":None,"bookmaker":None,
+      "odds_status":"ESTIMATIV_FARA_COTA_REALA","status":"PENDING","actual_result":None}
+      for mid,kick,home,away,comp,market,sel,prob,cal,stress in _today]
+    con.execute("INSERT INTO daily_tickets(local_date,created_at,selections) VALUES(?,?,?) ON CONFLICT(local_date) DO NOTHING",
+      ("2026-12-13",_saved,json.dumps(_tsels,ensure_ascii=False)))
 
 
 # Cache permanent și cotă API independentă de restartul Render.
@@ -4130,7 +4158,9 @@ def ticket_views(con, rows):
             p['status']=actual['status'] if actual and actual['status'] in ('WON','LOST','PENDING') else 'PENDING'
             p['actual_result']=actual['actual_result'] if actual else None
         attach_cached_signals(t['selections'])
-        for p in t['selections']: decorate_selection_value(p)
+        for p in t['selections']:
+            p['market_ro']=_market_ro(p.get('market'),p.get('selection'))
+            decorate_selection_value(p)
         statuses=[p['status'] for p in t['selections']]
         t['status']='LOST' if 'LOST' in statuses else 'WON' if statuses and all(x=='WON' for x in statuses) else 'PENDING'
         t['calibrated_probability_product']=calibration.combined_probability(t['selections'])
@@ -6057,7 +6087,7 @@ def performance_detail(rows, now=None):
         return [{"label":k,**evaluation_summary(v)} for k,v in sorted(groups.items())]
     months=defaultdict(list)
     for d,r in dated: months[d.strftime("%Y-%m")].append(r)
-    return {"periods":periods,"by_market":grouped(lambda r:r.get("market") or "Necunoscut"),
+    return {"periods":periods,"by_market":grouped(lambda r:_market_ro(r.get("market"),None)),
             "by_selection":grouped(lambda r:_market_ro(r.get("market"),r.get("selection"))),
             "monthly":[{"label":k,**evaluation_summary(v)} for k,v in sorted(months.items())[-24:]],
             "note":"Perioade după data locală a meciului. Nu sunt estimări ale profitului; lipsesc cotele istorice de la publicare."}
@@ -6074,11 +6104,41 @@ _MARKET_RO = {
 }
 
 
+_MARKET_NAME_RO = {
+    'HOME_TEAM_TOTAL': 'Goluri gazde', 'Home goals': 'Goluri gazde',
+    'AWAY_TEAM_TOTAL': 'Goluri oaspeți', 'Away goals': 'Goluri oaspeți',
+    'TOTAL_GOALS': 'Total goluri', 'OVER_UNDER': 'Total goluri',
+    'Over/Under': 'Total goluri', 'BTTS': 'Ambele marchează',
+    'Both teams to score': 'Ambele marchează', '1X2': 'Rezultat final',
+}
+
+
 def _market_ro(market, selection):
-    if selection in _MARKET_RO:
-        return _MARKET_RO[selection]
-    text = f'{market or ""} {selection or ""}'.strip()
-    for en, ro in (('Over', 'Peste'), ('Under', 'Sub'),
+    # 6.11.11: codurile tehnice din istoric (AWAY_TEAM_TOTAL: OVER_0.5)
+    # nu ajung niciodata pe ecran; totul se traduce aici, pe server.
+    m, s = str(market or ''), str(selection or '')
+    if not s and m in _MARKET_NAME_RO:
+        return _MARKET_NAME_RO[m]
+    if s in _MARKET_RO and m not in ('HOME_TEAM_TOTAL', 'AWAY_TEAM_TOTAL'):
+        return _MARKET_RO[s]
+    if m in ('HOME_TEAM_TOTAL', 'Home goals') or s == 'Home Over 0.5':
+        return 'Gazdele marchează' if s in ('OVER_0.5', 'Home Over 0.5', '') else 'Goluri gazde: ' + _market_ro('', s)
+    if m in ('AWAY_TEAM_TOTAL', 'Away goals') or s == 'Away Over 0.5':
+        return 'Oaspeții marchează' if s in ('OVER_0.5', 'Away Over 0.5', '') else 'Goluri oaspeți: ' + _market_ro('', s)
+    if not s:
+        return _MARKET_NAME_RO.get(m, _market_ro('', m) if m else 'Pronostic')
+    for prefix, ro in (('OVER_', 'Peste '), ('Over ', 'Peste '),
+                       ('UNDER_', 'Sub '), ('Under ', 'Sub ')):
+        if s.startswith(prefix):
+            return ro + s[len(prefix):].replace('.', ',') + ' goluri'
+    if s in _MARKET_RO:
+        return _MARKET_RO[s]
+    text = f'{m} {s}'.strip().replace('_', ' ')
+    for en, ro in (('HOME TEAM TOTAL', 'Goluri gazde'),
+                   ('AWAY TEAM TOTAL', 'Goluri oaspeți'),
+                   ('TOTAL GOALS', 'Total goluri'),
+                   ('OVER UNDER', 'Total goluri'),
+                   ('Over', 'Peste'), ('Under', 'Sub'),
                    ('goals', 'goluri'), ('Home', 'Gazde'),
                    ('Away', 'Oaspeți'), ('Draw', 'Egal'),
                    ('Win', 'Victorie')):
