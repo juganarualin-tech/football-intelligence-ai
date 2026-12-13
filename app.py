@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.11.11"
+APP_VERSION = "6.11.12"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -59,8 +59,8 @@ logger = logging.getLogger("uvicorn.error")
 SETTLE_INTERVAL = 300
 MODEL_VERSION = "4.4.0"
 LOCAL_TZ = ZoneInfo("Europe/Bucharest")
-MIN_PROBABILITY = 0.85  # Estimare nominală, nu garanție.
-MIN_STRESS_PROBABILITY = 0.80
+MIN_PROBABILITY = 0.70  # Estimare nominală, nu garanție.
+MIN_STRESS_PROBABILITY = 0.62
 MIN_COMPETITION_MATCHES = 100
 MIN_VENUE_MATCHES = 6
 MAX_RECENCY_DAYS = 30
@@ -2000,9 +2000,9 @@ def choose_picks(match, games, fit, weather_note="Meteo: indisponibilă", mixed=
                          f"formă {hform}/{aform}; repaus {rest[0]:.1f}/{rest[1]:.1f} zile. "
                          f"{weather_note}. Loturi, accidentări și xG nu sunt ajustări validate; probabilități experimentale.")
             candidates.append((worst, nominal, dict(market=market,selection=selection,
-                               probability=round(nominal,4),confidence="HIGH",rationale=rationale)))
+                               probability=round(nominal,4),confidence="HIGH" if nominal>=0.85 else "MEDIUM",rationale=rationale)))
     if not candidates: return reject('probabilitate sub pragul selectiv')
-    candidates.sort(key=lambda x:(x[0],x[1]),reverse=True)
+    candidates.sort(key=lambda x:(x[1],x[0]),reverse=True)  # cele mai mari procente intai
     selected=[]; families=set()
     for _,_,pick in candidates:
         family=(pick['market'],pick['selection'].split()[0] if pick['market']=='Over/Under' else '')
@@ -2237,7 +2237,7 @@ def todays_news_teams(today_start, today_end):
         rows = con.execute("""SELECT match_id, kickoff, home_team, away_team, competition,
                    MAX(probability) AS max_probability FROM predictions
             WHERE julianday(kickoff)>=julianday(?) AND julianday(kickoff)<julianday(?)
-              AND (model_version<>? OR (probability>=? AND confidence='HIGH'))
+              AND (model_version<>? OR (probability>=? AND confidence IN ('HIGH','MEDIUM')))
               AND status IN ('PENDING','WON','LOST')
             GROUP BY match_id,kickoff,home_team,away_team,competition
             ORDER BY max_probability DESC, kickoff, match_id""",
@@ -2421,7 +2421,7 @@ def todays_standings_picks(start, end):
         rows = con.execute("""SELECT match_id, kickoff, home_team, away_team, competition,
                    MAX(probability) AS max_probability FROM predictions
             WHERE julianday(kickoff)>=julianday(?) AND julianday(kickoff)<julianday(?)
-              AND (model_version<>? OR (probability>=? AND confidence='HIGH'))
+              AND (model_version<>? OR (probability>=? AND confidence IN ('HIGH','MEDIUM')))
               AND status IN ('PENDING','WON','LOST')
             GROUP BY match_id,kickoff,home_team,away_team,competition
             ORDER BY max_probability DESC,kickoff,match_id""",
@@ -2607,12 +2607,18 @@ def save_forecast(match, picks):
         return 0
     with db() as con:
         con.execute("BEGIN IMMEDIATE")
-        if con.execute("SELECT id FROM predictions WHERE match_id=?",(match["id"],)).fetchone():
+        existing={(r["market"],r["selection"]) for r in con.execute(
+            "SELECT market,selection FROM predictions WHERE match_id=?",(match["id"],))}
+        if len(existing)>=MAX_PICKS:
             return 0
         now = datetime.now(timezone.utc)
         if kickoff <= now: return 0
         stamp = now.isoformat()
-        for pick in picks[:MAX_PICKS]:
+        added=0
+        for pick in sorted(picks,key=lambda x:-x["probability"]):
+            if added+len(existing)>=MAX_PICKS: break
+            if (pick["market"],pick["selection"]) in existing: continue
+            added+=1
             con.execute("""INSERT INTO predictions
                 (match_id,kickoff,home_team,away_team,competition,market,selection,
                  probability,confidence,rationale,source_updated,created_at,model_version)
@@ -2620,7 +2626,7 @@ def save_forecast(match, picks):
                 (match["id"],match["utcDate"],match["homeTeam"]["name"],match["awayTeam"]["name"],
                  (match.get("competition") or {}).get("name"),pick["market"],pick["selection"],
                  pick["probability"],pick["confidence"],pick["rationale"],stamp,stamp,MODEL_VERSION))
-    return min(len(picks), MAX_PICKS)
+    return added
 
 
 def _fit_competition(history,now):
@@ -2674,7 +2680,7 @@ async def refresh(x_admin_token=None):
         _tab_expire_all()
 
 def _refresh_attempted_key(today):
-    return cache_key('refresh-attempted-v6102',
+    return cache_key('refresh-attempted-v61112',
                      {'day': today.isoformat(), 'model': MODEL_VERSION})
 
 def _refresh_state_sync(today, day_start, day_end):
@@ -2686,11 +2692,14 @@ def _refresh_state_sync(today, day_start, day_end):
     munca deja făcută și rămâne verificare ușoară + decontare.
     """
     with db() as con:
+        # 6.11.12: meciurile cu <5 pronosticuri se reanalizeaza pentru
+        # completare (maxim 5/meci); cele complete raman neatinse.
         published = {r['match_id'] for r in con.execute(
-            "SELECT DISTINCT match_id FROM predictions "
+            "SELECT match_id FROM predictions "
             "WHERE julianday(kickoff)>=julianday(?) "
-            "AND julianday(kickoff)<julianday(?)",
-            (day_start.isoformat(), day_end.isoformat()))}
+            "AND julianday(kickoff)<julianday(?) "
+            "GROUP BY match_id HAVING COUNT(*)>=?",
+            (day_start.isoformat(), day_end.isoformat(), MAX_PICKS))}
         euro_saved = con.execute(
             'SELECT COUNT(*) AS n FROM euro_predictions WHERE local_date=?',
             (today.isoformat(),)).fetchone()['n']
@@ -2960,7 +2969,7 @@ async def _refresh_once():
     except Exception:
         logger.exception("Daily ticket publication failed")
     return {"ok": True, **details, "updated_at": stamp,
-            "note": "Maximum cinci selecții noi per meci; 85% nominal, 80% în scenariile testate, minimum 14 meciuri per echipă. Pronosticurile publicate rămân neschimbate."}
+            "note": "Maximum cinci selecții per meci, cele mai mari procente întâi; 70% nominal, 62% în scenariile testate, minimum 14 meciuri per echipă. Pronosticurile publicate rămân neschimbate."}
 
 def require_admin(token):
     if not ADMIN_TOKEN or not compare_digest((token or "").encode(), ADMIN_TOKEN.encode()):
@@ -3093,14 +3102,14 @@ def _predictions_saved_sync(status: Optional[str]=None):
         elif status == "PENDING":
             rows=con.execute("""SELECT * FROM predictions WHERE status='PENDING'
                 AND julianday(kickoff)>=julianday(?) AND julianday(kickoff)<julianday(?)
-                AND (model_version<>? OR (probability>=? AND confidence='HIGH'))
+                AND (model_version<>? OR (probability>=? AND confidence IN ('HIGH','MEDIUM')))
                 ORDER BY probability DESC,kickoff DESC,id""",bounds).fetchall()
         elif status:
             rows=con.execute("SELECT * FROM predictions WHERE status=? ORDER BY probability DESC,kickoff DESC,id",(status,)).fetchall()
         else:
             rows=con.execute("""SELECT * FROM predictions WHERE status!='PENDING'
                 OR (julianday(kickoff)>=julianday(?) AND julianday(kickoff)<julianday(?)
-                    AND (model_version<>? OR (probability>=? AND confidence='HIGH')))
+                    AND (model_version<>? OR (probability>=? AND confidence IN ('HIGH','MEDIUM'))))
                 ORDER BY probability DESC,kickoff DESC,id LIMIT 300""",bounds).fetchall()
     result=[]; counts=defaultdict(int)
     for row in rows:
