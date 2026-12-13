@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.11.5"
+APP_VERSION = "6.11.6"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -137,8 +137,28 @@ standings_cache = {}
 standings_fixture_cache = {}
 standings_lock = asyncio.Lock()
 
+DB_FALLBACK_REASON = ""
+
+def probe_database():
+    """6.11.6: dacă PostgreSQL (Neon) nu răspunde / cota e depășită,
+    pornim pe SQLite local în loc să cădem în buclă. Istoricul din Neon
+    rămâne neatins și revine automat la primul restart după ce Neon
+    răspunde din nou; datele scrise între timp în SQLite sunt temporare."""
+    global DATABASE_URL, DB_FALLBACK_REASON
+    if not DATABASE_URL:
+        return
+    try:
+        import psycopg
+        with psycopg.connect(DATABASE_URL, connect_timeout=5) as con:
+            con.execute("SELECT 1")
+    except Exception as exc:
+        DB_FALLBACK_REASON = str(exc)[:300]
+        print(f"[db-fallback] PostgreSQL indisponibil ({DB_FALLBACK_REASON}); pornesc pe SQLite temporar.", flush=True)
+        DATABASE_URL = ""
+
 @asynccontextmanager
 async def lifespan(app):
+    probe_database()
     init_db()
     # Recover tickets from already saved forecasts even when provider keys are absent.
     tasks = [asyncio.create_task(automatic_daily_refresh())]
@@ -1974,7 +1994,7 @@ async def health():
     }
     out = {"ok":True,"version":APP_VERSION,"model_version":MODEL_VERSION,"football_data_configured":bool(FD_TOKEN), "api_football_configured":bool(AF_TOKEN), "odds_api_configured":bool(ODDS_API_KEY), "pitchapi_configured":bool(pitch.KEY), **free_sources.configured(sys.modules[__name__]), "free_sources_quota":quota,
             "last_settlement":last_settlement,"settle_interval_seconds":SETTLE_INTERVAL,
-            "saved_predictions":counts,"saved_euro_predictions":euro_count,"saved_tickets":tickets,"db": "postgresql" if DATABASE_URL else "sqlite", "storage_note": "PostgreSQL configurat" if DATABASE_URL else "SQLite: pe Render Free istoricul se poate pierde.", "now":datetime.now(timezone.utc).isoformat(),
+            "saved_predictions":counts,"saved_euro_predictions":euro_count,"saved_tickets":tickets,"db": "postgresql" if DATABASE_URL else "sqlite", "db_fallback": bool(DB_FALLBACK_REASON), "db_fallback_reason": DB_FALLBACK_REASON, "storage_note": "PostgreSQL configurat" if DATABASE_URL else "SQLite: pe Render Free istoricul se poate pierde.", "now":datetime.now(timezone.utc).isoformat(),
             "local_date":day_bounds()[0].isoformat(), "refresh_in_progress":refresh_lock.locked(),
             "min_probability":MIN_PROBABILITY,"min_stress_probability":MIN_STRESS_PROBABILITY,"min_team_matches":MIN_TEAM_MATCHES,
             "admin_refresh_configured":bool(ADMIN_TOKEN),"public_refresh_interval_seconds":PUBLIC_REFRESH_INTERVAL,"diagnostics":diagnostics}
