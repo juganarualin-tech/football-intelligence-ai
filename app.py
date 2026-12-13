@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.11.9"
+APP_VERSION = "6.11.10"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -6058,7 +6058,7 @@ def performance_detail(rows, now=None):
     months=defaultdict(list)
     for d,r in dated: months[d.strftime("%Y-%m")].append(r)
     return {"periods":periods,"by_market":grouped(lambda r:r.get("market") or "Necunoscut"),
-            "by_selection":grouped(lambda r:(r.get("market") or "")+" / "+(r.get("selection") or "")),
+            "by_selection":grouped(lambda r:_market_ro(r.get("market"),r.get("selection"))),
             "monthly":[{"label":k,**evaluation_summary(v)} for k,v in sorted(months.items())[-24:]],
             "note":"Perioade după data locală a meciului. Nu sunt estimări ale profitului; lipsesc cotele istorice de la publicare."}
 
