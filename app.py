@@ -311,14 +311,15 @@ def seed_known_history(con):
           (mid,kick,home,away,market,sel,prob,"RIDICATĂ","Istoric restaurat permanent (seed 6.11.7).",kick,kick,MODEL_VERSION,status,result))
         r=con.execute("SELECT id FROM predictions WHERE match_id=? AND market=? AND selection=?",(mid,market,sel)).fetchone()
         if r: ids[mid]=r["id"]
-    if not con.execute("SELECT local_date FROM daily_tickets WHERE local_date=?",("2026-12-12",)).fetchone():
+    _t=con.execute("SELECT selections FROM daily_tickets WHERE local_date=?",("2026-12-12",)).fetchone()
+    if not _t or '"match_id": -' in _t["selections"]:
         sels=[]
         for mid,kick,home,away,market,sel,prob,status,result in rows[3:]:
             sels.append({"id":ids.get(mid),"match_id":mid,"kickoff":kick,"home_team":home,"away_team":away,
               "market":market,"selection":sel,"probability":prob,"calibrated_probability":prob,
               "fair_odds":round(1/prob,2),"odds":None,"bookmaker":None,
               "odds_status":"ESTIMATIV_FARA_COTA_REALA","status":status,"actual_result":result})
-        con.execute("INSERT INTO daily_tickets(local_date,created_at,selections) VALUES(?,?,?) ON CONFLICT(local_date) DO NOTHING",
+        con.execute("INSERT INTO daily_tickets(local_date,created_at,selections) VALUES(?,?,?) ON CONFLICT(local_date) DO UPDATE SET selections=excluded.selections",
           ("2026-12-12","2026-12-12T09:46:00+00:00",json.dumps(sels,ensure_ascii=False)))
 
 
@@ -4054,7 +4055,7 @@ def publish_daily_ticket(now=None):
         stamp=fixed_now or datetime.now(timezone.utc)
         if day_bounds(stamp)[0]!=day or any(utc(p["kickoff"])<=stamp for p in selections): return False
         for p in selections: decorate_selection_value(p)
-        inserted=con.execute("INSERT INTO daily_tickets(local_date,created_at,selections) VALUES(?,?,?) ON CONFLICT(local_date) DO NOTHING",
+        inserted=con.execute("INSERT INTO daily_tickets(local_date,created_at,selections) VALUES(?,?,?) ON CONFLICT(local_date) DO UPDATE SET selections=excluded.selections",
             (day.isoformat(),stamp.isoformat(),json.dumps(selections,ensure_ascii=False))).rowcount == 1
         if inserted: schedule_ticket_notifications()
         return inserted
