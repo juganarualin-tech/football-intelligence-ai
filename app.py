@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.11.7"
+APP_VERSION = "6.11.8"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -298,21 +298,36 @@ def seed_known_history(con):
      (-2026121101,"2026-12-11T19:00:00+00:00","Udinese","Frosinone","AWAY_TEAM_TOTAL","OVER_0.5",0.90,"WON","2-3"),
      (-2026121102,"2026-12-11T19:00:00+00:00","Udinese","Frosinone","TOTAL_GOALS","OVER_1.5",0.88,"WON","2-3"),
      (-2026121103,"2026-12-11T20:00:00+00:00","Elche","Sevilla","AWAY_TEAM_TOTAL","OVER_0.5",0.87,"LOST","0-0"),
-     (564779,"2026-12-12T18:30:00+00:00","Málaga CF","FC Barcelona","AWAY_TEAM_TOTAL","OVER_0.5",0.976,"WON","0-6"),
-     (558809,"2026-12-12T18:45:00+00:00","SC Heerenveen","Go Ahead Eagles","HOME_TEAM_TOTAL","OVER_0.5",0.915,"WON","3-0"),
-     (564785,"2026-12-12T21:00:00+00:00","Real Betis Balompié","Real Racing Club de Santander","HOME_TEAM_TOTAL","OVER_0.5",0.915,"WON","1-1"),
-     (560689,"2026-12-12T18:30:00+00:00","Manchester City FC","Chelsea FC","HOME_TEAM_TOTAL","OVER_0.5",0.889,"WON","3-3"),
-     (558804,"2026-12-12T16:30:00+00:00","FC Utrecht","Fortuna Sittard","AWAY_TEAM_TOTAL","OVER_0.5",0.876,"LOST","1-0"),
+     (564779,"2026-12-12T17:30:00+00:00","Málaga CF","FC Barcelona","AWAY_TEAM_TOTAL","OVER_0.5",0.976,"WON","0-6"),
+     (558809,"2026-12-12T17:45:00+00:00","SC Heerenveen","Go Ahead Eagles","HOME_TEAM_TOTAL","OVER_0.5",0.915,"WON","3-0"),
+     (564785,"2026-12-12T20:00:00+00:00","Real Betis Balompié","Real Racing Club de Santander","HOME_TEAM_TOTAL","OVER_0.5",0.915,"WON","1-1"),
+     (560689,"2026-12-12T17:30:00+00:00","Manchester City FC","Chelsea FC","HOME_TEAM_TOTAL","OVER_0.5",0.889,"WON","3-3"),
+     (558804,"2026-12-12T15:30:00+00:00","FC Utrecht","Fortuna Sittard","AWAY_TEAM_TOTAL","OVER_0.5",0.876,"LOST","1-0"),
     ]
     ids={}
     for mid,kick,home,away,market,sel,prob,status,result in rows:
+        # 6.11.8: salvat ÎNAINTE de meci. Cu source_updated=created_at=kickoff
+        # interogarea istoricului (strict < kickoff) excludea pronosticurile
+        # seed: ieri arăta 37 meciuri dar 0 corecte/greșite/neeevaluate.
+        saved=(datetime.fromisoformat(kick)-timedelta(hours=6)).isoformat()
         con.execute("""INSERT INTO predictions(match_id,kickoff,home_team,away_team,competition,market,selection,probability,confidence,rationale,source_updated,created_at,model_version,status,actual_result)
-          VALUES(?,?,?,?,NULL,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(match_id,market,selection) DO UPDATE SET status=excluded.status,actual_result=excluded.actual_result""",
-          (mid,kick,home,away,market,sel,prob,"RIDICATĂ","Istoric restaurat permanent (seed 6.11.7).",kick,kick,MODEL_VERSION,status,result))
+          VALUES(?,?,?,?,NULL,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(match_id,market,selection) DO UPDATE SET status=excluded.status,actual_result=excluded.actual_result,kickoff=excluded.kickoff,
+          source_updated=CASE WHEN predictions.source_updated>=excluded.kickoff THEN excluded.source_updated ELSE predictions.source_updated END,
+          created_at=CASE WHEN predictions.created_at>=excluded.kickoff THEN excluded.created_at ELSE predictions.created_at END""",
+          (mid,kick,home,away,market,sel,prob,"RIDICATĂ","Istoric restaurat permanent (seed 6.11.7).",saved,saved,MODEL_VERSION,status,result))
         r=con.execute("SELECT id FROM predictions WHERE match_id=? AND market=? AND selection=?",(mid,market,sel)).fetchone()
         if r: ids[mid]=r["id"]
     _t=con.execute("SELECT selections FROM daily_tickets WHERE local_date=?",("2026-12-12",)).fetchone()
-    if not _t or '"match_id": -' in _t["selections"]:
+    _replace=not _t
+    if _t:
+        try:
+            _old=json.loads(_t["selections"])
+            _replace=(any((x.get("match_id") or 0)<0 for x in _old)
+                      or (all(not x.get("odds") for x in _old)
+                          and any(x.get("status") not in ("WON","LOST") for x in _old)))
+        except Exception:
+            _replace=True
+    if _replace:
         sels=[]
         for mid,kick,home,away,market,sel,prob,status,result in rows[3:]:
             sels.append({"id":ids.get(mid),"match_id":mid,"kickoff":kick,"home_team":home,"away_team":away,
@@ -571,6 +586,18 @@ def _payload_needs_rebuild(key, payload):
     elif kind == 'analysis':
         if 'saved_form' not in payload or 'team_profiles' not in payload \
                 or 'clubelo' not in payload:
+            return True
+    elif kind == 'history':
+        summary = payload.get('summary') or {}
+        picks = [p for m in payload.get('matches') or []
+                 for p in (m.get('predictions') or [])]
+        ticket = summary.get('ticket') or {}
+        settled_ticket = [x for x in ticket.get('selections') or []
+                          if x.get('status') in ('WON', 'LOST')]
+        # 6.11.8: bilet evaluat / pronosticuri prezente, dar counts 0 = vechi.
+        if (picks or settled_ticket) and not (
+                summary.get('won') or summary.get('lost')
+                or summary.get('pending')):
             return True
     elif kind == 'matches':
         for m in payload.get('matches') or []:
@@ -4313,7 +4340,17 @@ async def history_results(day: Optional[date]=None, saved_only: bool=False):
     if selected>today:
         raise HTTPException(400,'Alege ziua curentă sau o zi anterioară.')
     key=f'history:{selected.isoformat()}'
-    if not await asyncio.to_thread(_payload_read_sync,key):
+    _entry=await asyncio.to_thread(_payload_read_sync,key)
+    if _entry and _payload_needs_rebuild(key,_entry[1]):
+        # 6.11.8: nu servi counts vechi (0) după upgrade; reconstrucție
+        # din date salvate e rapidă, îmbogățirea externă rămâne în fundal.
+        await _build_history_payload(selected, enrich=False)
+        _schedule_payload_build(key,lambda: _build_history_payload(selected))
+        entry=await asyncio.to_thread(_payload_read_sync,key)
+        if entry:
+            return await _attach_profiles(_tab_decorate(
+                entry[1], entry[0].isoformat(), True, True))
+    if not _entry:
         # Prima citire: istoric salvat imediat, verificarea în fundal.
         await _build_history_payload(selected, enrich=False)
         _schedule_payload_build(key,lambda: _build_history_payload(selected))

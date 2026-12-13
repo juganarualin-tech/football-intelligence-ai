@@ -222,7 +222,7 @@ def merge_quotes(a,quotes,fresh,now):
     return quotes
 
 async def _odds_http_get(a,path,params):
-    async with httpx.AsyncClient(timeout=25) as client:
+    async with httpx.AsyncClient(timeout=8) as client:
         r=await client.get(ODDS_API_BASE+path,params={**params,'apiKey':odds_api_key(a)})
     r.raise_for_status()
     return r.json()
@@ -315,6 +315,9 @@ async def _collect_odds_api(a,day,now,saved,candidates,quotes):
     return notice
 
 async def collect(a):
+    # 6.10.0: colectările nu se mai înșiră în coadă în spatele lock-ului.
+    if collect_lock.locked():
+        return
     async with collect_lock:
         await _collect(a)
 
