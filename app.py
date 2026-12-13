@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.11.12"
+APP_VERSION = "6.11.13"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -6286,6 +6286,47 @@ def _history_backup_sync():
                 'SELECT * FROM daily_tickets ORDER BY local_date').fetchall())
         except Exception:
             tickets=[]  # tabelele brute de mai sus sunt copia completă
+        # 6.11.13: backupul include TOATE pronosticurile afișate azi
+        # (payload precalculat), nu doar rândurile deja salvate în tabel.
+        # La prânz backupul avea 5 azi, deși pe ecran erau 65: refresh-ul
+        # nu terminase salvarea. Îmbinare insert-only, fără duplicate.
+        seen={(r.get('match_id'),r.get('market'),r.get('selection'))
+              for r in predictions_rows}
+        try:
+            payload_rows=con.execute(
+                "SELECT payload FROM tab_payloads WHERE payload_key LIKE "
+                "'predictions:%:TODAY' OR payload_key LIKE "
+                "'predictions:%:ALL'").fetchall()
+        except Exception:
+            payload_rows=[]
+        for prow in payload_rows:
+            try:
+                payload=json.loads(prow['payload'])
+            except Exception:
+                continue
+            for item in (payload.get('predictions') or []):
+                if not isinstance(item,dict): continue
+                key=(item.get('match_id'),item.get('market'),
+                     item.get('selection'))
+                if not all(key) or key in seen: continue
+                seen.add(key)
+                predictions_rows.append({
+                    'id':item.get('id'),'match_id':item.get('match_id'),
+                    'kickoff':item.get('kickoff'),
+                    'home_team':item.get('home_team'),
+                    'away_team':item.get('away_team'),
+                    'competition':item.get('competition'),
+                    'market':item.get('market'),
+                    'selection':item.get('selection'),
+                    'probability':item.get('probability'),
+                    'confidence':item.get('confidence'),
+                    'rationale':item.get('rationale'),
+                    'source_updated':item.get('source_updated'),
+                    'status':item.get('status') or 'PENDING',
+                    'actual_result':item.get('actual_result'),
+                    'created_at':item.get('created_at'),
+                    'model_version':item.get('model_version') or MODEL_VERSION,
+                    'backup_source':'payload_afisat'})
     tables={'predictions':predictions_rows,'euro_predictions':euro_rows,
             'daily_tickets':ticket_rows}
     checksum=hashlib.sha256(json.dumps(
