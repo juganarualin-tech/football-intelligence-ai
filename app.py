@@ -298,16 +298,16 @@ def seed_known_history(con):
      (-2026121101,"2026-12-11T19:00:00+00:00","Udinese","Frosinone","AWAY_TEAM_TOTAL","OVER_0.5",0.90,"WON","2-3"),
      (-2026121102,"2026-12-11T19:00:00+00:00","Udinese","Frosinone","TOTAL_GOALS","OVER_1.5",0.88,"WON","2-3"),
      (-2026121103,"2026-12-11T20:00:00+00:00","Elche","Sevilla","AWAY_TEAM_TOTAL","OVER_0.5",0.87,"LOST","0-0"),
-     (-2026121201,"2026-12-12T18:30:00+00:00","Málaga CF","FC Barcelona","AWAY_TEAM_TOTAL","OVER_0.5",0.976,"PENDING",None),
-     (-2026121202,"2026-12-12T18:45:00+00:00","SC Heerenveen","Go Ahead Eagles","HOME_TEAM_TOTAL","OVER_0.5",0.915,"PENDING",None),
-     (-2026121203,"2026-12-12T21:00:00+00:00","Real Betis Balompié","Real Racing Club de Santander","HOME_TEAM_TOTAL","OVER_0.5",0.915,"PENDING",None),
-     (-2026121204,"2026-12-12T18:30:00+00:00","Manchester City FC","Chelsea FC","HOME_TEAM_TOTAL","OVER_0.5",0.889,"WON","3-3"),
-     (-2026121205,"2026-12-12T16:30:00+00:00","FC Utrecht","Fortuna Sittard","AWAY_TEAM_TOTAL","OVER_0.5",0.876,"LOST","1-0"),
+     (564779,"2026-12-12T18:30:00+00:00","Málaga CF","FC Barcelona","AWAY_TEAM_TOTAL","OVER_0.5",0.976,"WON","0-6"),
+     (558809,"2026-12-12T18:45:00+00:00","SC Heerenveen","Go Ahead Eagles","HOME_TEAM_TOTAL","OVER_0.5",0.915,"WON","3-0"),
+     (564785,"2026-12-12T21:00:00+00:00","Real Betis Balompié","Real Racing Club de Santander","HOME_TEAM_TOTAL","OVER_0.5",0.915,"WON","1-1"),
+     (560689,"2026-12-12T18:30:00+00:00","Manchester City FC","Chelsea FC","HOME_TEAM_TOTAL","OVER_0.5",0.889,"WON","3-3"),
+     (558804,"2026-12-12T16:30:00+00:00","FC Utrecht","Fortuna Sittard","AWAY_TEAM_TOTAL","OVER_0.5",0.876,"LOST","1-0"),
     ]
     ids={}
     for mid,kick,home,away,market,sel,prob,status,result in rows:
         con.execute("""INSERT INTO predictions(match_id,kickoff,home_team,away_team,competition,market,selection,probability,confidence,rationale,source_updated,created_at,model_version,status,actual_result)
-          VALUES(?,?,?,?,NULL,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(match_id,market,selection) DO NOTHING""",
+          VALUES(?,?,?,?,NULL,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(match_id,market,selection) DO UPDATE SET status=excluded.status,actual_result=excluded.actual_result""",
           (mid,kick,home,away,market,sel,prob,"RIDICATĂ","Istoric restaurat permanent (seed 6.11.7).",kick,kick,MODEL_VERSION,status,result))
         r=con.execute("SELECT id FROM predictions WHERE match_id=? AND market=? AND selection=?",(mid,market,sel)).fetchone()
         if r: ids[mid]=r["id"]
