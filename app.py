@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.11.15"
+APP_VERSION = "6.11.16"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -3416,8 +3416,7 @@ def ticket_variants(pool):
     eligibili deja calculați. Sigur=2, Echilibrat=3, Cotă mare=5 selecții
     (sau mai puține dacă pool-ul este mai mic).
     """
-    ranked = sorted(pool or [], key=lambda x: (-(calibration.selection_score(x) or 0),
-                                               str(x.get('kickoff') or '')))
+    ranked = sorted((calibration.decorate(dict(x)) for x in (pool or [])), key=lambda x: (-(x.get('calibrated_probability') or 0),-(x.get('calibrated_stress') or 0),-(x.get('probability') or 0),str(x.get('kickoff') or '')))
     distinct, used, pairs = [], set(), set()
     for x in ranked:
         pair = tuple(sorted(canonical_team(x.get(k)) for k in ('home_team', 'away_team')))
@@ -3880,7 +3879,7 @@ def european_ticket_candidates(con,day,now):
 
 def regular_ticket_candidates(con,day,start,end,now):
     rows = con.execute("""SELECT * FROM predictions WHERE status='PENDING'
-        AND model_version=? AND confidence='HIGH' AND probability>=? AND probability<=1
+        AND model_version=? AND probability>=? AND probability<=1
         AND julianday(kickoff)>=julianday(?) AND julianday(kickoff)<julianday(?)
         AND julianday(kickoff)>julianday(?)
         AND julianday(created_at)<=julianday(?) AND julianday(source_updated)<=julianday(?)
@@ -3899,33 +3898,30 @@ def regular_ticket_candidates(con,day,start,end,now):
 
 
 def _ticket_selection_set(items):
-    """Selecție greedy după scor compozit calibrat (6.6.0).
+    """Cele mai sigure selecții ale zilei (6.11.16).
 
-    Meciuri/echipe distincte obligatoriu; în plus penalizăm ușor
-    repetarea aceleiași competiții (-0,4 pp) și a aceleiași familii de
-    piață (-0,3 pp), ca biletul să nu depindă de un singur context.
+    Clasare strict după procentele mari: probabilitate calibrată
+    descrescător, apoi minimul calibrat în scenariile adverse, apoi
+    probabilitatea nominală. Cota, competiția sau familia de piață nu
+    mai pot împinge o selecție mai slabă înaintea uneia mai sigure.
+    Meciuri și perechi de echipe distincte, maximum cinci selecții;
+    nu se completează biletul cu selecții sub pragurile stricte.
     """
     pool=[dict(p) for p in items]
     for p in pool: calibration.decorate(p)
+    pool.sort(key=lambda p:(-(p.get('calibrated_probability') or 0),
+                            -(p.get('calibrated_stress') or 0),
+                            -(p.get('probability') or 0),
+                            -(p.get('selection_score') or 0),
+                            str(p.get('kickoff') or ''),
+                            str(p.get('match_id'))))
     selections=[];used=set();team_pairs=set()
-    while pool and len(selections)<DAILY_TICKET_MAX:
-        def adjusted(p):
-            score=p.get('selection_score') or 0
-            score-=0.004*sum(1 for q in selections if q.get('competition') and q.get('competition')==p.get('competition'))
-            score-=0.003*sum(1 for q in selections if q.get('market')==p.get('market'))
-            return score
-        pool.sort(key=lambda p:(-adjusted(p),str(p.get('kickoff') or ''),str(p.get('match_id'))))
-        chosen=None
-        for p in pool:
-            pair=tuple(sorted(canonical_team(p[k]) for k in ('home_team','away_team')))
-            if p['match_id'] in used or (all(pair) and pair in team_pairs):continue
-            chosen=p;break
-        if chosen is None:break
-        pool.remove(chosen)
+    for chosen in pool:
+        if len(selections)>=DAILY_TICKET_MAX: break
         pair=tuple(sorted(canonical_team(chosen[k]) for k in ('home_team','away_team')))
+        if chosen['match_id'] in used or (all(pair) and pair in team_pairs): continue
         used.add(chosen['match_id']);team_pairs.add(pair);selections.append(chosen)
     return selections
-
 
 def _enrich_ticket_odds(con, day, now):
     """Add real same-bookmaker odds to today's saved ticket, before kickoff.
@@ -4050,7 +4046,7 @@ def maybe_revise_ticket(con, day, start, end, now):
             item.setdefault('first_odds',item['odds']);item.setdefault('last_odds',item['odds'])
             item.setdefault('first_odds_at',item.get('odds_updated_at'))
         decorate_selection_value(item);selections.append(item)
-    selections.sort(key=lambda p:-(p.get('selection_score') or 0))
+    selections.sort(key=lambda p:(-(p.get('calibrated_probability') or 0),-(p.get('calibrated_stress') or 0),-(p.get('probability') or 0)))
     revision={'original_selections':original,'revised_at':now.isoformat(),
               'reason':(f'Model calibrat 6.6.0: probabilitate combinată calibrată '
                         f'{old_combined:.1%} -> {new_combined:.1%} înainte de primul start; '
@@ -4095,24 +4091,17 @@ def publish_daily_ticket(now=None):
                 candidates += [p for p in european_ticket_candidates(con,day,now) if p['eligible']]
                 used={p.get('match_id') for p in selections}
                 pairs={tuple(sorted(canonical_team(p[k]) for k in ('home_team','away_team'))) for p in selections}
-                ranked=sorted(candidates,key=lambda p:(-(calibration.selection_score(p) or 0),p['kickoff'],str(p['match_id'])))
-                prices=ticket_odds.read(sys.modules[__name__],day)
-                existing_book=selections[0].get('bookmaker_id') if all(p.get('odds') for p in selections) else None
+                ranked=sorted((calibration.decorate(dict(p)) for p in candidates),key=lambda p:(-(p.get('calibrated_probability') or 0),-(p.get('calibrated_stress') or 0),-(p.get('probability') or 0),p['kickoff'],str(p['match_id'])))
                 added=False
                 for p in ranked:
                     if len(selections)>=DAILY_TICKET_MAX: break
                     pair=tuple(sorted(canonical_team(p[k]) for k in ('home_team','away_team')))
                     if p['match_id'] in used or (all(pair) and pair in pairs): continue
-                    if existing_book:
-                        quotes=[q for q in ticket_odds.for_candidate(prices,p,now,TICKET_MIN_ODDS) if q['bookmaker_id']==existing_book]
-                        if not quotes: continue
-                        q=quotes[0]
-                        selections.append({**p,**q,'odds_status':'REAL','first_odds':q.get('first_odds') or q['odds'],'first_odds_at':q.get('first_odds_at') or q['odds_updated_at'],'last_odds':q['odds']})
-                    else:
-                        selections.append({**p,'odds':None,'bookmaker':None,'bookmaker_id':None,'odds_updated_at':None,'odds_status':'ESTIMATIV_FARA_COTA_REALA','first_odds':None,'first_odds_at':None,'last_odds':None,'fair_odds':round(1/p['probability'],2) if p.get('probability') else None})
+                    selections.append({**p,'odds':None,'bookmaker':None,'bookmaker_id':None,'odds_updated_at':None,'odds_status':'ESTIMATIV_FARA_COTA_REALA','first_odds':None,'first_odds_at':None,'last_odds':None,'fair_odds':round(1/p['probability'],2) if p.get('probability') else None})
                     used.add(p['match_id']); pairs.add(pair); added=True
                 if added:
                     for p in selections: decorate_selection_value(p)
+                    selections.sort(key=lambda p:(-(p.get('calibrated_probability') or 0),-(p.get('calibrated_stress') or 0),-(p.get('probability') or 0)))
                     con.execute("UPDATE daily_tickets SET selections=? WHERE local_date=?",(json.dumps(selections,ensure_ascii=False),day.isoformat()))
                     return True
             return _enrich_ticket_odds(con,day,now)
@@ -4120,33 +4109,25 @@ def publish_daily_ticket(now=None):
         for p in european_ticket_candidates(con,day,now):
             if p['eligible']: candidates.append(p)
         if not candidates: return False
-        # Prefer a set fully quoted by one bookmaker when real prices exist.
-        prices=ticket_odds.read(sys.modules[__name__],day)
-        books=defaultdict(list)
-        for p in candidates:
-            if p.get('scenario_min') is None or p['scenario_min']<TICKET_MIN_STRESS: continue
-            for q in ticket_odds.for_candidate(prices,p,now,TICKET_MIN_ODDS):
-                books[q['bookmaker_id']].append({**p,**q,'odds_status':'REAL','first_odds':q.get('first_odds') or q['odds'],'first_odds_at':q.get('first_odds_at') or q['odds_updated_at'],'last_odds':q['odds']})
-        choices=[_ticket_selection_set(items) for items in books.values()]
-        choices=[c for c in choices if c]
-        if choices:
-            selections=max(choices,key=lambda ss:(len(ss),calibration.combined_probability(ss) or 0,sum(p.get('selection_score') or 0 for p in ss)))
-        else:
-            # Save the estimative ticket too, so tomorrow it is still in
-            # history with its won/lost result instead of disappearing.
-            selections=[{**p,'odds':None,'bookmaker':None,'bookmaker_id':None,
-                         'odds_updated_at':None,'odds_status':'ESTIMATIV_FARA_COTA_REALA','first_odds':None,'first_odds_at':None,'last_odds':None,
-                         'fair_odds':round(1/p['probability'],2) if p.get('probability') else None}
-                        for p in _ticket_selection_set(candidates)]
+        # Cele mai sigure selecții eligibile, indiferent de cotă: o cotă
+        # reală mică nu exclude o selecție cu procent mare. Cotele reale
+        # disponibile se atașează după publicare, fără a schimba selecțiile.
+        selections=[{**p,'odds':None,'bookmaker':None,'bookmaker_id':None,
+                     'odds_updated_at':None,'odds_status':'ESTIMATIV_FARA_COTA_REALA','first_odds':None,'first_odds_at':None,'last_odds':None,
+                     'fair_odds':round(1/p['probability'],2) if p.get('probability') else None}
+                    for p in _ticket_selection_set(candidates)]
         if not selections: return False
-        selections.sort(key=lambda p:-(p.get('selection_score') or calibration.selection_score(p) or 0))
+        selections.sort(key=lambda p:(-(p.get('calibrated_probability') or 0),-(p.get('calibrated_stress') or 0),-(p.get('probability') or 0)))
         # Publication time is recorded before kickoff; never recreate a previously issued ticket.
         stamp=fixed_now or datetime.now(timezone.utc)
         if day_bounds(stamp)[0]!=day or any(utc(p["kickoff"])<=stamp for p in selections): return False
         for p in selections: decorate_selection_value(p)
         inserted=con.execute("INSERT INTO daily_tickets(local_date,created_at,selections) VALUES(?,?,?) ON CONFLICT(local_date) DO UPDATE SET selections=excluded.selections",
             (day.isoformat(),stamp.isoformat(),json.dumps(selections,ensure_ascii=False))).rowcount == 1
-        if inserted: schedule_ticket_notifications()
+        if inserted:
+            try: _enrich_ticket_odds(con,day,stamp)
+            except Exception: logger.exception('Ticket odds enrichment failed; safest selections kept')
+            schedule_ticket_notifications()
         return inserted
 
 
@@ -4241,10 +4222,10 @@ def _daily_tickets_sync(offset=0, limit=30):
         qs=ticket_odds.for_candidate(price_info,p,now,1.01)
         qualified=[q for q in qs if q['odds']>=TICKET_MIN_ODDS]
         if qs: p.update(max(qualified or qs,key=lambda q:(q['odds_updated_at'],q['odds'])))
-        p['eligible']=bool(p['model_eligible'] and qualified)
+        p['eligible']=bool(p['model_eligible'])  # cota nu exclude selecțiile sigure
         decorate_selection_value(p)
     # Preview is not an immutable ticket: never invent prices or count it in history.
-    ranked=sorted(candidates,key=lambda p:(-int(p['eligible']),-int(p['model_eligible']),-(p.get('selection_score') or 0),str(p['match_id'])))
+    ranked=sorted(candidates,key=lambda p:(-int(p['model_eligible']),-(p.get('calibrated_probability') or 0),-(p.get('calibrated_stress') or 0),-(p.get('probability') or 0),str(p['match_id'])))
     alternatives=[];seen=set();pairs=set()
     for p in ranked:
         pair=tuple(sorted(canonical_team(p[k]) for k in ('home_team','away_team')))
