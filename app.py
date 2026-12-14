@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.11.13"
+APP_VERSION = "6.11.14"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -336,23 +336,23 @@ def seed_known_history(con):
               "odds_status":"ESTIMATIV_FARA_COTA_REALA","status":status,"actual_result":result})
         con.execute("INSERT INTO daily_tickets(local_date,created_at,selections) VALUES(?,?,?) ON CONFLICT(local_date) DO UPDATE SET selections=excluded.selections",
           ("2026-12-12","2026-12-12T09:46:00+00:00",json.dumps(sels,ensure_ascii=False)))
-    # 6.11.11: biletul 2026-12-13 (publicat 07:57 UTC, inainte de primul
-    # start 11:15 UTC) seed insert-only: daca DB se goleste la redeploy,
-    # biletul revine PENDING; daca exista deja (inclusiv evaluat), NU se
-    # suprascrie niciodata inapoi la pending.
+    # 6.11.14: restaurare din copia verificată backup-2026-12-14-0839:
+    # biletul 2026-12-13 a ieșit CÂȘTIGAT 5/5 (scoruri reale mai jos);
+    # seed-ul actualizează doar statusul/rezultatul selecțiilor cunoscute
+    # (fără ștergeri), ca baza temporară să nu-l mai arate în așteptare.
     _today=[
-     (558805,"2026-12-13T11:15:00+00:00","PSV","Telstar 1963","Eredivisie","Home goals","Home Over 0.5",0.9532,0.9522,0.926),
-     (558495,"2026-12-13T14:00:00+00:00","FC Internazionale Milano","Torino FC","Serie A","Home goals","Home Over 0.5",0.9435,0.9435,0.913),
-     (558803,"2026-12-13T13:30:00+00:00","FC Groningen","Feyenoord Rotterdam","Eredivisie","Over/Under","Over 1.5",0.925,0.925,0.875),
-     (558801,"2026-12-13T19:00:00+00:00","AFC Ajax","SC Cambuur-Leeuwarden","Eredivisie","Home goals","Home Over 0.5",0.9144,0.9144,0.876),
-     (564780,"2026-12-13T20:00:00+00:00","Real Madrid CF","CA Osasuna","Primera Division","Home goals","Home Over 0.5",0.8743,0.8743,0.8012),
+     (558805,"2026-12-13T11:15:00+00:00","PSV","Telstar 1963","Eredivisie","Home goals","Home Over 0.5",0.9532,0.9547,0.926,"4-1"),
+     (558495,"2026-12-13T14:00:00+00:00","FC Internazionale Milano","Torino FC","Serie A","Home goals","Home Over 0.5",0.9435,0.9428,0.913,"3-3"),
+     (558803,"2026-12-13T13:30:00+00:00","FC Groningen","Feyenoord Rotterdam","Eredivisie","Over/Under","Over 1.5",0.925,0.9321,0.875,"6-5"),
+     (558801,"2026-12-13T19:00:00+00:00","AFC Ajax","SC Cambuur-Leeuwarden","Eredivisie","Home goals","Home Over 0.5",0.9144,0.9164,0.876,"2-1"),
+     (564780,"2026-12-13T20:00:00+00:00","Real Madrid CF","CA Osasuna","Primera Division","Home goals","Home Over 0.5",0.8743,0.8761,0.7874,"5-0"),
     ]
     _saved="2026-12-13T07:57:48+00:00"
     _tids={}
-    for mid,kick,home,away,comp,market,sel,prob,cal,stress in _today:
+    for mid,kick,home,away,comp,market,sel,prob,cal,stress,result in _today:
         con.execute("""INSERT INTO predictions(match_id,kickoff,home_team,away_team,competition,market,selection,probability,confidence,rationale,source_updated,created_at,model_version,status,actual_result)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL) ON CONFLICT(match_id,market,selection) DO NOTHING""",
-          (mid,kick,home,away,comp,market,sel,prob,"RIDICATĂ","Bilet 13.12.2026 restaurat permanent (seed 6.11.11).",_saved,_saved,MODEL_VERSION,"PENDING"))
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(match_id,market,selection) DO UPDATE SET status='WON',actual_result=excluded.actual_result""",
+          (mid,kick,home,away,comp,market,sel,prob,"RIDICATĂ","Bilet 13.12.2026 câștigat 5/5, restaurat din copia verificată (seed 6.11.14).",_saved,_saved,MODEL_VERSION,"WON",result))
         r=con.execute("SELECT id FROM predictions WHERE match_id=? AND market=? AND selection=?",(mid,market,sel)).fetchone()
         if r: _tids[mid]=r["id"]
     _tsels=[{"id":_tids.get(mid),"match_id":mid,"kickoff":kick,"home_team":home,"away_team":away,
@@ -360,10 +360,35 @@ def seed_known_history(con):
       "calibrated_probability":cal,"calibrated_base_probability":cal,
       "calibrated_stress":stress,"scenario_min":stress,
       "fair_odds":round(1/cal,2),"odds":None,"bookmaker":None,
-      "odds_status":"ESTIMATIV_FARA_COTA_REALA","status":"PENDING","actual_result":None}
-      for mid,kick,home,away,comp,market,sel,prob,cal,stress in _today]
-    con.execute("INSERT INTO daily_tickets(local_date,created_at,selections) VALUES(?,?,?) ON CONFLICT(local_date) DO NOTHING",
+      "odds_status":"ESTIMATIV_FARA_COTA_REALA","status":"WON","actual_result":result}
+      for mid,kick,home,away,comp,market,sel,prob,cal,stress,result in _today]
+    con.execute("INSERT INTO daily_tickets(local_date,created_at,selections) VALUES(?,?,?) ON CONFLICT(local_date) DO UPDATE SET selections=excluded.selections",
       ("2026-12-13",_saved,json.dumps(_tsels,ensure_ascii=False)))
+    # 6.11.14: biletul 2026-12-14 (3 selecții, publicat 06:37 UTC, înainte
+    # de primul start 17:30 UTC) din aceeași copie verificată; insert-only,
+    # nu suprascrie un bilet existent și nu șterge nimic.
+    _d14=[
+     (558496,"2026-12-14T19:45:00+00:00","Juventus FC","AC Monza","Serie A","Home goals","Home Over 0.5",0.8874,0.8874,0.8302),
+     (564778,"2026-12-14T20:00:00+00:00","RCD Espanyol de Barcelona","RC Celta de Vigo","Primera Division","Over/Under","Under 3.5",0.8778,0.8778,0.8122),
+     (558497,"2026-12-14T17:30:00+00:00","Atalanta BC","Genoa CFC","Serie A","Home goals","Home Over 0.5",0.8643,0.8643,0.8032),
+    ]
+    _saved14="2026-12-14T06:37:16+00:00"
+    _tids14={}
+    for mid,kick,home,away,comp,market,sel,prob,cal,stress in _d14:
+        con.execute("""INSERT INTO predictions(match_id,kickoff,home_team,away_team,competition,market,selection,probability,confidence,rationale,source_updated,created_at,model_version,status,actual_result)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL) ON CONFLICT(match_id,market,selection) DO NOTHING""",
+          (mid,kick,home,away,comp,market,sel,prob,"RIDICATĂ","Bilet 14.12.2026 restaurat din copia verificată (seed 6.11.14).",_saved14,_saved14,MODEL_VERSION,"PENDING"))
+        r=con.execute("SELECT id FROM predictions WHERE match_id=? AND market=? AND selection=?",(mid,market,sel)).fetchone()
+        if r: _tids14[mid]=r["id"]
+    _tsels14=[{"id":_tids14.get(mid),"match_id":mid,"kickoff":kick,"home_team":home,"away_team":away,
+      "competition":comp,"market":market,"selection":sel,"probability":prob,
+      "calibrated_probability":cal,"calibrated_base_probability":cal,
+      "calibrated_stress":stress,"scenario_min":stress,
+      "fair_odds":round(1/cal,2),"odds":None,"bookmaker":None,
+      "odds_status":"ESTIMATIV_FARA_COTA_REALA","status":"PENDING","actual_result":None}
+      for mid,kick,home,away,comp,market,sel,prob,cal,stress in _d14]
+    con.execute("INSERT INTO daily_tickets(local_date,created_at,selections) VALUES(?,?,?) ON CONFLICT(local_date) DO NOTHING",
+      ("2026-12-14",_saved14,json.dumps(_tsels14,ensure_ascii=False)))
 
 
 # Cache permanent și cotă API independentă de restartul Render.
