@@ -143,6 +143,12 @@ ALIASES = {
     'pec zwolle': 'pec zwolle', 'rkc waalwijk': 'rkc waalwijk',
     'sparta rotterdam': 'sparta rotterdam', 'willem ii': 'willem ii',
     'almere city': 'almere city',
+    # Cupe (6.11.19): nume ESPN/Highlightly vs football-data.co.uk.
+    'bradford city': 'bradford', 'real zaragoza': 'zaragoza',
+    'real betis': 'betis', 'real sociedad': 'sociedad',
+    'real valladolid': 'valladolid', 'celta vigo': 'celta',
+    'deportivo la coruna': 'la coruna', 'deportivo alaves': 'alaves',
+    'athletic club': 'athletic bilbao', 'atletico madrid': 'athletico madrid',
 }
 
 
@@ -271,10 +277,18 @@ async def highlightly_matches(a, day, force=False):
         if not _budget_take(a, 'highlightly', HIGHLIGHTLY_DAILY_LIMIT):
             break
         fetched = True
-        data = await _http_json(HIGHLIGHTLY_BASE + '/matches',
-                                {'date': day.isoformat(), 'timezone': 'Europe/Bucharest',
-                                 'limit': 100, 'offset': offset},
-                                {'x-rapidapi-key': highlightly_key(a)})
+        try:
+            data = await _http_json(HIGHLIGHTLY_BASE + '/matches',
+                                    {'date': day.isoformat(), 'timezone': 'Europe/Bucharest',
+                                     'limit': 100, 'offset': offset},
+                                    {'x-rapidapi-key': highlightly_key(a)})
+        except Exception as exc:
+            status = getattr(getattr(exc, 'response', None),
+                             'status_code', None)
+            if status in (401, 403):
+                a.cache_write(key, [], 21600)
+                return []
+            raise
         batch = _hl_rows(data)
         rows.extend(x for x in (parse_highlightly_match(a, r) for r in batch) if x)
         if len(batch) < 100:
@@ -434,7 +448,19 @@ async def highlightly_cup_matches(a, day):
             {'x-rapidapi-key': highlightly_key(a)})
         return offset, data
 
-    _, first = await fetch(0)
+    try:
+        _, first = await fetch(0)
+    except Exception as exc:
+        # 6.11.19: cheie respinsă (401/403) = pauză 6 ore, nu consumăm
+        # bugetul gratuit la fiecare refresh automat.
+        status = getattr(getattr(exc, 'response', None),
+                         'status_code', None)
+        meta = {'returned': 0, 'pages': 0, 'complete': False,
+                'configured': True, 'error': type(exc).__name__,
+                'http_status': status}
+        a.cache_write(key, {'rows': [], 'meta': meta},
+                      21600 if status in (401, 403) else 900)
+        return [], meta
     if first is None:
         return [], {'returned': 0, 'pages': 0, 'complete': False,
                     'configured': True, 'budget_exhausted': True}
@@ -487,6 +513,132 @@ async def highlightly_cup_matches(a, day):
     meta = {'returned': returned, 'pages': len(batches),
             'complete': bool(complete), 'configured': True,
             'total_reported': total}
+    a.cache_write(key, {'rows': rows, 'meta': meta},
+                  10800 if complete else 900)
+    return rows, meta
+
+
+# ESPN scoreboard (6.11.19): gratuit, fără cheie. Folosit doar pentru
+# programul cupelor importante când Highlightly/API-Football nu răspund
+# (cheia Highlightly configurată a fost respinsă HTTP 401 pe 15.12.2026).
+# slug -> (nume afișat, țară pentru clasificare/istoric)
+ESPN_CUPS = {
+    'eng.fa': ('FA Cup', 'England'),
+    'eng.league_cup': ('EFL Cup', 'England'),
+    'esp.copa_del_rey': ('Copa del Rey', 'Spain'),
+    'esp.super_cup': ('Supercopa', 'Spain'),
+    'ger.dfb_pokal': ('DFB Pokal', 'Germany'),
+    'ger.super_cup': ('DFL Supercup', 'Germany'),
+    'ita.coppa_italia': ('Coppa Italia', 'Italy'),
+    'ita.super_cup': ('Supercoppa', 'Italy'),
+    'fra.coupe_de_france': ('Coupe de France', 'France'),
+    'fra.super_cup': ('Trophée des Champions', 'France'),
+    'por.taca.portugal': ('Taça de Portugal', 'Portugal'),
+    'ned.cup': ('KNVB Cup', 'Netherlands'),
+    'mex.copa_mx': ('Copa MX', 'Mexico'),
+    'uefa.super_cup': ('UEFA Super Cup', None),
+    'conmebol.libertadores': ('Copa Libertadores', None),
+    'conmebol.sudamericana': ('Copa Sudamericana', None),
+    'afc.champions': ('AFC Champions League', None),
+    'caf.champions': ('CAF Champions League', None),
+}
+ESPN_BASE = 'https://site.api.espn.com/apis/site/v2/sports/soccer'
+ESPN_HEADERS = {'User-Agent': 'Mozilla/5.0'}  # UA descriptiv = 403
+
+
+def parse_espn_event(a, slug, event):
+    """Eveniment ESPN -> rând normalizat ca Highlightly, sau None."""
+    if not isinstance(event, dict) or slug not in ESPN_CUPS:
+        return None
+    name, country = ESPN_CUPS[slug]
+    info = important_cup(name, country)
+    if not info:
+        return None
+    competitions = event.get('competitions') or []
+    comp = competitions[0] if competitions else {}
+    competitors = comp.get('competitors') or []
+    sides = {}
+    for item in competitors:
+        if isinstance(item, dict) and item.get('homeAway') in ('home', 'away'):
+            sides[item['homeAway']] = item
+    if set(sides) != {'home', 'away'}:
+        return None
+    kickoff = a.utc(event.get('date') or comp.get('date'))
+    home = ((sides['home'].get('team') or {}).get('displayName') or '').strip()
+    away = ((sides['away'].get('team') or {}).get('displayName') or '').strip()
+    if not kickoff or not home or not away:
+        return None
+    status = (comp.get('status') or {}).get('type') or {}
+    state_name = str(status.get('name') or '')
+    state = str(status.get('state') or '')
+    completed = bool(status.get('completed')) or state == 'post'
+    extra = any(x in state_name for x in ('PEN', 'AET', 'EXTRA')) or \
+        'pens' in str(status.get('detail') or '').casefold()
+    score = None
+    if completed and not extra:
+        try:
+            score = [int(sides['home'].get('score')),
+                     int(sides['away'].get('score'))]
+        except (TypeError, ValueError):
+            score = None
+    description = ('Finished' if completed and not extra else
+                   'Finished after penalties' if completed else
+                   'In progress' if state == 'in' else 'Not started')
+    if 'POSTPONED' in state_name:
+        description = 'Postponed'
+    elif 'CANCEL' in state_name:
+        description = 'Cancelled'
+    return {'id': event.get('id'), 'home_team': home, 'away_team': away,
+            'home_id': sides['home'].get('id'),
+            'away_id': sides['away'].get('id'),
+            'kickoff': kickoff.isoformat(), 'state': description,
+            'finished': description == 'Finished',
+            'finished_extra': completed and extra,
+            'score': score, 'league': name, 'league_id': slug,
+            'league_season': None, 'country': country,
+            'country_code': None,
+            'round': comp.get('altGameNote'), 'cup': info,
+            'source': 'ESPN'}
+
+
+async def espn_cup_matches(a, day):
+    """Cupele importante ale zilei de la ESPN (gratuit, fără cheie).
+
+    Cache 3 ore dacă toate slug-urile răspund, 15 min dacă parțial.
+    Întoarce (rânduri, meta); nu ridică excepții la eșec parțial."""
+    key = a.cache_key('espn-cups-v1', {'day': day.isoformat()})
+    cached = a.cache_read(key)
+    if isinstance(cached, dict) and isinstance(cached.get('rows'), list):
+        return cached['rows'], {**cached.get('meta', {}), 'cached': True}
+    semaphore = asyncio.Semaphore(6)
+
+    async def fetch(slug):
+        async with semaphore:
+            data = await _http_json(
+                f'{ESPN_BASE}/{slug}/scoreboard',
+                {'dates': day.strftime('%Y%m%d')}, ESPN_HEADERS)
+            return slug, data
+
+    results = await asyncio.gather(
+        *(fetch(slug) for slug in ESPN_CUPS), return_exceptions=True)
+    rows, failures, returned = [], 0, 0
+    for item in results:
+        if isinstance(item, Exception):
+            failures += 1
+            continue
+        slug, data = item
+        events = data.get('events') if isinstance(data, dict) else None
+        if not isinstance(events, list):
+            failures += 1
+            continue
+        returned += len(events)
+        for event in events:
+            parsed = parse_espn_event(a, slug, event)
+            if parsed:
+                rows.append(parsed)
+    complete = failures == 0
+    meta = {'returned': returned, 'cups': len(rows),
+            'complete': complete, 'failures': failures}
     a.cache_write(key, {'rows': rows, 'meta': meta},
                   10800 if complete else 900)
     return rows, meta
@@ -1097,6 +1249,31 @@ FDCO_LEAGUES = {
     'I1': 'Serie A', 'F1': 'Ligue 1', 'N1': 'Eredivisie',
     'P1': 'Primeira Liga', 'B1': 'Belgian Pro League',
     'T1': 'Süper Lig', 'SC0': 'Scottish Premiership', 'G1': 'Super League Grecia',
+    # 6.11.19: divizii inferioare pentru cupele naționale (aceeași
+    # sursă gratuită); fără ele, echipele mici din cupe nu au istoric.
+    'E1': 'Championship', 'E2': 'League One', 'E3': 'League Two',
+    'EC': 'National League', 'SP2': 'Segunda División',
+    'I2': 'Serie B', 'D2': '2. Bundesliga', 'F2': 'Ligue 2',
+    'SC1': 'Scottish Championship',
+}
+
+# Piramida pe țară: (ligă, nivel). Nivelul ajustează conservator
+# ratele de goluri când echipele din cupă vin din divizii diferite.
+FDCO_PYRAMID = {
+    'England': [('Premier League', 1), ('Championship', 2),
+                ('League One', 3), ('League Two', 4),
+                ('National League', 5)],
+    'Spain': [('La Liga', 1), ('Segunda División', 2)],
+    'Italy': [('Serie A', 1), ('Serie B', 2)],
+    'Germany': [('Bundesliga', 1), ('2. Bundesliga', 2)],
+    'France': [('Ligue 1', 1), ('Ligue 2', 2)],
+    'Scotland': [('Scottish Premiership', 1),
+                 ('Scottish Championship', 2)],
+    'Netherlands': [('Eredivisie', 1)],
+    'Portugal': [('Primeira Liga', 1)],
+    'Belgium': [('Belgian Pro League', 1)],
+    'Turkey': [('Süper Lig', 1)],
+    'Greece': [('Super League Grecia', 1)],
 }
 
 
@@ -1256,7 +1433,7 @@ def fdco_results_rows(rows, league_name):
 
 def fdco_results_key(a, seasons=None):
     seasons = seasons or fdco_seasons()
-    return a.cache_key('fdco-results-v1', {'seasons': ','.join(seasons)})
+    return a.cache_key('fdco-results-v2', {'seasons': ','.join(seasons)})
 
 
 def fdco_results(a):
@@ -1283,13 +1460,15 @@ async def ensure_fdco_results_async(a):
     seasons = fdco_seasons()
     _fdco_state['seasons'] = seasons
     try:
-        cached = a.cache_read_stale(fdco_results_key(a, seasons))
+        # Doar cache proaspăt oprește descărcarea; unul expirat
+        # (descărcare parțială) se reîncearcă, dar rămâne utilizabil.
+        cached = a.cache_read(fdco_results_key(a, seasons))
     except Exception:
         cached = None
     if isinstance(cached, list) and cached:
         _fdco_state['matches'] = len(cached)
         return len(cached)
-    key = a.cache_key('fdco-backtest-v3', {'seasons': ','.join(seasons)})
+    key = a.cache_key('fdco-backtest-v4', {'seasons': ','.join(seasons)})
     if key in _fdco_refreshing:
         return 0
     _fdco_refreshing.add(key)
@@ -1328,11 +1507,11 @@ async def ensure_fdco_results_async(a):
 def ensure_fdco_results(a):
     """Descărcare în fundal dacă rezultatele lipsesc din cache."""
     seasons = fdco_seasons()
-    key = a.cache_key('fdco-backtest-v3', {'seasons': ','.join(seasons)})
+    key = a.cache_key('fdco-backtest-v4', {'seasons': ','.join(seasons)})
     if key in _fdco_refreshing:
         return False
     try:
-        cached = a.cache_read_stale(fdco_results_key(a, seasons))
+        cached = a.cache_read(fdco_results_key(a, seasons))
         if isinstance(cached, list) and cached:
             _fdco_state['matches'] = len(cached)
             return False
@@ -1346,7 +1525,7 @@ def ensure_fdco_results(a):
     return True
 
 
-async def _fdco_compute(a, seasons, parallel=3, timeout=6):
+async def _fdco_compute(a, seasons, parallel=6, timeout=8):
     semaphore = asyncio.Semaphore(max(1, parallel))
 
     async def fetch(code, name, season):
@@ -1385,12 +1564,13 @@ async def _fdco_compute(a, seasons, parallel=3, timeout=6):
         return per_league, all_rows, results, fdco_market_stats(all_rows)
     per_league, all_rows, results, total = await asyncio.to_thread(_stats)
     if results:
-        # 6.10.5: reținem rezultatele compacte (3 sezoane x 11 ligi)
+        # 6.10.5: reținem rezultatele compacte (3 sezoane x 20 ligi (cu divizii inferioare))
         # pentru H2H/formă/statistici, cache săptămânal ca backtestul.
         try:
             await asyncio.to_thread(a.cache_write,
                                     fdco_results_key(a, seasons),
-                                    results, 7 * 86400)
+                                    results,
+                                    3600 if failures else 7 * 86400)
         except Exception:
             pass
     return {'source': 'football-data.co.uk', 'seasons': seasons,
@@ -1418,7 +1598,7 @@ async def fdco_backtest(a):
     Prima calculare (fără nimic în cache) descarcă CSV-urile în paralel.
     """
     seasons = fdco_seasons()
-    key = a.cache_key('fdco-backtest-v3', {'seasons': ','.join(seasons)})
+    key = a.cache_key('fdco-backtest-v4', {'seasons': ','.join(seasons)})
     cached = a.cache_read(key)
     if _fdco_valid(cached):
         # 6.10.5: backtest vechi în cache, dar fără rezultate reținute:

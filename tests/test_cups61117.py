@@ -1,4 +1,4 @@
-# 6.11.18: cupele importante intră în program/pronosticuri/bilet.
+# 6.11.19: cupele importante intră în program/pronosticuri/bilet.
 import asyncio, os, sys, tempfile
 from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
@@ -11,10 +11,10 @@ os.environ['HIGHLIGHTLY_API_KEY'] = 'test-key'
 import app
 import free_sources as fs
 
-assert app.APP_VERSION == '6.11.18'
+assert app.APP_VERSION == '6.11.19'
 html = open(os.path.join(os.path.dirname(__file__), '..',
                          'static', 'index.html')).read()
-assert 'AI 6.11.18' in html and 'cupele importante prin Highlightly' in html
+assert 'AI 6.11.19' in html and 'cupele importante prin ESPN gratuit' in html
 
 # Clasificator strict: cupe importante da, minore/tineret/feminin nu.
 assert fs.important_cup('FA Cup', 'England')['fdco_league'] == 'Premier League'
@@ -107,6 +107,33 @@ ro = app.highlightly_schedule_match({**parsed, 'league': 'Cupa României',
 assert app._cup_history(ro, fs.important_cup('Cupa României', 'Romania'),
                         now)[1] == []
 
+# ESPN gratuit (6.11.19): parsare eveniment + meci în program.
+espn_event = {
+    'id': '401938086', 'date': '2026-12-15T20:00Z',
+    'competitions': [{
+        'altGameNote': 'Carabao Cup, Quarterfinals',
+        'status': {'type': {'name': 'STATUS_SCHEDULED', 'state': 'pre',
+                            'completed': False}},
+        'competitors': [
+            {'id': '382', 'homeAway': 'home', 'score': '0',
+             'team': {'displayName': 'Manchester City'}},
+            {'id': '387', 'homeAway': 'away', 'score': '0',
+             'team': {'displayName': 'Bradford City'}}]}]}
+espn_row = fs.parse_espn_event(app, 'eng.league_cup', espn_event)
+assert espn_row and espn_row['league'] == 'EFL Cup'
+assert espn_row['cup']['fdco_league'] == 'Premier League'
+espn_match = app.highlightly_schedule_match(espn_row)
+assert espn_match['source'] == 'ESPN'
+assert espn_match['competition']['code'] == 'ESPN_CUP_ENG_LEAGUE_CUP'
+assert app.important_cup_match(espn_match)
+# Aliasuri nume: Bradford City (ESPN) = Bradford (football-data.co.uk).
+assert fs.team_key(app, 'Bradford City') == fs.team_key(app, 'Bradford')
+assert fs.team_key(app, 'Real Zaragoza') == fs.team_key(app, 'Zaragoza')
+# Piramidă: diviziile inferioare sunt în istoric și în etichetă.
+assert ('League One', 3) in fs.FDCO_PYRAMID['England']
+assert 'League Two' in fs.FDCO_LEAGUES.values()
+
+
 # Integrare: programul zilei poate veni doar din cupe Highlightly când
 # ligile nu joacă, iar refresh-ul salvează pronosticuri de cupă.
 async def fake_cups(a, day):
@@ -114,6 +141,9 @@ async def fake_cups(a, day):
                                        'complete': True,
                                        'configured': True}
 fs.highlightly_cup_matches = fake_cups
+async def fake_espn(a, day):
+    return [], {'returned': 0, 'cups': 0, 'complete': True, 'failures': 0}
+fs.espn_cup_matches = fake_espn
 app.FD_TOKEN = ''
 app.AF_TOKEN = ''
 app.pitch.KEY = ''

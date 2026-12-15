@@ -198,13 +198,13 @@ async def fdco_first():
     for _ in range(50):
         await asyncio.sleep(0.1)
         out = await fs.fdco_backtest(app)
-        if out['total']['matches'] == 33:
+        if out['total']['matches'] == 60:
             return out
     return out
 backtest = asyncio.run(fdco_first())
-assert backtest['total']['matches'] == 33 and len(fetches) == 33
+assert backtest['total']['matches'] == 60 and len(fetches) == 60
 asyncio.run(fs.fdco_backtest(app))
-assert len(fetches) == 33, 'al doilea apel trebuie servit din cache-ul săptămânal'
+assert len(fetches) == 60, 'al doilea apel trebuie servit din cache-ul săptămânal'
 
 # --- TheSportsDB: potrivire siglă, gazdă sigură, cache negativ
 badge_data = {'teams': [{'strTeam': 'Arsenal', 'strSport': 'Soccer',

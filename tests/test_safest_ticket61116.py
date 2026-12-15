@@ -1,11 +1,11 @@
-# 6.11.18: biletul zilei = cele mai sigure selecții, procente calibrate mari întâi.
+# 6.11.19: biletul zilei = cele mai sigure selecții, procente calibrate mari întâi.
 import os, sys, tempfile
 from datetime import datetime, timezone
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 os.environ['DB_PATH'] = tempfile.mktemp(suffix='.db')
 os.environ.pop('DATABASE_URL', None)
 import app
-assert app.APP_VERSION == '6.11.18'
+assert app.APP_VERSION == '6.11.19'
 assert app.TICKET_MIN_PROBABILITY >= 0.82 and app.TICKET_MIN_STRESS >= 0.76
 
 def cand(mid, prob, stress, selection='Over 1.5', odds=None):
