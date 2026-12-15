@@ -238,13 +238,23 @@ def parse_highlightly_match(a, raw):
     m = re.fullmatch(r'\s*(\d+)\s*[-:]\s*(\d+)\s*', current)
     if m:
         score = (int(m.group(1)), int(m.group(2)))
+    league = raw.get('league') or {}
+    country = raw.get('country') or {}
+    if isinstance(country, str):
+        country = {'name': country}
     return {'id': raw.get('id'), 'home_team': home, 'away_team': away,
+            'home_id': (raw.get('homeTeam') or {}).get('id'),
+            'away_id': (raw.get('awayTeam') or {}).get('id'),
             'kickoff': kickoff.isoformat(), 'state': description,
             'finished': description == 'Finished',
             'finished_extra': description in ('Finished after extra time',
                                               'Finished after penalties'),
             'score': list(score) if score else None,
-            'league': (raw.get('league') or {}).get('name')}
+            'league': league.get('name'), 'league_id': league.get('id'),
+            'league_season': league.get('season'),
+            'country': country.get('name') or league.get('country'),
+            'country_code': country.get('code') or league.get('country_code'),
+            'round': raw.get('round')}
 
 
 async def highlightly_matches(a, day, force=False):
@@ -273,6 +283,213 @@ async def highlightly_matches(a, day, force=False):
     if fetched:  # bugetul epuizat nu trebuie să otrăvească cache-ul
         a.cache_write(key, rows, 900)
     return rows
+
+
+# Cupe importante (6.11.17): nume exacte normalizate + țară, ca să nu
+# intre cupe de tineret/feminin/rezerve sau cupe minore cu nume generic.
+# fdco = liga internă din football-data.co.uk folosită ca istoric gratuit
+# pentru model; None = meciul se afișează, dar fără pronostic inventat.
+IMPORTANT_CUPS = (
+    # Europa / internațional cluburi
+    (('champions league', 'uefa champions league'), None, None),
+    (('europa league', 'uefa europa league'), None, None),
+    (('conference league', 'uefa conference league',
+      'uefa europa conference league'), None, None),
+    (('uefa super cup', 'super cup uefa'), None, None),
+    (('copa libertadores', 'libertadores'), None, None),
+    (('copa sudamericana', 'sudamericana'), None, None),
+    (('afc champions league', 'caf champions league',
+      'concacaf champions cup', 'concacaf champions league',
+      'fifa club world cup', 'club world cup',
+      'fifa intercontinental cup', 'intercontinental cup'), None, None),
+    # Anglia / Scoția / Țara Galilor / Irlanda
+    (('fa cup',), ('england', 'gb eng', 'eng'), 'Premier League'),
+    (('efl cup', 'league cup', 'carabao cup'),
+     ('england', 'gb eng', 'eng'), 'Premier League'),
+    (('community shield', 'fa community shield'),
+     ('england', 'gb eng', 'eng'), 'Premier League'),
+    (('scottish cup',), ('scotland', 'gb sct', 'sco'),
+     'Scottish Premiership'),
+    (('scottish league cup', 'league cup'),
+     ('scotland', 'gb sct', 'sco'), 'Scottish Premiership'),
+    (('welsh cup',), ('wales', 'gb wls', 'wal'), None),
+    (('fai cup',), ('ireland', 'irl'), None),
+    # Spania / Germania / Italia / Franța
+    (('copa del rey',), ('spain', 'esp'), 'La Liga'),
+    (('supercopa', 'supercopa de espana', 'spanish super cup',
+      'super cup'), ('spain', 'esp'), 'La Liga'),
+    (('dfb pokal', 'dfb cup', 'german cup'), ('germany', 'deu', 'ger'),
+     'Bundesliga'),
+    (('dfl supercup', 'german super cup', 'super cup'),
+     ('germany', 'deu', 'ger'), 'Bundesliga'),
+    (('coppa italia',), ('italy', 'ita'), 'Serie A'),
+    (('supercoppa', 'supercoppa italiana', 'italian super cup',
+      'super cup'), ('italy', 'ita'), 'Serie A'),
+    (('coupe de france',), ('france', 'fra'), 'Ligue 1'),
+    (('coupe de la ligue',), ('france', 'fra'), 'Ligue 1'),
+    (('trophee des champions', 'french super cup', 'super cup'),
+     ('france', 'fra'), 'Ligue 1'),
+    # Portugalia / Olanda / Belgia / Turcia / Grecia
+    (('taca de portugal', 'portuguese cup'), ('portugal', 'prt', 'por'),
+     'Primeira Liga'),
+    (('taca da liga', 'portuguese league cup'), ('portugal', 'prt', 'por'),
+     'Primeira Liga'),
+    (('supertaca', 'supertaca candido de oliveira',
+      'portuguese super cup', 'super cup'), ('portugal', 'prt', 'por'),
+     'Primeira Liga'),
+    (('knvb beker', 'knvb cup', 'dutch cup'),
+     ('netherlands', 'nld', 'ned'), 'Eredivisie'),
+    (('johan cruyff shield', 'dutch super cup', 'super cup'),
+     ('netherlands', 'nld', 'ned'), 'Eredivisie'),
+    (('belgian cup', 'croky cup', 'beker van belgie', 'cup'),
+     ('belgium', 'bel'), 'Belgian Pro League'),
+    (('belgian super cup', 'super cup'), ('belgium', 'bel'),
+     'Belgian Pro League'),
+    (('turkish cup', 'turkiye kupasi', 'cup'),
+     ('turkey', 'turkiye', 'tur'), 'Süper Lig'),
+    (('turkish super cup', 'super cup'), ('turkey', 'turkiye', 'tur'),
+     'Süper Lig'),
+    (('greek cup', 'cup'), ('greece', 'grc', 'gre'), 'Super League Grecia'),
+    # România și alte cupe naționale europene importante
+    (('cupa romaniei', 'romanian cup', 'cup'),
+     ('romania', 'rou', 'ro'), None),
+    (('supercupa romaniei', 'romanian super cup', 'super cup'),
+     ('romania', 'rou', 'ro'), None),
+    (('austrian cup', 'ofb cup', 'cup'), ('austria', 'aut'), None),
+    (('swiss cup', 'cup'), ('switzerland', 'che', 'sui'), None),
+    (('croatian cup', 'cup'), ('croatia', 'hrv', 'cro'), None),
+    (('serbian cup', 'cup'), ('serbia', 'srb'), None),
+    (('polish cup', 'puchar polski', 'cup'), ('poland', 'pol'), None),
+    (('czech cup', 'mol cup', 'cup'), ('czech republic', 'czechia', 'cze'),
+     None),
+    (('danish cup', 'cup'), ('denmark', 'dnk', 'den'), None),
+    (('svenska cupen', 'swedish cup', 'cup'), ('sweden', 'swe'), None),
+    (('norwegian cup', 'cup'), ('norway', 'nor'), None),
+    (('finnish cup', 'suomen cup', 'cup'), ('finland', 'fin'), None),
+    (('ukrainian cup', 'cup'), ('ukraine', 'ukr'), None),
+    (('russian cup', 'cup'), ('russia', 'rus'), None),
+    (('hungarian cup', 'magyar kupa', 'cup'), ('hungary', 'hun'), None),
+    (('slovak cup', 'cup'), ('slovakia', 'svk'), None),
+    (('slovenian cup', 'cup'), ('slovenia', 'svn'), None),
+    (('bulgarian cup', 'cup'), ('bulgaria', 'bgr'), None),
+    # America
+    (('copa do brasil',), ('brazil', 'bra'), None),
+    (('copa argentina',), ('argentina', 'arg'), None),
+    (('us open cup', 'u s open cup'), ('usa', 'united states', 'us'), None),
+    (('canadian championship',), ('canada', 'can'), None),
+    (('copa mx', 'copa corona mx'), ('mexico', 'mex'), None),
+)
+
+
+def _cup_words(value):
+    text = unicodedata.normalize('NFKD', str(value or ''))
+    text = ''.join(c for c in text if not unicodedata.combining(c))
+    return ' '.join(re.findall(r'[a-z0-9]+', text.casefold()))
+
+
+def important_cup(league, country=None, country_code=None):
+    """Info cupă importantă sau None. Nume exact, fără fuzzy."""
+    name = _cup_words(league)
+    if not name:
+        return None
+    if any(x in name for x in ('women', 'femin', 'youth', 'reserve',
+                               'u17', 'u18', 'u19', 'u20', 'u21', 'u23',
+                               'junior', 'amateur')):
+        return None
+    places = {_cup_words(country), _cup_words(country_code)} - {''}
+    for names, countries, fdco in IMPORTANT_CUPS:
+        if name not in names:
+            continue
+        if name in ('cup', 'league cup', 'super cup') and not places:
+            continue  # nume generic fără țară = ambiguu, nu-l ghicim
+        if countries is None or not places or places.intersection(countries):
+            return {'name': league, 'country': country,
+                    'country_code': country_code, 'fdco_league': fdco}
+    return None
+
+
+async def highlightly_cup_matches(a, day):
+    """Doar cupele importante ale zilei, în bugetul gratuit Highlightly.
+
+    Programul complet al zilei poate avea sute de meciuri; citim până la
+    10 pagini (paralel, max 3 odată), filtrăm strict cupele importante și
+    cache-uim rezultatul filtrat 3 ore (15 min dacă paginarea e incompletă
+    din cauza bugetului), ca refresh-urile dese să nu consume cota.
+    Întoarce (rânduri, meta)."""
+    if not highlightly_key(a):
+        return [], {'returned': 0, 'pages': 0, 'complete': False,
+                    'configured': False}
+    key = a.cache_key('highlightly-cups-v1', {'day': day.isoformat()})
+    cached = a.cache_read(key)
+    if isinstance(cached, dict) and isinstance(cached.get('rows'), list):
+        return cached['rows'], {**cached.get('meta', {}), 'cached': True}
+
+    async def fetch(offset):
+        if not _budget_take(a, 'highlightly', HIGHLIGHTLY_DAILY_LIMIT):
+            return offset, None
+        data = await _http_json(
+            HIGHLIGHTLY_BASE + '/matches',
+            {'date': day.isoformat(), 'timezone': 'Europe/Bucharest',
+             'limit': 100, 'offset': offset},
+            {'x-rapidapi-key': highlightly_key(a)})
+        return offset, data
+
+    _, first = await fetch(0)
+    if first is None:
+        return [], {'returned': 0, 'pages': 0, 'complete': False,
+                    'configured': True, 'budget_exhausted': True}
+    batches = [_hl_rows(first)]
+    pagination = first.get('pagination') if isinstance(first, dict) else None
+    total = None
+    if isinstance(pagination, dict):
+        for field in ('total', 'totalItems', 'totalCount', 'count'):
+            if isinstance(pagination.get(field), int):
+                total = pagination[field]
+                break
+    pages_needed = min(10, max(1, -(-total // 100))) if total else (
+        10 if len(batches[0]) >= 100 else 1)
+    complete = pages_needed == 1 or (total is not None and total <= 1000)
+    if pages_needed > 1:
+        semaphore = asyncio.Semaphore(3)
+
+        async def bounded(offset):
+            async with semaphore:
+                return await fetch(offset)
+
+        results = await asyncio.gather(
+            *(bounded(i * 100) for i in range(1, pages_needed)),
+            return_exceptions=True)
+        for item in results:
+            if isinstance(item, Exception) or item[1] is None:
+                complete = False
+                continue
+            batches.append(_hl_rows(item[1]))
+        if any(len(batch) < 100 for batch in batches):
+            complete = True  # ultima pagină parțială = program epuizat
+    rows, seen, returned = [], set(), 0
+    for batch in batches:
+        returned += len(batch)
+        for raw in batch:
+            parsed = parse_highlightly_match(a, raw)
+            if not parsed:
+                continue
+            info = important_cup(parsed.get('league'),
+                                 parsed.get('country'),
+                                 parsed.get('country_code'))
+            if not info:
+                continue
+            identity = parsed.get('id') or (
+                parsed['kickoff'], parsed['home_team'], parsed['away_team'])
+            if identity in seen:
+                continue
+            seen.add(identity)
+            rows.append({**parsed, 'cup': info})
+    meta = {'returned': returned, 'pages': len(batches),
+            'complete': bool(complete), 'configured': True,
+            'total_reported': total}
+    a.cache_write(key, {'rows': rows, 'meta': meta},
+                  10800 if complete else 900)
+    return rows, meta
 
 
 def find_highlightly(a, rows, home, away, kickoff):

@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.11.16"
+APP_VERSION = "6.11.17"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -1531,7 +1531,10 @@ async def fd_get(path, params=None, extra_headers=None):
     if path=='/matches' and 'ids' in params:
         ids=[int(x) for x in str(params['ids']).split(',')]; rows=[]; errors=[]
         for positive in (True,False):
-            group=[i for i in ids if (i>0)==positive]
+            # ID-urile sintetice Highlightly (<-10^12) nu sunt AF;
+            # se evaluează prin Highlightly, nu consumă cota AF.
+            group=[i for i in ids if (i>0)==positive
+                   and i > -1_000_000_000_000]
             if not group: continue
             try:
                 if positive:
@@ -1653,6 +1656,92 @@ def supplemental_matches(primary, extra):
     return [m for m in extra if european_cup_code(m.get('competition') or {}) not in covered]
 
 
+def _synthetic_id(namespace, value):
+    """ID negativ stabil, separat de football-data/API-Football/seed."""
+    digest = hashlib.sha256(str(value).encode()).hexdigest()
+    return -(namespace + int(digest[:12], 16) % 10**12)
+
+
+def highlightly_schedule_match(row):
+    """Meci de cupă importantă Highlightly în formatul programului.
+
+    6.11.17: cupele naționale importante nu mai lipsesc când
+    football-data.org gratuit nu are meciuri azi și API-Football e
+    indisponibil. Scorul se păstrează doar la final regulamentar;
+    prelungirile/penalty-urile nu evaluează piețele de 90 de minute."""
+    if not isinstance(row, dict):
+        return None
+    info = row.get('cup') or free_sources.important_cup(
+        row.get('league'), row.get('country'), row.get('country_code'))
+    kickoff = utc(row.get('kickoff'))
+    if not info or not kickoff or not row.get('home_team') \
+            or not row.get('away_team'):
+        return None
+    state = str(row.get('state') or '')
+    status = {
+        'Not started': 'TIMED', 'Scheduled': 'TIMED', 'Announced': 'TIMED',
+        'First half': 'IN_PLAY', 'Second half': 'IN_PLAY',
+        'Half time': 'PAUSED', 'Extra time': 'IN_PLAY',
+        'Break time': 'PAUSED', 'Penalties': 'IN_PLAY',
+        'In progress': 'IN_PLAY', 'Finished': 'FINISHED',
+        'Finished after extra time': 'FINISHED',
+        'Finished after penalties': 'FINISHED',
+        'Postponed': 'POSTPONED', 'Cancelled': 'CANCELLED',
+        'Canceled': 'CANCELLED', 'Suspended': 'SUSPENDED',
+        'Interrupted': 'SUSPENDED', 'Abandoned': 'SUSPENDED',
+        'Awarded': 'AWARDED',
+    }.get(state, 'TIMED' if kickoff > datetime.now(timezone.utc)
+          else 'UNKNOWN')
+    score = row.get('score') if row.get('finished') else None
+    full = ({'home': score[0], 'away': score[1]}
+            if isinstance(score, (list, tuple)) and len(score) == 2
+            and all(type(x) is int and x >= 0 for x in score) else {})
+    league_id = row.get('league_id')
+    code = ('HL_CUP_' + str(league_id) if type(league_id) is int
+            else 'HL_CUP_' + re.sub(r'[^A-Z0-9]+', '_',
+                                    str(row.get('league') or 'CUP')
+                                    .upper()).strip('_'))
+    def team(side):
+        provider_id = row.get(side + '_id')
+        name = row.get(side + '_team')
+        return {'id': _synthetic_id(
+                    5_000_000_000_000,
+                    provider_id if type(provider_id) is int else
+                    free_sources.team_key(sys.modules[__name__], name)),
+                'name': name}
+    match_id = _synthetic_id(
+        4_000_000_000_000,
+        row.get('id') if type(row.get('id')) is int else
+        (row.get('kickoff'), row.get('home_team'), row.get('away_team'),
+         row.get('league')))
+    return {'id': match_id, 'utcDate': kickoff.isoformat(),
+            'status': status, 'source': 'Highlightly',
+            'highlightly_id': row.get('id'), 'round': row.get('round'),
+            'homeTeam': team('home'), 'awayTeam': team('away'),
+            'competition': {'id': _synthetic_id(6_000_000_000_000, code),
+                            'code': code, 'name': row.get('league'),
+                            'type': 'CUP', 'national': False,
+                            'area': {'name': row.get('country')}},
+            'score': {'duration': ('EXTRA_TIME' if state ==
+                                   'Finished after extra time' else
+                                   'PENALTY_SHOOTOUT' if state ==
+                                   'Finished after penalties' else
+                                   'REGULAR'),
+                      'fullTime': full}}
+
+
+def important_cup_match(match):
+    """Info cupă importantă pentru un meci din orice sursă sau None."""
+    comp = (match or {}).get('competition') or {}
+    if str(comp.get('type') or '').casefold() not in ('cup', 'cup competition'):
+        # API-Football poate lăsa type gol la cupe selectate explicit.
+        if not str(comp.get('code') or '').startswith(('HL_CUP_', 'AF_')):
+            return None
+    area = comp.get('area') or {}
+    return free_sources.important_cup(
+        comp.get('name'), area.get('name') if isinstance(area, dict) else None)
+
+
 async def pitch_day_schedule(today,start,end):
     raw=[]; notices=[]; successes=0
     for day in sorted({start.date(),(end-timedelta(microseconds=1)).date()}):
@@ -1699,10 +1788,18 @@ async def combined_schedule(today,start,end):
     async def pitch_part():
         return await pitch_day_schedule(today,start,end)
 
+    async def highlightly_cups_part():
+        # 6.11.17: cupele importante prin Highlightly gratuit, chiar
+        # când ligile football-data.org nu joacă azi / AF e suspendat.
+        return await free_sources.highlightly_cup_matches(
+            sys.modules[__name__], today)
+
     jobs={}
     if FD_TOKEN: jobs['fd']=asyncio.create_task(fd_part())
     if AF_TOKEN: jobs['af']=asyncio.create_task(af_part())
     if pitch.KEY: jobs['pitch']=asyncio.create_task(pitch_part())
+    if HIGHLIGHTLY_API_KEY:
+        jobs['highlightly_cups']=asyncio.create_task(highlightly_cups_part())
     results={}
     if jobs:
         done,pending=await asyncio.wait(jobs.values(),timeout=9)
@@ -1739,6 +1836,44 @@ async def combined_schedule(today,start,end):
         else:
             notices.append('API-Football: date indisponibile (verifică cheia, sezonul și limita)')
             logger.warning('AF schedule: %s',state)
+    if 'highlightly_cups' in results:
+        state,value=results['highlightly_cups']
+        if state=='ok':
+            cup_rows,meta=value
+            added=[]
+            for row in cup_rows:
+                match=highlightly_schedule_match(row)
+                if not match or not in_day(match.get('utcDate'),start,end):
+                    continue
+                # Nu dublăm un meci deja adus de football-data/API-Football:
+                # aceleași echipe + start apropiat = același meci.
+                duplicate=False
+                for existing in rows:
+                    if abs((utc(existing.get('utcDate'))-
+                            utc(match['utcDate'])).total_seconds())>7200:
+                        continue
+                    if all(free_sources.team_key(
+                               sys.modules[__name__],
+                               (existing.get(side+'Team') or {}).get('name')) ==
+                           free_sources.team_key(
+                               sys.modules[__name__],
+                               (match.get(side+'Team') or {}).get('name'))
+                           for side in ('home','away')):
+                        duplicate=True; break
+                if not duplicate:
+                    added.append(match)
+            rows.extend(added)
+            source_counts['Highlightly cupe']={
+                'returned':meta.get('returned',0),
+                'cups':len(cup_rows),'in_day':len(added),
+                'complete':bool(meta.get('complete'))}
+            sources.append('Highlightly (cupe importante)')
+            if not meta.get('complete'):
+                notices.append('Highlightly: programul cupelor poate fi '
+                               'parțial (buget gratuit/paginare).')
+        else:
+            notices.append('Highlightly (cupe importante): date indisponibile')
+            logger.warning('Highlightly cups schedule: %s',state)
     rows=list({m['id']:m for m in rows if type(m.get('id')) is int}.values())
     await asyncio.to_thread(remember_matches,rows)
     context=await asyncio.to_thread(remembered_pitch_matches,today)
@@ -1968,13 +2103,18 @@ def team_form(games, tid):
     return rows, "".join(form) or "n/d"
 
 
-def choose_picks(match, games, fit, weather_note="Meteo: indisponibilă", mixed=False, national=False, recent_fit=None, rejection=None):
+def choose_picks(match, games, fit, weather_note="Meteo: indisponibilă", mixed=False, national=False, recent_fit=None, rejection=None, cup=False, history_label=None):
     def reject(reason):
         if rejection is not None: rejection.append(reason)
         return []
     # Selectivitate, nu promisiune de acuratețe. Fără cote sau ajustări inventate.
+    # 6.11.17: cupele importante sunt admise doar explicit (cup=True),
+    # cu istoric din liga internă a aceleiași țări, aceleași praguri.
     comp = match.get("competition") or {}
-    if mixed or national or match.get("neutralVenue") is True or str(comp.get("type", "")).casefold() not in ("league", "league competition"):
+    comp_type = str(comp.get("type", "")).casefold()
+    if mixed or national or match.get("neutralVenue") is True or (
+            comp_type not in ("league", "league competition")
+            and not (cup and comp_type in ("cup", "cup competition"))):
         return reject('competiție sau istoric mixt exclus')
     if not fit or len(games) < MIN_COMPETITION_MATCHES:
         return reject('istoric insuficient în competiție')
@@ -2021,9 +2161,11 @@ def choose_picks(match, games, fit, weather_note="Meteo: indisponibilă", mixed=
             rationale = (f"Model 4.4.0 selectiv: Poisson + Dixon–Coles; estimare nominală {nominal:.1%}; "
                          f"fereastră recentă {recent_probs[selection]:.1%}; minim în scenariile testate {worst:.1%} "
                          f"(nu limită statistică). Goluri estimate {lh:.2f}–{la:.2f}; "
-                         f"{len(games)} rezultate din competiție; echipe {len(home_rows)}/{len(away_rows)}; "
+                         f"{len(games)} rezultate din {history_label or 'competiție'}; echipe {len(home_rows)}/{len(away_rows)}; "
                          f"formă {hform}/{aform}; repaus {rest[0]:.1f}/{rest[1]:.1f} zile. "
-                         f"{weather_note}. Loturi, accidentări și xG nu sunt ajustări validate; probabilități experimentale.")
+                         f"{weather_note}. Loturi, accidentări și xG nu sunt ajustări validate; probabilități experimentale."
+                         + (" Cupă importantă: istoricul e din liga internă, rotația lotului rămâne un risc necuantificat."
+                            if cup else ""))
             candidates.append((worst, nominal, dict(market=market,selection=selection,
                                probability=round(nominal,4),confidence="HIGH" if nominal>=0.85 else "MEDIUM",rationale=rationale)))
     if not candidates: return reject('probabilitate sub pragul selectiv')
@@ -2662,9 +2804,61 @@ def _fit_mixed(history,now,national):
     games=historical_games(history,now,730 if national else 365,180 if national else 100)
     return games,fit_strengths(games)
 
+def _cup_team_id(name):
+    return _synthetic_id(
+        7_000_000_000_000,
+        free_sources.team_key(sys.modules[__name__], name))
+
+def _cup_history(match, info, now):
+    """Istoric gratuit pentru o cupă importantă (6.11.17).
+
+    Folosim rezultatele ligii interne din aceeași țară
+    (football-data.co.uk, deja descărcate pentru factori/calibrare).
+    Fără ligă mapată sau fără echipe în istoric nu inventăm rating:
+    meciul rămâne în program, fără pronostic. Întoarce
+    (meci_pentru_model, games, fit, recent_fit, etichetă_istoric)."""
+    league = (info or {}).get('fdco_league')
+    if not league:
+        return None, [], None, None, None
+    kickoff = utc(match.get('utcDate')) or now
+    games = []
+    for row in free_sources.fdco_results(sys.modules[__name__]):
+        if row.get('competition') != league:
+            continue
+        try:
+            day = datetime.fromisoformat(str(row.get('date'))).replace(
+                tzinfo=timezone.utc)
+            hg, ag = int(row['home_goals']), int(row['away_goals'])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if day >= kickoff or (kickoff - day).days > 365:
+            continue
+        home, away = row.get('home'), row.get('away')
+        if not home or not away or hg < 0 or ag < 0:
+            continue
+        age = (kickoff - day).total_seconds() / 86400
+        games.append((day, _cup_team_id(home), _cup_team_id(away),
+                      hg, ag, 2 ** (-age / HALF_LIFE_DAYS)))
+    games.sort()
+    recent = [(*g[:5], 2 ** (-((kickoff - g[0]).total_seconds() / 86400)
+                              / 35))
+              for g in games if (kickoff - g[0]).days <= 90]
+    model_match = {**match,
+                   'homeTeam': {**(match.get('homeTeam') or {}),
+                                'id': _cup_team_id(
+                                    (match.get('homeTeam') or {})
+                                    .get('name'))},
+                   'awayTeam': {**(match.get('awayTeam') or {}),
+                                'id': _cup_team_id(
+                                    (match.get('awayTeam') or {})
+                                    .get('name'))}}
+    return (model_match, games, fit_strengths(games),
+            fit_strengths(recent),
+            f'liga internă {league} (football-data.co.uk)')
+
 async def refresh(x_admin_token=None):
-    if not (FD_TOKEN or AF_TOKEN or pitch.KEY):
-        raise HTTPException(503,"Configurează FOOTBALL_DATA_TOKEN, API_FOOTBALL_KEY sau PITCHAPI_KEY.")
+    if not (FD_TOKEN or AF_TOKEN or pitch.KEY or HIGHLIGHTLY_API_KEY):
+        raise HTTPException(503,"Configurează FOOTBALL_DATA_TOKEN, API_FOOTBALL_KEY, PITCHAPI_KEY sau HIGHLIGHTLY_API_KEY.")
     if refresh_lock.locked():
         raise HTTPException(409,"O actualizare este deja în curs.")
     try:
@@ -2705,7 +2899,7 @@ async def refresh(x_admin_token=None):
         _tab_expire_all()
 
 def _refresh_attempted_key(today):
-    return cache_key('refresh-attempted-v61112',
+    return cache_key('refresh-attempted-v61117',
                      {'day': today.isoformat(), 'model': MODEL_VERSION})
 
 def _refresh_state_sync(today, day_start, day_end):
@@ -2778,11 +2972,13 @@ async def _refresh_once():
         code = comp.get('code') or comp.get('id')
         if code:
             groups[code].append(m)
-    # Competițiile cu startul cel mai apropiat întâi; plafon de siguranță
-    # pentru serverul slab, restul se amână cu mesaj clar.
-    ordered = sorted(groups.items(),
-                     key=lambda kv: min(str(m.get('utcDate') or '')
-                                        for m in kv[1]))
+    # Cupele importante întâi (6.11.17), apoi startul cel mai apropiat;
+    # plafon de siguranță pentru serverul slab, restul se amână clar.
+    ordered = sorted(
+        groups.items(),
+        key=lambda kv: (0 if any(important_cup_match(m) for m in kv[1])
+                        else 1,
+                        min(str(m.get('utcDate') or '') for m in kv[1])))
     deferred = 0
     max_competitions = (REFRESH_ESSENTIAL_MAX_COMPETITIONS if essential_ready
                         else REFRESH_MAX_COMPETITIONS)
@@ -2821,6 +3017,17 @@ async def _refresh_once():
         logger.exception('European forecasts')
         errors.append('Pronosticuri europene: calcul indisponibil.')
         euro['notices'].append('Calcul indisponibil; verifică logurile Render.')
+    # Istoricul gratuit al ligilor interne e necesar modelului de cupă;
+    # îl asigurăm o dată, cu deadline, fără să blocăm refresh-ul.
+    if any(important_cup_match(m) for m in fixtures) and remaining() > 15:
+        try:
+            await asyncio.wait_for(
+                free_sources.ensure_fdco_results_async(
+                    sys.modules[__name__]),
+                timeout=max(5.0, min(30.0, remaining() - 10)))
+        except Exception:
+            logger.warning('FDCO history for cups unavailable; '
+                           'cup matches stay listed without picks.')
     processed = 0
     weather_cache = {}
     for code, matches in ordered:
@@ -2829,7 +3036,69 @@ async def _refresh_once():
             deferred += len(matches)
             continue
         matches = matches[:max_matches - processed]
-        # Cups/national fixtures cannot qualify under 4.4.0; analysis remains available on demand.
+        # 6.11.17: cupele importante intră în model cu istoricul ligii
+        # interne (aceeași țară) și aceleași praguri stricte. Celelalte
+        # cupe/naționale rămân excluse; europenele CL/EL/ECL au modelul
+        # european separat și nu primesc pronosticuri duplicate aici.
+        cup_infos = [important_cup_match(m) for m in matches]
+        if any(cup_infos) and all(
+                str((m.get('competition') or {}).get('type') or '')
+                .casefold() not in ('league', 'league competition')
+                for m in matches):
+            for m, info in zip(matches, cup_infos):
+                if remaining() < 5:
+                    deferred += 1
+                    continue
+                processed += 1
+                if not info:
+                    below_threshold += 1
+                    rejection_counts['competiție exclusă de model'] += 1
+                    if type(m.get('id')) is int:
+                        newly_attempted.add(m['id'])
+                    continue
+                if european_cup_code(m.get('competition') or {}):
+                    # CL/EL/ECL: estimări europene separate, deja în bilet.
+                    if type(m.get('id')) is int:
+                        newly_attempted.add(m['id'])
+                    continue
+                try:
+                    model_match, games, fit, recent_fit, label = \
+                        await asyncio.wait_for(
+                            asyncio.to_thread(_cup_history, m, info, now),
+                            timeout=max(3.0, min(10.0, remaining())))
+                except Exception:
+                    deferred += 1
+                    continue  # nemarcat: reîncercăm la următorul refresh
+                if not model_match or not games:
+                    # Fără istoric gratuit verificabil nu inventăm rating.
+                    below_threshold += 1
+                    rejection_counts[
+                        'cupă fără istoric gratuit al ligii interne'] += 1
+                    if (games or not info.get('fdco_league')) \
+                            and type(m.get('id')) is int:
+                        newly_attempted.add(m['id'])
+                    continue
+                reasons = []
+                try:
+                    picks = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            choose_picks, model_match, games, fit,
+                            'Meteo: coordonate stadion indisponibile',
+                            recent_fit=recent_fit, rejection=reasons,
+                            cup=True, history_label=label),
+                        timeout=max(2.0, min(4.0 if essential_ready
+                                             else 8.0, remaining())))
+                except Exception:
+                    deferred += 1
+                    continue
+                if not picks:
+                    below_threshold += 1
+                    for reason in reasons:
+                        rejection_counts[reason] += 1
+                updated += await asyncio.to_thread(save_forecast, m, picks)
+                if type(m.get('id')) is int:
+                    newly_attempted.add(m['id'])
+            continue
         if all(str((m.get('competition') or {}).get('type') or '').casefold()
                not in ('league', 'league competition') for m in matches):
             below_threshold += len(matches)
@@ -3081,7 +3350,7 @@ def claim_public_refresh(now=None):
 async def start_manual_refresh(x_admin_token: Optional[str]=Header(default=None)):
     """6.9.0: răspunde imediat; apăsările repetate întorc aceeași stare."""
     global manual_refresh_task, manual_refresh_result, _refresh_job_counter
-    if not (FD_TOKEN or AF_TOKEN or pitch.KEY):
+    if not (FD_TOKEN or AF_TOKEN or pitch.KEY or HIGHLIGHTLY_API_KEY):
         raise HTTPException(503,'Configurează cel puțin un furnizor de date.')
     if x_admin_token is not None:
         require_admin(x_admin_token)
@@ -4462,7 +4731,7 @@ def _history_saved_payload(selected,start,end,sources,notices):
         final_text=f"{final[0]}-{final[1]}" if m.get("status")=="FINISHED" and all(type(x) is int and x>=0 for x in final) else None
         reg=regulation_score(m) if m.get("status")=="FINISHED" else None
         saved_score=next((p["actual_result"] for p in grouped.get(mid,[]) if p["actual_result"]),None)
-        results.append({"match_id":mid,"kickoff":m.get("utcDate"),"home_team":(m.get("homeTeam") or {}).get("name"),"away_team":(m.get("awayTeam") or {}).get("name"),"competition":(m.get("competition") or {}).get("name"),"status":"FINISHED" if saved_score else m.get("status"),"final_score":final_text,"regulation_score":f"{reg[0]}-{reg[1]}" if reg else saved_score,"duration":score.get("duration"),"predictions":grouped.get(mid,[]),"source":"API-Football" if isinstance(mid,int) and mid<0 else "football-data.org"})
+        results.append({"match_id":mid,"kickoff":m.get("utcDate"),"home_team":(m.get("homeTeam") or {}).get("name"),"away_team":(m.get("awayTeam") or {}).get("name"),"competition":(m.get("competition") or {}).get("name"),"status":"FINISHED" if saved_score else m.get("status"),"final_score":final_text,"regulation_score":f"{reg[0]}-{reg[1]}" if reg else saved_score,"duration":score.get("duration"),"predictions":grouped.get(mid,[]),"source":m.get("source") or ("API-Football" if isinstance(mid,int) and mid<0 else "football-data.org")})
     for mid, picks in grouped.items():
         if mid in seen: continue
         p=picks[0]; saved=next((x["actual_result"] for x in picks if x["actual_result"]),None)
@@ -4655,7 +4924,7 @@ async def automatic_daily_refresh():
         try:
             if not refresh_lock.locked():
                 # When a refresh is due, compare the whole available pool before publication.
-                if (FD_TOKEN or AF_TOKEN or pitch.KEY) and refresh_due(day_bounds()[0]):
+                if (FD_TOKEN or AF_TOKEN or pitch.KEY or HIGHLIGHTLY_API_KEY) and refresh_due(day_bounds()[0]):
                     try:
                         result=await asyncio.wait_for(refresh(),timeout=REFRESH_DEADLINE_SECONDS+30)
                         logger.info('Daily refresh: %s',result)
