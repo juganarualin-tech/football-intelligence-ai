@@ -450,7 +450,7 @@ async def highlightly_cup_matches(a, day):
         10 if len(batches[0]) >= 100 else 1)
     complete = pages_needed == 1 or (total is not None and total <= 1000)
     if pages_needed > 1:
-        semaphore = asyncio.Semaphore(3)
+        semaphore = asyncio.Semaphore(2)
 
         async def bounded(offset):
             async with semaphore:

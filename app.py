@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.11.17"
+APP_VERSION = "6.11.18"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -1665,7 +1665,7 @@ def _synthetic_id(namespace, value):
 def highlightly_schedule_match(row):
     """Meci de cupă importantă Highlightly în formatul programului.
 
-    6.11.17: cupele naționale importante nu mai lipsesc când
+    6.11.18: cupele naționale importante nu mai lipsesc când
     football-data.org gratuit nu are meciuri azi și API-Football e
     indisponibil. Scorul se păstrează doar la final regulamentar;
     prelungirile/penalty-urile nu evaluează piețele de 90 de minute."""
@@ -1789,7 +1789,7 @@ async def combined_schedule(today,start,end):
         return await pitch_day_schedule(today,start,end)
 
     async def highlightly_cups_part():
-        # 6.11.17: cupele importante prin Highlightly gratuit, chiar
+        # 6.11.18: cupele importante prin Highlightly gratuit, chiar
         # când ligile football-data.org nu joacă azi / AF e suspendat.
         return await free_sources.highlightly_cup_matches(
             sys.modules[__name__], today)
@@ -1872,8 +1872,15 @@ async def combined_schedule(today,start,end):
                 notices.append('Highlightly: programul cupelor poate fi '
                                'parțial (buget gratuit/paginare).')
         else:
-            notices.append('Highlightly (cupe importante): date indisponibile')
-            logger.warning('Highlightly cups schedule: %s',state)
+            detail = type(value).__name__ if value else state
+            status_code = getattr(getattr(value, 'response', None),
+                                  'status_code', None)
+            if status_code:
+                detail += f' HTTP {status_code}'
+            notices.append('Highlightly (cupe importante): date '
+                           f'indisponibile ({detail})')
+            logger.warning('Highlightly cups schedule: %s %s',
+                           state, detail)
     rows=list({m['id']:m for m in rows if type(m.get('id')) is int}.values())
     await asyncio.to_thread(remember_matches,rows)
     context=await asyncio.to_thread(remembered_pitch_matches,today)
@@ -2108,7 +2115,7 @@ def choose_picks(match, games, fit, weather_note="Meteo: indisponibilă", mixed=
         if rejection is not None: rejection.append(reason)
         return []
     # Selectivitate, nu promisiune de acuratețe. Fără cote sau ajustări inventate.
-    # 6.11.17: cupele importante sunt admise doar explicit (cup=True),
+    # 6.11.18: cupele importante sunt admise doar explicit (cup=True),
     # cu istoric din liga internă a aceleiași țări, aceleași praguri.
     comp = match.get("competition") or {}
     comp_type = str(comp.get("type", "")).casefold()
@@ -2810,7 +2817,7 @@ def _cup_team_id(name):
         free_sources.team_key(sys.modules[__name__], name))
 
 def _cup_history(match, info, now):
-    """Istoric gratuit pentru o cupă importantă (6.11.17).
+    """Istoric gratuit pentru o cupă importantă (6.11.18).
 
     Folosim rezultatele ligii interne din aceeași țară
     (football-data.co.uk, deja descărcate pentru factori/calibrare).
@@ -2972,7 +2979,7 @@ async def _refresh_once():
         code = comp.get('code') or comp.get('id')
         if code:
             groups[code].append(m)
-    # Cupele importante întâi (6.11.17), apoi startul cel mai apropiat;
+    # Cupele importante întâi (6.11.18), apoi startul cel mai apropiat;
     # plafon de siguranță pentru serverul slab, restul se amână clar.
     ordered = sorted(
         groups.items(),
@@ -3036,7 +3043,7 @@ async def _refresh_once():
             deferred += len(matches)
             continue
         matches = matches[:max_matches - processed]
-        # 6.11.17: cupele importante intră în model cu istoricul ligii
+        # 6.11.18: cupele importante intră în model cu istoricul ligii
         # interne (aceeași țară) și aceleași praguri stricte. Celelalte
         # cupe/naționale rămân excluse; europenele CL/EL/ECL au modelul
         # european separat și nu primesc pronosticuri duplicate aici.

@@ -1,4 +1,4 @@
-# 6.11.17: cupele importante intră în program/pronosticuri/bilet.
+# 6.11.18: cupele importante intră în program/pronosticuri/bilet.
 import asyncio, os, sys, tempfile
 from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
@@ -11,10 +11,10 @@ os.environ['HIGHLIGHTLY_API_KEY'] = 'test-key'
 import app
 import free_sources as fs
 
-assert app.APP_VERSION == '6.11.17'
+assert app.APP_VERSION == '6.11.18'
 html = open(os.path.join(os.path.dirname(__file__), '..',
                          'static', 'index.html')).read()
-assert 'AI 6.11.17' in html and 'cupele importante prin Highlightly' in html
+assert 'AI 6.11.18' in html and 'cupele importante prin Highlightly' in html
 
 # Clasificator strict: cupe importante da, minore/tineret/feminin nu.
 assert fs.important_cup('FA Cup', 'England')['fdco_league'] == 'Premier League'
