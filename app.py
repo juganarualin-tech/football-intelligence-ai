@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.11.20"
+APP_VERSION = "6.11.21"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -2303,7 +2303,7 @@ async def health():
     }
     out = {"ok":True,"version":APP_VERSION,"model_version":MODEL_VERSION,"football_data_configured":bool(FD_TOKEN), "api_football_configured":bool(AF_TOKEN), "odds_api_configured":bool(ODDS_API_KEY), "pitchapi_configured":bool(pitch.KEY), **free_sources.configured(sys.modules[__name__]), "free_sources_quota":quota,
             "last_settlement":last_settlement,"settle_interval_seconds":SETTLE_INTERVAL,
-            "saved_predictions":counts,"saved_euro_predictions":euro_count,"saved_tickets":tickets,"db": "postgresql" if DATABASE_URL else "sqlite", "db_fallback": bool(DB_FALLBACK_REASON), "db_fallback_reason": DB_FALLBACK_REASON, "storage_note": "PostgreSQL configurat" if DATABASE_URL else "SQLite: pe Render Free istoricul se poate pierde.", "now":datetime.now(timezone.utc).isoformat(),
+            "today_ticket": not today_ticket_missing(day_bounds()[0]), "saved_predictions":counts,"saved_euro_predictions":euro_count,"saved_tickets":tickets,"db": "postgresql" if DATABASE_URL else "sqlite", "db_fallback": bool(DB_FALLBACK_REASON), "db_fallback_reason": DB_FALLBACK_REASON, "storage_note": "PostgreSQL configurat" if DATABASE_URL else "SQLite: pe Render Free istoricul se poate pierde.", "now":datetime.now(timezone.utc).isoformat(),
             "local_date":day_bounds()[0].isoformat(), "refresh_in_progress":refresh_lock.locked(),
             "min_probability":MIN_PROBABILITY,"min_stress_probability":MIN_STRESS_PROBABILITY,"min_team_matches":MIN_TEAM_MATCHES,
             "admin_refresh_configured":bool(ADMIN_TOKEN),"public_refresh_interval_seconds":PUBLIC_REFRESH_INTERVAL,"diagnostics":diagnostics}
@@ -4975,10 +4975,30 @@ def latest_refresh(today=None):
     return None
 
 
+def today_ticket_missing(today):
+    # 6.11.21: auto-vindecare zilnică. Baza SQLite de pe Render Free se
+    # pierde la restart/redeploy; biletul zilei trebuie regenerat singur,
+    # fără intervenție manuală, indiferent de jurnalul de refresh.
+    try:
+        with db() as con:
+            row=con.execute('SELECT selections FROM daily_tickets WHERE local_date=?',(today.isoformat(),)).fetchone()
+        return not row or not json.loads(row['selections'] or '[]')
+    except Exception:
+        return True
+
+
 def refresh_due(today, now=None):
     now=now or datetime.now(timezone.utc)
     last=latest_refresh(today)
     if not last: return True
+    if today_ticket_missing(today):
+        stamp=utc(last['updated_at'])
+        if not stamp: return True
+        # Fără bilet azi: reîncearcă la 5 min (date lipsă/eroare) sau
+        # 15 min (refresh OK dar nicio selecție eligibilă încă), nu la
+        # 30/60 min ca înainte — altfel biletul lipsește ore întregi.
+        wait=300 if last['status']!='OK' else 900
+        return (now-stamp).total_seconds()>=wait
     if pitch.KEY and last['details'].get('app_version') != APP_VERSION and last['status'] != 'ERROR': return True
     stamp=utc(last['updated_at'])
     if not stamp: return True
@@ -5002,7 +5022,7 @@ def log_refresh_failure(exc):
 
 
 async def automatic_daily_refresh():
-    await asyncio.sleep(25)  # 6.11.5: prima deschidere nu concurează cu refresh-ul
+    await asyncio.sleep(5)  # 6.11.21: la pornire (restart/redeploy cu DB temporar pierdut) regenerăm biletul zilei imediat
     while True:
         try:
             if not refresh_lock.locked():
