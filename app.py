@@ -1,4 +1,4 @@
-import os, json, math, sqlite3, sys
+import os, json, math, sqlite3, sys, gc
 import hashlib, csv, io
 import asyncio, logging, random
 import re, unicodedata
@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.11.23"
+APP_VERSION = "6.11.24"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -1346,7 +1346,7 @@ async def precompute_tabs(force=False):
 
 
 def schedule_precompute(force=False):
-    """Precalculare deduplicată; cel mult o dată la 3 minute fără force."""
+    """Precalculare deduplicată; cel mult o dată la 15 minute fără force."""
     global _precomp_last_run
     try:
         asyncio.get_running_loop()
@@ -1356,7 +1356,7 @@ def schedule_precompute(force=False):
     job = _precomp_jobs.get('all')
     if job and not job.done():
         return job
-    if not force and now - _precomp_last_run < 180:
+    if not force and now - _precomp_last_run < 900:  # 6.11.24
         return None
     _precomp_last_run = now
     return _schedule_payload_build(
@@ -5018,7 +5018,7 @@ def refresh_due(today, now=None):
         # Fără bilet azi: reîncearcă la 5 min (date lipsă/eroare) sau
         # 15 min (refresh OK dar nicio selecție eligibilă încă), nu la
         # 30/60 min ca înainte — altfel biletul lipsește ore întregi.
-        wait=300  # 6.11.23: fără bilet azi reîncercăm la 5 min, oricare ar fi statusul
+        wait=900  # 6.11.24: fără bilet azi reîncercăm la 15 min (5 min = refresh greu repetat, OOM/502)
         return (now-stamp).total_seconds()>=wait
     if pitch.KEY and last['details'].get('app_version') != APP_VERSION and last['status'] != 'ERROR': return True
     stamp=utc(last['updated_at'])
@@ -5065,7 +5065,8 @@ async def automatic_daily_refresh():
             logger.exception('Automatic refresh/ticket maintenance failed')
         schedule_ticket_notifications()
         schedule_precompute()
-        await asyncio.sleep(60)
+        gc.collect()
+        await asyncio.sleep(300)  # 6.11.24: mentenanță la 5 min, nu 1 min (OOM/502 pe Render Free)
 
 
 def evaluation_summary(rows):
