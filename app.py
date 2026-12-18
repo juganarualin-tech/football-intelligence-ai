@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.11.21"
+APP_VERSION = "6.11.22"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -622,6 +622,16 @@ def _payload_needs_rebuild(key, payload):
     if payload.get('_payload_version') != APP_VERSION:
         return True
     kind = str(key).split(':', 1)[0]
+    if kind == 'tickets' and not payload.get('today'):
+        # 6.11.22: biletul zilei există în DB dar payload-ul vechi spune
+        # „niciun bilet” (eroarea zilnică după restart) -> reconstrucție.
+        try:
+            with db() as con:
+                row=con.execute('SELECT 1 FROM daily_tickets WHERE local_date=?',
+                                (day_bounds()[0].isoformat(),)).fetchone()
+            if row: return True
+        except Exception:
+            pass
     if kind == 'context':
         view = str(key).rsplit(':', 1)[-1]
         for m in payload.get('matches') or []:
@@ -927,6 +937,17 @@ async def precomputed_response(key, builder, skeleton, ttl=None,
         if _payload_needs_rebuild(key, payload):
             fresh = False
         job = None if fresh else _schedule_payload_build(key, builder)
+        if job and str(key).startswith('tickets:') and not payload.get('today'):
+            # Nu servi „niciun bilet” când biletul tocmai s-a regenerat:
+            # așteptăm reconstrucția scurtă, apoi servim payload-ul nou.
+            try:
+                await asyncio.wait_for(asyncio.shield(job), timeout=TAB_WAIT_SECONDS)
+                entry2 = _precomp_mem.get(key)
+                if entry2 and entry2[1].get('today'):
+                    fetched, payload = entry2
+                    fresh = True
+            except Exception:
+                pass
         data = _tab_decorate(payload, fetched.isoformat(), fresh,
                              bool(job and not job.done()))
         return await _attach_profiles(data) if attach_profiles else data
