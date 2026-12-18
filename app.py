@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.11.22"
+APP_VERSION = "6.11.23"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -5018,7 +5018,7 @@ def refresh_due(today, now=None):
         # Fără bilet azi: reîncearcă la 5 min (date lipsă/eroare) sau
         # 15 min (refresh OK dar nicio selecție eligibilă încă), nu la
         # 30/60 min ca înainte — altfel biletul lipsește ore întregi.
-        wait=300 if last['status']!='OK' else 900
+        wait=300  # 6.11.23: fără bilet azi reîncercăm la 5 min, oricare ar fi statusul
         return (now-stamp).total_seconds()>=wait
     if pitch.KEY and last['details'].get('app_version') != APP_VERSION and last['status'] != 'ERROR': return True
     stamp=utc(last['updated_at'])
