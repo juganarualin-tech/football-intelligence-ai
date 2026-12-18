@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.11.24"
+APP_VERSION = "6.11.25"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -400,6 +400,26 @@ def seed_known_history(con):
           for mid,kick,home,away,comp,market,sel,prob,cal,stress,result in _rows]
         con.execute("INSERT INTO daily_tickets(local_date,created_at,selections) VALUES(?,?,?) ON CONFLICT(local_date) DO UPDATE SET selections=excluded.selections",
           (_date,_saved_r,json.dumps(_sels_r,ensure_ascii=False)))
+    # 6.11.25: biletul 18.12 (PENDING) seed permanent, pierdut la redeploy
+    # 6.11.24 după startul primului meci; inserat doar dacă lipsește.
+    _t18=[(558482,"2026-12-18T17:30:00+00:00","Frosinone Calcio","SS Lazio","Serie A","Over/Under","Over 1.5",0.9105,0.9105,0.856),
+          (558486,"2026-12-18T19:45:00+00:00","US Lecce","FC Internazionale Milano","Serie A","Away goals","Away Over 0.5",0.9006,0.9006,0.859)]
+    _ids18={}
+    for mid,kick,home,away,comp,market,sel,prob,cal,stress in _t18:
+        con.execute("""INSERT INTO predictions(match_id,kickoff,home_team,away_team,competition,market,selection,probability,confidence,rationale,source_updated,created_at,model_version,status,actual_result)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(match_id,market,selection) DO NOTHING""",
+          (mid,kick,home,away,comp,market,sel,prob,"RIDICATĂ","Bilet 18.12.2026 restaurat din copia verificată (seed 6.11.25).","2026-12-18T12:49:25+00:00","2026-12-18T12:49:25+00:00",MODEL_VERSION,"PENDING",None))
+        r=con.execute("SELECT id FROM predictions WHERE match_id=? AND market=? AND selection=?",(mid,market,sel)).fetchone()
+        if r: _ids18[mid]=r["id"]
+    _sels18=[{"id":_ids18.get(mid),"match_id":mid,"kickoff":kick,"home_team":home,"away_team":away,
+      "competition":comp,"market":market,"selection":sel,"probability":prob,
+      "calibrated_probability":cal,"calibrated_base_probability":cal,
+      "calibrated_stress":stress,"scenario_min":stress,
+      "fair_odds":round(1/cal,2),"odds":None,"bookmaker":None,
+      "odds_status":"ESTIMATIV_FARA_COTA_REALA","status":"PENDING","actual_result":None}
+      for mid,kick,home,away,comp,market,sel,prob,cal,stress in _t18]
+    con.execute("INSERT INTO daily_tickets(local_date,created_at,selections) VALUES(?,?,?) ON CONFLICT(local_date) DO NOTHING",
+      ("2026-12-18","2026-12-18T12:49:25+00:00",json.dumps(_sels18,ensure_ascii=False)))
 
 
 # Cache permanent și cotă API independentă de restartul Render.
