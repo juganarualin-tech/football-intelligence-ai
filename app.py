@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.11.19"
+APP_VERSION = "6.11.20"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -364,31 +364,42 @@ def seed_known_history(con):
       for mid,kick,home,away,comp,market,sel,prob,cal,stress,result in _today]
     con.execute("INSERT INTO daily_tickets(local_date,created_at,selections) VALUES(?,?,?) ON CONFLICT(local_date) DO UPDATE SET selections=excluded.selections",
       ("2026-12-13",_saved,json.dumps(_tsels,ensure_ascii=False)))
-    # 6.11.14: biletul 2026-12-14 (3 selecții, publicat 06:37 UTC, înainte
-    # de primul start 17:30 UTC) din aceeași copie verificată; insert-only,
-    # nu suprascrie un bilet existent și nu șterge nimic.
-    _d14=[
-     (558496,"2026-12-14T19:45:00+00:00","Juventus FC","AC Monza","Serie A","Home goals","Home Over 0.5",0.8874,0.8874,0.8302),
-     (564778,"2026-12-14T20:00:00+00:00","RCD Espanyol de Barcelona","RC Celta de Vigo","Primera Division","Over/Under","Under 3.5",0.8778,0.8778,0.8122),
-     (558497,"2026-12-14T17:30:00+00:00","Atalanta BC","Genoa CFC","Serie A","Home goals","Home Over 0.5",0.8643,0.8643,0.8032),
+    # 6.11.20: biletele 14/15/17.12 restaurate permanent din copiile
+    # verificate (backup-2026-12-15-cupe-61119, backup-2026-12-17-2047-seara),
+    # evaluate cu scorurile reale: 14.12 câștigat 3/3 (1-2, 1-1, 3-0),
+    # 15.12 câștigat 1/1 (Manchester City–Bradford City 5-0, 1X),
+    # 17.12 câștigat 2/2 (Monaco–Lincoln Red Imps 6-0 gazdele marchează,
+    # Fleetwood Town–Everton 0-4 șansă dublă X2). Baza temporară SQLite
+    # pierduse 15.12 și 17.12; seed-ul idempotent le rescrie la pornire,
+    # actualizând doar statusul/rezultatul selecțiilor cunoscute.
+    _restored=[
+     ("2026-12-14","2026-12-14T06:37:16+00:00",[
+      (558496,"2026-12-14T19:45:00+00:00","Juventus FC","AC Monza","Serie A","Home goals","Home Over 0.5",0.8874,0.8874,0.8302,"1-2"),
+      (564778,"2026-12-14T20:00:00+00:00","RCD Espanyol de Barcelona","RC Celta de Vigo","Primera Division","Over/Under","Under 3.5",0.8778,0.8778,0.8122,"1-1"),
+      (558497,"2026-12-14T17:30:00+00:00","Atalanta BC","Genoa CFC","Serie A","Home goals","Home Over 0.5",0.8643,0.8643,0.8032,"3-0")]),
+     ("2026-12-15","2026-12-15T06:07:41+00:00",[
+      (-5268582139345,"2026-12-15T20:00:00+00:00","Manchester City","Bradford City","EFL Cup","Double chance","1X",0.9102,0.9119,0.862,"5-0")]),
+     ("2026-12-17","2026-12-17T18:46:08+00:00",[
+      (-2026121701,"2026-12-17T20:00:00+00:00","Monaco","Lincoln Red Imps FC","Conference League","Home goals","Home Over 0.5",0.9513,0.9509,0.9233,"6-0"),
+      (-4845846294877,"2026-12-17T20:00:00+00:00","Fleetwood Town","Everton","EFL Cup","Double chance","X2",0.8544,0.8544,0.7639,"0-4")]),
     ]
-    _saved14="2026-12-14T06:37:16+00:00"
-    _tids14={}
-    for mid,kick,home,away,comp,market,sel,prob,cal,stress in _d14:
-        con.execute("""INSERT INTO predictions(match_id,kickoff,home_team,away_team,competition,market,selection,probability,confidence,rationale,source_updated,created_at,model_version,status,actual_result)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL) ON CONFLICT(match_id,market,selection) DO NOTHING""",
-          (mid,kick,home,away,comp,market,sel,prob,"RIDICATĂ","Bilet 14.12.2026 restaurat din copia verificată (seed 6.11.14).",_saved14,_saved14,MODEL_VERSION,"PENDING"))
-        r=con.execute("SELECT id FROM predictions WHERE match_id=? AND market=? AND selection=?",(mid,market,sel)).fetchone()
-        if r: _tids14[mid]=r["id"]
-    _tsels14=[{"id":_tids14.get(mid),"match_id":mid,"kickoff":kick,"home_team":home,"away_team":away,
-      "competition":comp,"market":market,"selection":sel,"probability":prob,
-      "calibrated_probability":cal,"calibrated_base_probability":cal,
-      "calibrated_stress":stress,"scenario_min":stress,
-      "fair_odds":round(1/cal,2),"odds":None,"bookmaker":None,
-      "odds_status":"ESTIMATIV_FARA_COTA_REALA","status":"PENDING","actual_result":None}
-      for mid,kick,home,away,comp,market,sel,prob,cal,stress in _d14]
-    con.execute("INSERT INTO daily_tickets(local_date,created_at,selections) VALUES(?,?,?) ON CONFLICT(local_date) DO NOTHING",
-      ("2026-12-14",_saved14,json.dumps(_tsels14,ensure_ascii=False)))
+    for _date,_saved_r,_rows in _restored:
+        _ids_r={}
+        for mid,kick,home,away,comp,market,sel,prob,cal,stress,result in _rows:
+            con.execute("""INSERT INTO predictions(match_id,kickoff,home_team,away_team,competition,market,selection,probability,confidence,rationale,source_updated,created_at,model_version,status,actual_result)
+              VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(match_id,market,selection) DO UPDATE SET status='WON',actual_result=excluded.actual_result""",
+              (mid,kick,home,away,comp,market,sel,prob,"RIDICATĂ",f"Bilet {_date} câștigat, restaurat din copia verificată (seed 6.11.20).",_saved_r,_saved_r,MODEL_VERSION,"WON",result))
+            r=con.execute("SELECT id FROM predictions WHERE match_id=? AND market=? AND selection=?",(mid,market,sel)).fetchone()
+            if r: _ids_r[mid]=r["id"]
+        _sels_r=[{"id":_ids_r.get(mid),"match_id":mid,"kickoff":kick,"home_team":home,"away_team":away,
+          "competition":comp,"market":market,"selection":sel,"probability":prob,
+          "calibrated_probability":cal,"calibrated_base_probability":cal,
+          "calibrated_stress":stress,"scenario_min":stress,
+          "fair_odds":round(1/cal,2),"odds":None,"bookmaker":None,
+          "odds_status":"ESTIMATIV_FARA_COTA_REALA","status":"WON","actual_result":result}
+          for mid,kick,home,away,comp,market,sel,prob,cal,stress,result in _rows]
+        con.execute("INSERT INTO daily_tickets(local_date,created_at,selections) VALUES(?,?,?) ON CONFLICT(local_date) DO UPDATE SET selections=excluded.selections",
+          (_date,_saved_r,json.dumps(_sels_r,ensure_ascii=False)))
 
 
 # Cache permanent și cotă API independentă de restartul Render.
