@@ -1321,7 +1321,7 @@ FDCO_PYRAMID = {
 }
 
 
-def fdco_seasons(today=None, count=3):
+def fdco_seasons(today=None, count=2):  # 6.11.28: 2 sezoane ajung modelului, descărcare mai rapidă pe Vercel
     today = today or datetime.now(timezone.utc).date()
     start = today.year if today.month >= 7 else today.year - 1
     return [f'{(y % 100):02d}{((y + 1) % 100):02d}'
@@ -1521,8 +1521,8 @@ async def ensure_fdco_results_async(a):
         result, ok = await _fdco_compute(a, seasons)
         if not ok or not _fdco_valid(result):
             # A doua strategie: pe rând, timeout mai mare.
-            result, ok = await _fdco_compute(a, seasons, parallel=1,
-                                             timeout=20)
+            result, ok = await _fdco_compute(a, seasons, parallel=10,
+                                             timeout=15)
         if ok and _fdco_valid(result):
             a.cache_write(key, result, 7 * 86400)
             _fdco_state['last_success'] = \
@@ -1569,7 +1569,7 @@ def ensure_fdco_results(a):
     return True
 
 
-async def _fdco_compute(a, seasons, parallel=6, timeout=8):
+async def _fdco_compute(a, seasons, parallel=20, timeout=10):
     semaphore = asyncio.Semaphore(max(1, parallel))
 
     async def fetch(code, name, season):
