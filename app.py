@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.11.26"
+APP_VERSION = "6.11.27"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -1877,7 +1877,7 @@ async def combined_schedule(today,start,end):
     jobs['espn_leagues']=asyncio.create_task(espn_leagues_part())
     results={}
     if jobs:
-        done,pending=await asyncio.wait(jobs.values(),timeout=9)
+        done,pending=await asyncio.wait(jobs.values(),timeout=25)
         for name,task in jobs.items():
             if task in pending:
                 task.cancel(); results[name]=('timeout',None)

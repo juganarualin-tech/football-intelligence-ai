@@ -515,7 +515,7 @@ async def highlightly_cup_matches(a, day):
             'complete': bool(complete), 'configured': True,
             'total_reported': total}
     a.cache_write(key, {'rows': rows, 'meta': meta},
-                  10800 if complete else 900)
+                  10800 if complete else 900 if rows else 120)
     return rows, meta
 
 
@@ -653,7 +653,7 @@ async def _espn_matches(a, day, slugs, cache_name):
     cached = a.cache_read(key)
     if isinstance(cached, dict) and isinstance(cached.get('rows'), list):
         return cached['rows'], {**cached.get('meta', {}), 'cached': True}
-    semaphore = asyncio.Semaphore(6)
+    semaphore = asyncio.Semaphore(18)
 
     async def fetch(slug):
         async with semaphore:
