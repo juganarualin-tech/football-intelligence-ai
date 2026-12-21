@@ -1494,6 +1494,61 @@ def fdco_results(a):
     return []
 
 
+
+# OpenFootball (6.11.29): istoric gratuit de pe GitHub (CDN rapid),
+# folosit înaintea football-data.co.uk, a cărui descărcare completă
+# depășește bugetul de timp pe Vercel. Acoperă ligile mari.
+OPENFOOTBALL_BASE = ('https://raw.githubusercontent.com/openfootball/'
+                     'football.json/master')
+OPENFOOTBALL_LEAGUES = {
+    'Premier League': 'en.1', 'Championship': 'en.2',
+    'La Liga': 'es.1', 'Bundesliga': 'de.1', 'Serie A': 'it.1',
+    'Ligue 1': 'fr.1', 'Eredivisie': 'nl.1',
+    'Primeira Liga': 'pt.1',
+}
+
+
+def _openfootball_seasons(today=None):
+    today = today or datetime.now(timezone.utc).date()
+    start = today.year if today.month >= 7 else today.year - 1
+    return [f'{y}-{str(y + 1)[2:]}' for y in (start - 1, start)]
+
+
+async def _openfootball_results(a):
+    seasons = _openfootball_seasons()
+    semaphore = asyncio.Semaphore(16)
+
+    async def fetch(name, code, season):
+        async with semaphore:
+            try:
+                data = await _http_json(
+                    f'{OPENFOOTBALL_BASE}/{season}/{code}.json',
+                    {}, {'User-Agent': 'Mozilla/5.0'})
+            except Exception:
+                return []
+            rows = []
+            for m in (data or {}).get('matches') or []:
+                score = (m.get('score') or {}).get('ft')
+                if not (isinstance(score, list) and len(score) == 2
+                        and all(type(x) is int and x >= 0 for x in score)):
+                    continue
+                if not m.get('date') or not m.get('team1') \
+                        or not m.get('team2'):
+                    continue
+                rows.append({'date': m['date'], 'home': m['team1'],
+                             'away': m['team2'],
+                             'home_goals': score[0],
+                             'away_goals': score[1],
+                             'competition': name})
+            return rows
+
+    batches = await asyncio.gather(*(
+        fetch(name, code, season)
+        for name, code in OPENFOOTBALL_LEAGUES.items()
+        for season in seasons))
+    return [row for batch in batches for row in batch]
+
+
 async def ensure_fdco_results_async(a):
     """Descărcare așteptată, cu reîncercări; întoarce nr. rezultate.
 
@@ -1518,6 +1573,20 @@ async def ensure_fdco_results_async(a):
     _fdco_refreshing.add(key)
     _fdco_state['last_attempt'] = datetime.now(timezone.utc).isoformat()
     try:
+        # 6.11.29: OpenFootball întâi (rapid, GitHub CDN); FDCO rămâne
+        # rezervă dacă nu aduce rezultate.
+        try:
+            of_rows = await asyncio.wait_for(
+                _openfootball_results(a), timeout=30)
+        except Exception:
+            of_rows = []
+        if of_rows:
+            a.cache_write(fdco_results_key(a, seasons), of_rows, 6 * 3600)
+            _fdco_state.update(matches=len(of_rows), last_error=None,
+                               failures=[],
+                               last_success=datetime.now(
+                                   timezone.utc).isoformat())
+            return len(of_rows)
         result, ok = await _fdco_compute(a, seasons)
         if not ok or not _fdco_valid(result):
             # A doua strategie: pe rând, timeout mai mare.
