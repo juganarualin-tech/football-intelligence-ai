@@ -1554,23 +1554,34 @@ async def _openfootball_results(a):
 
 
 
+_snapshot_cache = None
+
+
 def _history_snapshot():
     """Snapshot istoric inclus în repo (6.11.33): descărcările externe
-    pot expira pe Vercel; modelul are mereu istoric real de rezervă."""
+    pot expira pe Vercel; modelul are mereu istoric real de rezervă.
+    6.11.35: parsat o singură dată per instanță (cache în memorie)."""
+    global _snapshot_cache
+    if _snapshot_cache is not None:
+        return _snapshot_cache
     try:
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             'history_snapshot.json')
         with open(path, encoding='utf-8') as fh:
             rows = json.load(fh)
         if not isinstance(rows, list):
-            return []
+            _snapshot_cache = []
+            return _snapshot_cache
         if rows and isinstance(rows[0], list):
-            return [{'date': r[0], 'home': r[1], 'away': r[2],
+            _snapshot_cache = [{'date': r[0], 'home': r[1], 'away': r[2],
                      'home_goals': r[3], 'away_goals': r[4],
                      'competition': r[5]} for r in rows]
-        return rows
+        else:
+            _snapshot_cache = rows
+        return _snapshot_cache
     except Exception:
-        return []
+        _snapshot_cache = []
+        return _snapshot_cache
 
 
 async def ensure_fdco_results_async(a, force=False):
@@ -1612,6 +1623,13 @@ async def ensure_fdco_results_async(a, force=False):
         if key in _fdco_refreshing and \
                 time.monotonic() - _fdco_refreshing[key] <= 90:
             return 0
+    # 6.11.35: snapshotul local e suficient pentru model; nu mai
+    # așteptăm descărcarea externă (timeout pe Vercel) la fiecare refresh.
+    snapshot = _history_snapshot()
+    if snapshot:
+        _fdco_state.update(matches=len(snapshot), last_error=None,
+                           failures=[])
+        return len(snapshot)
     _fdco_refreshing[key] = time.monotonic()
     _fdco_state['last_attempt'] = datetime.now(timezone.utc).isoformat()
     try:
