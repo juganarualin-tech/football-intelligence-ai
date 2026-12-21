@@ -1562,7 +1562,13 @@ def _history_snapshot():
                             'history_snapshot.json')
         with open(path, encoding='utf-8') as fh:
             rows = json.load(fh)
-        return rows if isinstance(rows, list) else []
+        if not isinstance(rows, list):
+            return []
+        if rows and isinstance(rows[0], list):
+            return [{'date': r[0], 'home': r[1], 'away': r[2],
+                     'home_goals': r[3], 'away_goals': r[4],
+                     'competition': r[5]} for r in rows]
+        return rows
     except Exception:
         return []
 
