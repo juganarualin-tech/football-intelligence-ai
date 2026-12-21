@@ -1498,8 +1498,8 @@ def fdco_results(a):
 # OpenFootball (6.11.29): istoric gratuit de pe GitHub (CDN rapid),
 # folosit înaintea football-data.co.uk, a cărui descărcare completă
 # depășește bugetul de timp pe Vercel. Acoperă ligile mari.
-OPENFOOTBALL_BASE = ('https://raw.githubusercontent.com/openfootball/'
-                     'football.json/master')
+OPENFOOTBALL_BASE = ('https://cdn.jsdelivr.net/gh/openfootball/'
+                     'football.json@master')  # CDN; raw GitHub timeout pe Vercel
 OPENFOOTBALL_LEAGUES = {
     'Premier League': 'en.1', 'Championship': 'en.2',
     'La Liga': 'es.1', 'Bundesliga': 'de.1', 'Serie A': 'it.1',
