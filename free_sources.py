@@ -1490,6 +1490,10 @@ def fdco_results(a):
     if isinstance(cached, list) and cached:
         _fdco_state['matches'] = len(cached)
         return cached
+    rows = _history_snapshot()
+    if rows:
+        _fdco_state['matches'] = len(rows)
+        return rows
     ensure_fdco_results(a)
     return []
 
@@ -1549,6 +1553,20 @@ async def _openfootball_results(a):
     return [row for batch in batches for row in batch]
 
 
+
+def _history_snapshot():
+    """Snapshot istoric inclus în repo (6.11.33): descărcările externe
+    pot expira pe Vercel; modelul are mereu istoric real de rezervă."""
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            'history_snapshot.json')
+        with open(path, encoding='utf-8') as fh:
+            rows = json.load(fh)
+        return rows if isinstance(rows, list) else []
+    except Exception:
+        return []
+
+
 async def ensure_fdco_results_async(a, force=False):
     """Descărcare așteptată, cu reîncercări; întoarce nr. rezultate.
 
@@ -1601,6 +1619,10 @@ async def ensure_fdco_results_async(a, force=False):
             _fdco_state['last_error'] = 'OpenFootball: ' + type(exc).__name__
         if not of_rows and not _fdco_state.get('last_error'):
             _fdco_state['last_error'] = 'OpenFootball: 0 rezultate'
+        if not of_rows:
+            of_rows = _history_snapshot()
+            if of_rows:
+                _fdco_state['last_error'] = 'snapshot local istoric'
         if of_rows:
             a.cache_write(fdco_results_key(a, seasons), of_rows, 6 * 3600)
             _fdco_state.update(matches=len(of_rows), last_error=None,
