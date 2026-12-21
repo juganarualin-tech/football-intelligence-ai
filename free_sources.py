@@ -1549,7 +1549,7 @@ async def _openfootball_results(a):
     return [row for batch in batches for row in batch]
 
 
-async def ensure_fdco_results_async(a):
+async def ensure_fdco_results_async(a, force=False):
     """Descărcare așteptată, cu reîncercări; întoarce nr. rezultate.
 
     Strategii succesive: paralelism 3 cu User-Agent de browser, apoi
@@ -1568,7 +1568,7 @@ async def ensure_fdco_results_async(a):
         _fdco_state['matches'] = len(cached)
         return len(cached)
     key = a.cache_key('fdco-backtest-v4', {'seasons': ','.join(seasons)})
-    if key in _fdco_refreshing:
+    if key in _fdco_refreshing and not force:
         # 6.11.30: pe Vercel taskurile de fundal pot îngheța între
         # cereri; așteptăm scurt rezultatul, altfel preluăm noi
         # descărcarea în loc să întoarcem 0 la nesfârșit.
@@ -1596,8 +1596,11 @@ async def ensure_fdco_results_async(a):
         try:
             of_rows = await asyncio.wait_for(
                 _openfootball_results(a), timeout=30)
-        except Exception:
+        except Exception as exc:
             of_rows = []
+            _fdco_state['last_error'] = 'OpenFootball: ' + type(exc).__name__
+        if not of_rows and not _fdco_state.get('last_error'):
+            _fdco_state['last_error'] = 'OpenFootball: 0 rezultate'
         if of_rows:
             a.cache_write(fdco_results_key(a, seasons), of_rows, 6 * 3600)
             _fdco_state.update(matches=len(of_rows), last_error=None,

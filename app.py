@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.11.30"
+APP_VERSION = "6.11.31"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -3167,7 +3167,7 @@ async def _refresh_once():
         try:
             await asyncio.wait_for(
                 free_sources.ensure_fdco_results_async(
-                    sys.modules[__name__]),
+                    sys.modules[__name__], force=True),
                 timeout=max(5.0, min(60.0, remaining() - 15)))
         except Exception:
             logger.warning('FDCO history for cups unavailable; '
