@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.11.25"
+APP_VERSION = "6.11.26"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -165,8 +165,7 @@ async def lifespan(app):
     # 6.10.5: payload-urile taburilor se precalculează la pornire, în
     # fundal, ca prima deschidere să fie instantă din DB.
     schedule_precompute()
-    if FD_TOKEN or AF_TOKEN or pitch.KEY or HIGHLIGHTLY_API_KEY:
-        tasks.append(asyncio.create_task(automatic_settlement()))
+    tasks.append(asyncio.create_task(automatic_settlement()))
     try:
         yield
     finally:
@@ -1725,8 +1724,9 @@ def highlightly_schedule_match(row):
         return None
     info = row.get('cup') or free_sources.important_cup(
         row.get('league'), row.get('country'), row.get('country_code'))
+    espn_league = row.get('espn_league')
     kickoff = utc(row.get('kickoff'))
-    if not info or not kickoff or not row.get('home_team') \
+    if not (info or espn_league) or not kickoff or not row.get('home_team') \
             or not row.get('away_team'):
         return None
     state = str(row.get('state') or '')
@@ -1749,7 +1749,7 @@ def highlightly_schedule_match(row):
             if isinstance(score, (list, tuple)) and len(score) == 2
             and all(type(x) is int and x >= 0 for x in score) else {})
     source = row.get('source') or 'Highlightly'
-    prefix = 'ESPN_CUP_' if source == 'ESPN' else 'HL_CUP_'
+    prefix = ('ESPN_' if espn_league else 'ESPN_CUP_') if source == 'ESPN' else 'HL_CUP_'
     league_id = row.get('league_id')
     code = (prefix + re.sub(r'[^A-Z0-9]+', '_',
                             str(league_id).upper()).strip('_')
@@ -1776,9 +1776,11 @@ def highlightly_schedule_match(row):
             'status': status, 'source': source,
             'highlightly_id': row.get('id'), 'round': row.get('round'),
             'homeTeam': team('home'), 'awayTeam': team('away'),
+            'espn_league': espn_league, 'country': row.get('country'),
             'competition': {'id': _synthetic_id(6_000_000_000_000, code),
                             'code': code, 'name': row.get('league'),
-                            'type': 'CUP', 'national': False,
+                            'type': 'LEAGUE' if espn_league else 'CUP',
+                            'national': False,
                             'area': {'name': row.get('country')}},
             'score': {'duration': ('EXTRA_TIME' if state ==
                                    'Finished after extra time' else
@@ -1852,6 +1854,13 @@ async def combined_schedule(today,start,end):
         return await free_sources.highlightly_cup_matches(
             sys.modules[__name__], today)
 
+    async def espn_leagues_part():
+        # 6.11.26: ligile mari prin ESPN gratuit, fără cheie, implicit
+        # activ — pe Vercel cheile din Render nu există, dar programul
+        # și pronosticurile zilei trebuie să apară dimineața.
+        return await free_sources.espn_league_matches(
+            sys.modules[__name__], today)
+
     async def espn_cups_part():
         # 6.11.19: ESPN gratuit, fără cheie, pentru cupele importante
         # (Highlightly a respins cheia configurată cu HTTP 401).
@@ -1865,6 +1874,7 @@ async def combined_schedule(today,start,end):
     if HIGHLIGHTLY_API_KEY:
         jobs['highlightly_cups']=asyncio.create_task(highlightly_cups_part())
     jobs['espn_cups']=asyncio.create_task(espn_cups_part())
+    jobs['espn_leagues']=asyncio.create_task(espn_leagues_part())
     results={}
     if jobs:
         done,pending=await asyncio.wait(jobs.values(),timeout=9)
@@ -1943,6 +1953,16 @@ async def combined_schedule(today,start,end):
         else:
             notices.append('ESPN (cupe importante): date indisponibile')
             logger.warning('ESPN cups schedule: %s',state)
+    if 'espn_leagues' in results:
+        state,value=results['espn_leagues']
+        if state=='ok':
+            league_rows,meta=value
+            merge_cup_rows(league_rows,meta,'ESPN (ligi)','ESPN ligi')
+            if not meta.get('complete'):
+                notices.append('ESPN: programul ligilor poate fi parțial.')
+        else:
+            notices.append('ESPN (ligi): date indisponibile')
+            logger.warning('ESPN leagues schedule: %s',state)
     if 'highlightly_cups' in results:
         state,value=results['highlightly_cups']
         if state=='ok':
@@ -2981,8 +3001,8 @@ def _cup_history(match, info, now):
             f'ligile interne {leagues_label} (football-data.co.uk)')
 
 async def refresh(x_admin_token=None):
-    if not (FD_TOKEN or AF_TOKEN or pitch.KEY or HIGHLIGHTLY_API_KEY):
-        raise HTTPException(503,"Configurează FOOTBALL_DATA_TOKEN, API_FOOTBALL_KEY, PITCHAPI_KEY sau HIGHLIGHTLY_API_KEY.")
+    # 6.11.26: ESPN + football-data.co.uk sunt gratuiți, fără cheie,
+    # implicit activi; actualizarea nu mai cere furnizor configurat.
     if refresh_lock.locked():
         raise HTTPException(409,"O actualizare este deja în curs.")
     try:
@@ -3143,7 +3163,7 @@ async def _refresh_once():
         euro['notices'].append('Calcul indisponibil; verifică logurile Render.')
     # Istoricul gratuit al ligilor interne e necesar modelului de cupă;
     # îl asigurăm o dată, cu deadline, fără să blocăm refresh-ul.
-    if any(important_cup_match(m) for m in fixtures) and remaining() > 15:
+    if any(important_cup_match(m) or m.get('espn_league') for m in fixtures) and remaining() > 15:
         try:
             await asyncio.wait_for(
                 free_sources.ensure_fdco_results_async(
@@ -3164,11 +3184,15 @@ async def _refresh_once():
         # interne (aceeași țară) și aceleași praguri stricte. Celelalte
         # cupe/naționale rămân excluse; europenele CL/EL/ECL au modelul
         # european separat și nu primesc pronosticuri duplicate aici.
-        cup_infos = [important_cup_match(m) for m in matches]
+        cup_infos = [important_cup_match(m) or (
+            {'fdco_league': m.get('espn_league'),
+             'country': m.get('country'), 'espn_league': True}
+            if m.get('espn_league') else None) for m in matches]
         if any(cup_infos) and all(
-                str((m.get('competition') or {}).get('type') or '')
-                .casefold() not in ('league', 'league competition')
-                for m in matches):
+                info and (info.get('espn_league') or str(
+                    (m.get('competition') or {}).get('type') or '')
+                    .casefold() not in ('league', 'league competition'))
+                for m, info in zip(matches, cup_infos)):
             for m, info in zip(matches, cup_infos):
                 if remaining() < 5:
                     deferred += 1
@@ -3209,7 +3233,8 @@ async def _refresh_once():
                             choose_picks, model_match, games, fit,
                             'Meteo: coordonate stadion indisponibile',
                             recent_fit=recent_fit, rejection=reasons,
-                            cup=True, history_label=label),
+                            cup=not info.get('espn_league'),
+                            history_label=label),
                         timeout=max(2.0, min(4.0 if essential_ready
                                              else 8.0, remaining())))
                 except Exception:
@@ -3474,8 +3499,6 @@ def claim_public_refresh(now=None):
 async def start_manual_refresh(x_admin_token: Optional[str]=Header(default=None)):
     """6.9.0: răspunde imediat; apăsările repetate întorc aceeași stare."""
     global manual_refresh_task, manual_refresh_result, _refresh_job_counter
-    if not (FD_TOKEN or AF_TOKEN or pitch.KEY or HIGHLIGHTLY_API_KEY):
-        raise HTTPException(503,'Configurează cel puțin un furnizor de date.')
     if x_admin_token is not None:
         require_admin(x_admin_token)
     async with refresh_start_lock:
@@ -4987,8 +5010,6 @@ async def settle_pending(day=None):
 @app.post("/api/settle")
 async def settle(x_admin_token: Optional[str]=Header(default=None)):
     require_admin(x_admin_token)
-    if not (FD_TOKEN or AF_TOKEN or pitch.KEY or HIGHLIGHTLY_API_KEY):
-        raise HTTPException(503, "Configurează o sursă de date.")
     return await settle_pending()
 
 async def automatic_settlement():
@@ -5068,7 +5089,7 @@ async def automatic_daily_refresh():
         try:
             if not refresh_lock.locked():
                 # When a refresh is due, compare the whole available pool before publication.
-                if (FD_TOKEN or AF_TOKEN or pitch.KEY or HIGHLIGHTLY_API_KEY) and refresh_due(day_bounds()[0]):
+                if refresh_due(day_bounds()[0]):
                     try:
                         result=await asyncio.wait_for(refresh(),timeout=REFRESH_DEADLINE_SECONDS+30)
                         logger.info('Daily refresh: %s',result)

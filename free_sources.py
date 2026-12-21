@@ -40,6 +40,7 @@ def thesportsdb_key(a):
 def configured(a):
     return {
         'highlightly_configured': bool(highlightly_key(a)),
+        'espn_configured': True,  # gratuit, fără cheie, implicit activ
         'clubelo_configured': True,
         'football_data_co_uk_configured': True,
         'thesportsdb_configured': True,
@@ -518,6 +519,15 @@ async def highlightly_cup_matches(a, day):
     return rows, meta
 
 
+async def espn_cup_matches(a, day):
+    return await _espn_matches(a, day, ESPN_CUPS, 'espn-cups-v1')
+
+
+async def espn_league_matches(a, day):
+    """Meciurile zilei din ligile mari, ESPN gratuit fără cheie."""
+    return await _espn_matches(a, day, ESPN_LEAGUES, 'espn-leagues-v1')
+
+
 # ESPN scoreboard (6.11.19): gratuit, fără cheie. Folosit doar pentru
 # programul cupelor importante când Highlightly/API-Football nu răspund
 # (cheia Highlightly configurată a fost respinsă HTTP 401 pe 15.12.2026).
@@ -542,18 +552,50 @@ ESPN_CUPS = {
     'afc.champions': ('AFC Champions League', None),
     'caf.champions': ('CAF Champions League', None),
 }
+
+# ESPN ligi (6.11.26): gratuit, fără cheie. Programul ligilor mari vine
+# implicit de la ESPN când cheile football-data/API-Football lipsesc
+# (ex. pe Vercel, unde env-ul din Render nu s-a transferat); istoricul
+# pentru model vine din football-data.co.uk (FDCO), tot gratuit.
+# slug -> (nume ligă FDCO, țară)
+ESPN_LEAGUES = {
+    'eng.1': ('Premier League', 'England'),
+    'eng.2': ('Championship', 'England'),
+    'eng.3': ('League One', 'England'),
+    'eng.4': ('League Two', 'England'),
+    'esp.1': ('La Liga', 'Spain'),
+    'esp.2': ('Segunda División', 'Spain'),
+    'ger.1': ('Bundesliga', 'Germany'),
+    'ger.2': ('2. Bundesliga', 'Germany'),
+    'ita.1': ('Serie A', 'Italy'),
+    'ita.2': ('Serie B', 'Italy'),
+    'fra.1': ('Ligue 1', 'France'),
+    'fra.2': ('Ligue 2', 'France'),
+    'ned.1': ('Eredivisie', 'Netherlands'),
+    'por.1': ('Primeira Liga', 'Portugal'),
+    'bel.1': ('Belgian Pro League', 'Belgium'),
+    'tur.1': ('Süper Lig', 'Turkey'),
+    'sco.1': ('Scottish Premiership', 'Scotland'),
+    'gre.1': ('Super League Grecia', 'Greece'),
+}
+
 ESPN_BASE = 'https://site.api.espn.com/apis/site/v2/sports/soccer'
 ESPN_HEADERS = {'User-Agent': 'Mozilla/5.0'}  # UA descriptiv = 403
 
 
 def parse_espn_event(a, slug, event):
     """Eveniment ESPN -> rând normalizat ca Highlightly, sau None."""
-    if not isinstance(event, dict) or slug not in ESPN_CUPS:
+    if not isinstance(event, dict) or slug not in ESPN_CUPS \
+            and slug not in ESPN_LEAGUES:
         return None
-    name, country = ESPN_CUPS[slug]
-    info = important_cup(name, country)
-    if not info:
-        return None
+    if slug in ESPN_LEAGUES:
+        name, country = ESPN_LEAGUES[slug]
+        info = None
+    else:
+        name, country = ESPN_CUPS[slug]
+        info = important_cup(name, country)
+        if not info:
+            return None
     competitions = event.get('competitions') or []
     comp = competitions[0] if competitions else {}
     competitors = comp.get('competitors') or []
@@ -598,15 +640,16 @@ def parse_espn_event(a, slug, event):
             'league_season': None, 'country': country,
             'country_code': None,
             'round': comp.get('altGameNote'), 'cup': info,
+            'espn_league': name if slug in ESPN_LEAGUES else None,
             'source': 'ESPN'}
 
 
-async def espn_cup_matches(a, day):
+async def _espn_matches(a, day, slugs, cache_name):
     """Cupele importante ale zilei de la ESPN (gratuit, fără cheie).
 
     Cache 3 ore dacă toate slug-urile răspund, 15 min dacă parțial.
     Întoarce (rânduri, meta); nu ridică excepții la eșec parțial."""
-    key = a.cache_key('espn-cups-v1', {'day': day.isoformat()})
+    key = a.cache_key(cache_name, {'day': day.isoformat()})
     cached = a.cache_read(key)
     if isinstance(cached, dict) and isinstance(cached.get('rows'), list):
         return cached['rows'], {**cached.get('meta', {}), 'cached': True}
@@ -620,7 +663,7 @@ async def espn_cup_matches(a, day):
             return slug, data
 
     results = await asyncio.gather(
-        *(fetch(slug) for slug in ESPN_CUPS), return_exceptions=True)
+        *(fetch(slug) for slug in slugs), return_exceptions=True)
     rows, failures, returned = [], 0, 0
     for item in results:
         if isinstance(item, Exception):
@@ -638,6 +681,7 @@ async def espn_cup_matches(a, day):
                 rows.append(parsed)
     complete = failures == 0
     meta = {'returned': returned, 'cups': len(rows),
+            'matches': len(rows),
             'complete': complete, 'failures': failures}
     a.cache_write(key, {'rows': rows, 'meta': meta},
                   10800 if complete else 900)
