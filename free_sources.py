@@ -13,7 +13,7 @@ Principii:
   aplicația funcționează ca înainte.
 - Cache agresiv în provider_cache (persistent între restarturi Render).
 """
-import asyncio, csv, hashlib, io, json, math, os, re, unicodedata
+import asyncio, csv, hashlib, io, json, math, os, re, time, unicodedata
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
@@ -1430,7 +1430,7 @@ def fdco_market_stats(rows):
     }
 
 
-_fdco_refreshing = set()
+_fdco_refreshing = {}  # key -> monotonic start (6.11.30: expirare pe Vercel)
 # 6.10.7: stare vizibilă în /api/health (fără secrete). Înainte,
 # descărcarea istoricului putea eșua silențios și H2H/formă/statistici
 # rămâneau goale fără niciun semnal.
@@ -1569,8 +1569,26 @@ async def ensure_fdco_results_async(a):
         return len(cached)
     key = a.cache_key('fdco-backtest-v4', {'seasons': ','.join(seasons)})
     if key in _fdco_refreshing:
-        return 0
-    _fdco_refreshing.add(key)
+        # 6.11.30: pe Vercel taskurile de fundal pot îngheța între
+        # cereri; așteptăm scurt rezultatul, altfel preluăm noi
+        # descărcarea în loc să întoarcem 0 la nesfârșit.
+        for _ in range(20):
+            if key not in _fdco_refreshing:
+                break
+            if time.monotonic() - _fdco_refreshing[key] > 90:
+                break
+            await asyncio.sleep(1)
+            try:
+                cached = a.cache_read(fdco_results_key(a, seasons))
+            except Exception:
+                cached = None
+            if isinstance(cached, list) and cached:
+                _fdco_state['matches'] = len(cached)
+                return len(cached)
+        if key in _fdco_refreshing and \
+                time.monotonic() - _fdco_refreshing[key] <= 90:
+            return 0
+    _fdco_refreshing[key] = time.monotonic()
     _fdco_state['last_attempt'] = datetime.now(timezone.utc).isoformat()
     try:
         # 6.11.29: OpenFootball întâi (rapid, GitHub CDN); FDCO rămâne
@@ -1614,7 +1632,7 @@ async def ensure_fdco_results_async(a):
         _fdco_state['last_error'] = type(exc).__name__
         return 0
     finally:
-        _fdco_refreshing.discard(key)
+        _fdco_refreshing.pop(key, None)
 
 
 def ensure_fdco_results(a):
@@ -1721,7 +1739,7 @@ async def fdco_backtest(a):
     stale = a.cache_read_stale(key) if hasattr(a, 'cache_read_stale') else None
     if _fdco_valid(stale):
         if key not in _fdco_refreshing:
-            _fdco_refreshing.add(key)
+            _fdco_refreshing[key] = time.monotonic()
 
             async def refresh():
                 try:
@@ -1730,19 +1748,19 @@ async def fdco_backtest(a):
                 except Exception:
                     pass
                 finally:
-                    _fdco_refreshing.discard(key)
+                    _fdco_refreshing.pop(key, None)
 
             try:
                 asyncio.get_running_loop().create_task(refresh())
             except RuntimeError:
-                _fdco_refreshing.discard(key)
+                _fdco_refreshing.pop(key, None)
         return {**stale, 'stale': True,
                 'note': (stale.get('note') or '') +
                         ' Se afișează ultima versiune din cache; '
                         'reîmprospătarea rulează în fundal.'}
     # 6.10.0: nici prima calculare nu blochează tab-ul Istoric.
     if key not in _fdco_refreshing:
-        _fdco_refreshing.add(key)
+        _fdco_refreshing[key] = time.monotonic()
         async def compute():
             try:
                 result, ok = await _fdco_compute(a, seasons)
@@ -1750,11 +1768,11 @@ async def fdco_backtest(a):
             except Exception:
                 pass
             finally:
-                _fdco_refreshing.discard(key)
+                _fdco_refreshing.pop(key, None)
         try:
             asyncio.get_running_loop().create_task(compute())
         except RuntimeError:
-            _fdco_refreshing.discard(key)
+            _fdco_refreshing.pop(key, None)
     return {'source': 'football-data.co.uk', 'seasons': seasons,
             'leagues': [], 'total': {'matches': 0, 'markets': []},
             'failures': [], 'refreshing': True, 'stale': True,
