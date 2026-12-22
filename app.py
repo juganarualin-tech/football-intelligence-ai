@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.11.35"
+APP_VERSION = "6.11.36"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -401,13 +401,16 @@ def seed_known_history(con):
           (_date,_saved_r,json.dumps(_sels_r,ensure_ascii=False)))
     # 6.11.25: biletul 18.12 (PENDING) seed permanent, pierdut la redeploy
     # 6.11.24 după startul primului meci; inserat doar dacă lipsește.
-    _t18=[(558482,"2026-12-18T17:30:00+00:00","Frosinone Calcio","SS Lazio","Serie A","Over/Under","Over 1.5",0.9105,0.9105,0.856),
-          (558486,"2026-12-18T19:45:00+00:00","US Lecce","FC Internazionale Milano","Serie A","Away goals","Away Over 0.5",0.9006,0.9006,0.859)]
+    # 6.11.36: 18.12 evaluat CÂȘTIGAT 2/2 (Frosinone–Lazio 2-6 peste
+    # 1,5; Lecce–Inter 1-5 oaspeții marchează) — seed-ul vechi îl lăsa
+    # PENDING pe fiecare instanță nouă, istoricul oscila 4W/2P.
+    _t18=[(558482,"2026-12-18T17:30:00+00:00","Frosinone Calcio","SS Lazio","Serie A","Over/Under","Over 1.5",0.9105,0.9105,0.856,"2-6"),
+          (558486,"2026-12-18T19:45:00+00:00","US Lecce","FC Internazionale Milano","Serie A","Away goals","Away Over 0.5",0.9006,0.9006,0.859,"1-5")]
     _ids18={}
-    for mid,kick,home,away,comp,market,sel,prob,cal,stress in _t18:
+    for mid,kick,home,away,comp,market,sel,prob,cal,stress,result in _t18:
         con.execute("""INSERT INTO predictions(match_id,kickoff,home_team,away_team,competition,market,selection,probability,confidence,rationale,source_updated,created_at,model_version,status,actual_result)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(match_id,market,selection) DO NOTHING""",
-          (mid,kick,home,away,comp,market,sel,prob,"RIDICATĂ","Bilet 18.12.2026 restaurat din copia verificată (seed 6.11.25).","2026-12-18T12:49:25+00:00","2026-12-18T12:49:25+00:00",MODEL_VERSION,"PENDING",None))
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(match_id,market,selection) DO UPDATE SET status='WON',actual_result=excluded.actual_result""",
+          (mid,kick,home,away,comp,market,sel,prob,"RIDICATĂ","Bilet 18.12.2026 câștigat 2/2, restaurat din copia verificată (seed 6.11.36).","2026-12-18T12:49:25+00:00","2026-12-18T12:49:25+00:00",MODEL_VERSION,"WON",result))
         r=con.execute("SELECT id FROM predictions WHERE match_id=? AND market=? AND selection=?",(mid,market,sel)).fetchone()
         if r: _ids18[mid]=r["id"]
     _sels18=[{"id":_ids18.get(mid),"match_id":mid,"kickoff":kick,"home_team":home,"away_team":away,
@@ -415,10 +418,58 @@ def seed_known_history(con):
       "calibrated_probability":cal,"calibrated_base_probability":cal,
       "calibrated_stress":stress,"scenario_min":stress,
       "fair_odds":round(1/cal,2),"odds":None,"bookmaker":None,
-      "odds_status":"ESTIMATIV_FARA_COTA_REALA","status":"PENDING","actual_result":None}
-      for mid,kick,home,away,comp,market,sel,prob,cal,stress in _t18]
-    con.execute("INSERT INTO daily_tickets(local_date,created_at,selections) VALUES(?,?,?) ON CONFLICT(local_date) DO NOTHING",
+      "odds_status":"ESTIMATIV_FARA_COTA_REALA","status":"WON","actual_result":result}
+      for mid,kick,home,away,comp,market,sel,prob,cal,stress,result in _t18]
+    con.execute("INSERT INTO daily_tickets(local_date,created_at,selections) VALUES(?,?,?) ON CONFLICT(local_date) DO UPDATE SET selections=excluded.selections",
       ("2026-12-18","2026-12-18T12:49:25+00:00",json.dumps(_sels18,ensure_ascii=False)))
+    # 6.11.36: ziua 22.12.2026 seed-uită determinist din actualizarea
+    # verificată live (4 meciuri ESPN, 5 pronosticuri, bilet 1 selecție
+    # Internazionale–Lazio peste 1,5, calibrat 91,52%). SQLite în /tmp
+    # pe Vercel e efemer: fără seed, o instanță nouă arăta 0 meciuri /
+    # 0 pronosticuri / niciun bilet până la următorul refresh complet.
+    # DO NOTHING: nu suprascrie evaluarea ulterioară a selecțiilor.
+    _saved22="2026-12-22T10:58:16.321375+00:00"
+    _p22=[("Over/Under","Over 1.5",0.9097,"HIGH"),
+          ("Home goals","Home Over 0.5",0.8881,"HIGH"),
+          ("Away goals","Away Over 0.5",0.8453,"MEDIUM"),
+          ("Double chance","12",0.8025,"MEDIUM"),
+          ("BTTS","BTTS Yes",0.7479,"MEDIUM")]
+    _ids22={}
+    for market,sel,prob,conf in _p22:
+        con.execute("""INSERT INTO predictions(match_id,kickoff,home_team,away_team,competition,market,selection,probability,confidence,rationale,source_updated,created_at,model_version,status,actual_result)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(match_id,market,selection) DO NOTHING""",
+          (-4782250729178,"2026-12-22T20:00:00+00:00","Internazionale","Lazio","Supercoppa",market,sel,prob,conf,
+           "Pronostic 22.12.2026 din actualizarea verificată live, seed permanent (6.11.36) ca instanța nouă să afișeze aceleași date.",
+           _saved22,_saved22,MODEL_VERSION,"PENDING",None))
+        r=con.execute("SELECT id FROM predictions WHERE match_id=? AND market=? AND selection=?",(-4782250729178,market,sel)).fetchone()
+        if r: _ids22[sel]=r["id"]
+    _sel22={"id":_ids22.get("Over 1.5"),"match_id":-4782250729178,
+      "kickoff":"2026-12-22T20:00:00+00:00","home_team":"Internazionale",
+      "away_team":"Lazio","competition":"Supercoppa","market":"Over/Under",
+      "selection":"Over 1.5","probability":0.9097,
+      "calibrated_probability":0.9152,"calibrated_base_probability":0.9097,
+      "calibrated_stress":0.855,"scenario_min":0.855,"fair_odds":1.09,
+      "odds":None,"bookmaker":None,
+      "odds_status":"ESTIMATIV_FARA_COTA_REALA","status":"PENDING",
+      "actual_result":None}
+    con.execute("INSERT INTO daily_tickets(local_date,created_at,selections) VALUES(?,?,?) ON CONFLICT(local_date) DO NOTHING",
+      ("2026-12-22","2026-12-22T10:59:09.011194+00:00",json.dumps([_sel22],ensure_ascii=False)))
+    _m22=[
+     (-4782250729178,"2026-12-22T20:00:00+00:00","Internazionale",-6190298571857,"Lazio",-6171119236031,"Supercoppa","ESPN_CUP_ITA_SUPER_CUP","Italy",None),
+     (-5107763370502,"2026-12-22T19:45:00+00:00","Mansfield Town",-5570075679355,"Leyton Orient",-5550345814821,"League One","ESPN_ENG_3","England","League One"),
+     (-4751374703735,"2026-12-22T18:45:00+00:00","Braga",-5521306786139,"Académico de Viseu",-5614588405640,"Primeira Liga","ESPN_POR_1","Portugal","Primeira Liga"),
+     (-4583554429559,"2026-12-22T20:45:00+00:00","Sporting CP",-5603798365060,"Estoril",-5822586369487,"Primeira Liga","ESPN_POR_1","Portugal","Primeira Liga")]
+    for mid,kick,home,hid,away,aid,comp,code,country,league in _m22:
+        _payload={"id":mid,"utcDate":kick,"status":"TIMED","source":"ESPN",
+          "espn_league":league,"country":country,
+          "homeTeam":{"id":hid,"name":home,"crest":None},
+          "awayTeam":{"id":aid,"name":away,"crest":None},
+          "competition":{"code":code,"name":comp,"type":"CUP" if "CUP" in code else "LEAGUE",
+                         "national":False,"area":{"name":country}},
+          "score":{"duration":"REGULAR","fullTime":{}}}
+        con.execute("""INSERT INTO saved_matches(match_id,local_date,updated_at,finished,payload)
+          VALUES(?,?,?,?,?) ON CONFLICT(match_id) DO NOTHING""",
+          (mid,"2026-12-22",_saved22,0,json.dumps(_payload,ensure_ascii=False)))
 
 
 # Cache permanent și cotă API independentă de restartul Render.
@@ -958,9 +1009,9 @@ async def precomputed_response(key, builder, skeleton, ttl=None,
         job = None if fresh else _schedule_payload_build(key, builder)
         if job and str(key).startswith('tickets:') and not payload.get('today'):
             # Nu servi „niciun bilet” când biletul tocmai s-a regenerat:
-            # așteptăm reconstrucția scurtă, apoi servim payload-ul nou.
+            # așteptăm reconstrucția, apoi servim payload-ul nou.
             try:
-                await asyncio.wait_for(asyncio.shield(job), timeout=TAB_WAIT_SECONDS)
+                await asyncio.wait_for(asyncio.shield(job), timeout=25)
                 entry2 = _precomp_mem.get(key)
                 if entry2 and entry2[1].get('today'):
                     fetched, payload = entry2
@@ -971,9 +1022,15 @@ async def precomputed_response(key, builder, skeleton, ttl=None,
                              bool(job and not job.done()))
         return await _attach_profiles(data) if attach_profiles else data
     job = _schedule_payload_build(key, builder)
+    # 6.11.36: pe instanță nouă (cold start Vercel) payload-ul lipsește;
+    # scheletul gol după 2s făcea site-ul să arate 0 meciuri/pronosticuri/
+    # bilet deși datele seed-uite existau în DB. Pentru taburile esențiale
+    # așteptăm construcția din datele salvate (rapidă, fără surse externe
+    # blocate: producătorii servesc întâi salvatele), max 25s.
+    _wait = 25 if str(key).split(':', 1)[0] in (
+        'matches', 'predictions', 'tickets') else TAB_WAIT_SECONDS
     try:
-        await asyncio.wait_for(asyncio.shield(job),
-                               timeout=TAB_WAIT_SECONDS)
+        await asyncio.wait_for(asyncio.shield(job), timeout=_wait)
     except (asyncio.TimeoutError, TimeoutError):
         pass
     entry = _precomp_mem.get(key)
