@@ -86,7 +86,7 @@ TAB_WAIT_SECONDS = 2.0
 TAB_PRODUCER_TIMEOUT = 40.0
 # 6.10.2: deadline mult mai scurt; pașii opționali sunt abandonați la timp,
 # iar repetarea în aceeași zi sare munca deja făcută (vezi _refresh_once).
-REFRESH_DEADLINE_SECONDS = 150.0
+REFRESH_DEADLINE_SECONDS = 50.0  # 6.11.37: sub limita Vercel 60s
 REFRESH_ATTEMPT_TTL = 7200      # meci analizat azi: nu-l reanalizăm 2 ore
 REFRESH_MAX_COMPETITIONS = 16
 REFRESH_MAX_MATCHES = 60
@@ -3580,7 +3580,15 @@ async def start_manual_refresh(x_admin_token: Optional[str]=Header(default=None)
         refresh_state.update({'job_id':_refresh_job_counter,
                               'started_at':datetime.now(timezone.utc).isoformat()})
         _set_refresh_state('running','Actualizare pornită. Datele salvate rămân vizibile.')
+        # 6.11.37: pe Vercel taskul de fundal e înghețat/ucis după
+        # răspuns (maxDuration 60s) și actualizarea nu se termina.
+        # Rulăm inline, în aceeași cerere, cu deadline 50s.
         manual_refresh_task=asyncio.create_task(run_manual_refresh())
+        try:
+            await asyncio.wait_for(asyncio.shield(manual_refresh_task),
+                                   timeout=55)
+        except Exception:
+            pass
         return _refresh_state_payload()
 
 @app.get('/api/refresh/status')
