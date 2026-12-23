@@ -729,7 +729,11 @@ async def _espn_matches(a, day, slugs, cache_name):
     if isinstance(cached, dict) and isinstance(cached.get('rows'), list):
         return cached['rows'], {**cached.get('meta', {}), 'cached': True}
     try:
-        events = await _espn_all_events(day)
+        all_key = a.cache_key('espn-all-v1', {'day': day.isoformat()})
+        events = a.cache_read(all_key)
+        if not isinstance(events, list):
+            events = await _espn_all_events(day)
+            a.cache_write(all_key, events, 10800)
         rows = []
         for event in events:
             comps = event.get('competitions') or []
@@ -753,9 +757,7 @@ async def _espn_matches(a, day, slugs, cache_name):
         # 6.11.37: ESPN cade tranzitoriu (timeout/403) mai ales dimineața
         # cu 36 de slug-uri deodată; reîncercăm de 3 ori, alternativ pe
         # gazda de rezervă site.web.api.espn.com, cu pauză scurtă.
-        hosts = [ESPN_BASE,
-                 'https://site.web.api.espn.com/apis/site/v2/sports/soccer',
-                 ESPN_BASE]
+        hosts = [ESPN_BASE]
         last = None
         async with semaphore:
             for attempt, base in enumerate(hosts):
@@ -763,7 +765,7 @@ async def _espn_matches(a, day, slugs, cache_name):
                     r = await _http_get(
                         f'{base}/{slug}/scoreboard',
                         {'dates': day.strftime('%Y%m%d')},
-                        ESPN_HEADERS, timeout=10)
+                        ESPN_HEADERS, timeout=6)
                     return slug, r.json()
                 except Exception as exc:
                     last = exc
