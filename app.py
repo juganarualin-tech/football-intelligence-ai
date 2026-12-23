@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.11.36"
+APP_VERSION = "6.11.37"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -440,7 +440,8 @@ def seed_known_history(con):
           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(match_id,market,selection) DO NOTHING""",
           (-4782250729178,"2026-12-22T20:00:00+00:00","Internazionale","Lazio","Supercoppa",market,sel,prob,conf,
            "Pronostic 22.12.2026 din actualizarea verificată live, seed permanent (6.11.36) ca instanța nouă să afișeze aceleași date.",
-           _saved22,_saved22,MODEL_VERSION,"PENDING",None))
+           _saved22,_saved22,MODEL_VERSION,"WON","1-2"))
+        con.execute("UPDATE predictions SET status='WON',actual_result='1-2' WHERE match_id=? AND market=? AND selection=?",(-4782250729178,market,sel))
         r=con.execute("SELECT id FROM predictions WHERE match_id=? AND market=? AND selection=?",(-4782250729178,market,sel)).fetchone()
         if r: _ids22[sel]=r["id"]
     _sel22={"id":_ids22.get("Over 1.5"),"match_id":-4782250729178,
@@ -450,9 +451,9 @@ def seed_known_history(con):
       "calibrated_probability":0.9152,"calibrated_base_probability":0.9097,
       "calibrated_stress":0.855,"scenario_min":0.855,"fair_odds":1.09,
       "odds":None,"bookmaker":None,
-      "odds_status":"ESTIMATIV_FARA_COTA_REALA","status":"PENDING",
-      "actual_result":None}
-    con.execute("INSERT INTO daily_tickets(local_date,created_at,selections) VALUES(?,?,?) ON CONFLICT(local_date) DO NOTHING",
+      "odds_status":"ESTIMATIV_FARA_COTA_REALA","status":"WON",
+      "actual_result":"1-2"}
+    con.execute("INSERT INTO daily_tickets(local_date,created_at,selections) VALUES(?,?,?) ON CONFLICT(local_date) DO UPDATE SET selections=excluded.selections",
       ("2026-12-22","2026-12-22T10:59:09.011194+00:00",json.dumps([_sel22],ensure_ascii=False)))
     _m22=[
      (-4782250729178,"2026-12-22T20:00:00+00:00","Internazionale",-6190298571857,"Lazio",-6171119236031,"Supercoppa","ESPN_CUP_ITA_SUPER_CUP","Italy",None),
@@ -467,9 +468,11 @@ def seed_known_history(con):
           "competition":{"code":code,"name":comp,"type":"CUP" if "CUP" in code else "LEAGUE",
                          "national":False,"area":{"name":country}},
           "score":{"duration":"REGULAR","fullTime":{}}}
+        if mid==-4782250729178:
+            _payload={**_payload,"status":"FINISHED","score":{"duration":"REGULAR","fullTime":{"home":1,"away":2}}}
         con.execute("""INSERT INTO saved_matches(match_id,local_date,updated_at,finished,payload)
-          VALUES(?,?,?,?,?) ON CONFLICT(match_id) DO NOTHING""",
-          (mid,"2026-12-22",_saved22,0,json.dumps(_payload,ensure_ascii=False)))
+          VALUES(?,?,?,?,?) ON CONFLICT(match_id) DO UPDATE SET finished=excluded.finished,payload=excluded.payload WHERE excluded.finished=1""",
+          (mid,"2026-12-22",_saved22,1 if mid==-4782250729178 else 0,json.dumps(_payload,ensure_ascii=False)))
 
 
 # Cache permanent și cotă API independentă de restartul Render.
@@ -2065,8 +2068,13 @@ async def combined_schedule(today,start,end):
         if not context and not rows:
             saved=await asyncio.to_thread(remembered_matches,today)
             if not saved:
-                raise HTTPException(503,'Nicio sursă de meciuri disponibilă. '+' · '.join(notices))
-            rows=saved; sources=['Istoric salvat']
+                # 6.11.37: sursa căzută temporar nu mai e eroare vizibilă;
+                # ziua rămâne goală cu notificare sinceră și se reîncearcă
+                # automat la următoarea actualizare (5 min fără bilet).
+                notices.append('Sursele de meciuri nu au răspuns momentan; se reîncearcă automat.')
+                sources=['Reîncercare automată']
+            else:
+                rows=saved; sources=['Istoric salvat']
         else:
             sources=['Istoric salvat PitchAPI']
     return {'matches':rows,'context_matches':context,'sources':sources,'notices':notices,'source_counts':source_counts}
@@ -5060,8 +5068,13 @@ async def settle_pending(day=None):
         except Exception:
             highlightly_changed=0
             logger.warning('Highlightly settlement fallback incomplete.')
+        try:
+            espn_changed=await asyncio.wait_for(free_sources.espn_settle(sys.modules[__name__]),timeout=40)
+        except Exception:
+            espn_changed=0
+            logger.warning('ESPN settlement fallback incomplete.')
         last_settlement = datetime.now(timezone.utc).isoformat()
-        return {"euro_settled":euro_changed,"highlightly_settled":highlightly_changed,"ok": errors == 0, "settled": changed, "matches_checked": len(ids),
+        return {"euro_settled":euro_changed,"highlightly_settled":highlightly_changed,"espn_settled":espn_changed,"ok": errors == 0, "settled": changed, "matches_checked": len(ids),
                 "errors": errors, "checked_at": last_settlement}
 
 @app.post("/api/settle")

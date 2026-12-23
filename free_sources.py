@@ -520,12 +520,12 @@ async def highlightly_cup_matches(a, day):
 
 
 async def espn_cup_matches(a, day):
-    return await _espn_matches(a, day, ESPN_CUPS, 'espn-cups-v1')
+    return await _espn_matches(a, day, ESPN_CUPS, 'espn-cups-v2')
 
 
 async def espn_league_matches(a, day):
     """Meciurile zilei din ligile mari, ESPN gratuit fără cheie."""
-    return await _espn_matches(a, day, ESPN_LEAGUES, 'espn-leagues-v1')
+    return await _espn_matches(a, day, ESPN_LEAGUES, 'espn-leagues-v2')
 
 
 # ESPN scoreboard (6.11.19): gratuit, fără cheie. Folosit doar pentru
@@ -653,14 +653,29 @@ async def _espn_matches(a, day, slugs, cache_name):
     cached = a.cache_read(key)
     if isinstance(cached, dict) and isinstance(cached.get('rows'), list):
         return cached['rows'], {**cached.get('meta', {}), 'cached': True}
-    semaphore = asyncio.Semaphore(18)
+    semaphore = asyncio.Semaphore(12)
 
     async def fetch(slug):
+        # 6.11.37: ESPN cade tranzitoriu (timeout/403) mai ales dimineața
+        # cu 36 de slug-uri deodată; reîncercăm de 3 ori, alternativ pe
+        # gazda de rezervă site.web.api.espn.com, cu pauză scurtă.
+        hosts = [ESPN_BASE,
+                 'https://site.web.api.espn.com/apis/site/v2/sports/soccer',
+                 ESPN_BASE]
+        last = None
         async with semaphore:
-            data = await _http_json(
-                f'{ESPN_BASE}/{slug}/scoreboard',
-                {'dates': day.strftime('%Y%m%d')}, ESPN_HEADERS)
-            return slug, data
+            for attempt, base in enumerate(hosts):
+                try:
+                    r = await _http_get(
+                        f'{base}/{slug}/scoreboard',
+                        {'dates': day.strftime('%Y%m%d')},
+                        ESPN_HEADERS, timeout=10)
+                    return slug, r.json()
+                except Exception as exc:
+                    last = exc
+                    if attempt < len(hosts) - 1:
+                        await asyncio.sleep(0.6 * (attempt + 1))
+        raise last
 
     results = await asyncio.gather(
         *(fetch(slug) for slug in slugs), return_exceptions=True)
@@ -683,9 +698,78 @@ async def _espn_matches(a, day, slugs, cache_name):
     meta = {'returned': returned, 'cups': len(rows),
             'matches': len(rows),
             'complete': complete, 'failures': failures}
-    a.cache_write(key, {'rows': rows, 'meta': meta},
-                  10800 if complete else 900)
+    if complete:
+        a.cache_write(key, {'rows': rows, 'meta': meta}, 10800)
+    elif rows:
+        # Parțial dar util: cache scurt, ca următoarea actualizare să
+        # poată completa programul fără să aștepte 15 minute.
+        a.cache_write(key, {'rows': rows, 'meta': meta}, 300)
+    else:
+        # 6.11.37: eșec total NU se cache-uiește (înainte golul rămânea
+        # 15 min și actualizarea eșua vizibil cu „ESPN indisponibil").
+        # Servim ultimul set bun expirat, dacă există.
+        stale = a.cache_read_stale(key)
+        if isinstance(stale, dict) and stale.get('rows'):
+            return stale['rows'], {**stale.get('meta', {}),
+                                    'cached': True, 'stale': True,
+                                    'complete': False}
     return rows, meta
+
+
+async def espn_settle(a):
+    """Evaluează pronosticurile PENDING din meciuri ESPN terminate.
+
+    6.11.37: înainte evaluarea știa doar football-data.org/Highlightly,
+    deci biletele din ESPN (ex. Supercoppa) rămâneau PENDING la nesfârșit.
+    Potrivire strictă: aceleași echipe (team_key) + start ±2h, scor final
+    regulamentar (fără prelungiri/penalty-uri)."""
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    with a.db() as con:
+        pending = [dict(r) for r in con.execute(
+            """SELECT id,match_id,kickoff,home_team,away_team,market,selection
+               FROM predictions WHERE status='PENDING'
+               AND julianday(kickoff) <= julianday('now')
+               AND julianday(source_updated) < julianday(kickoff)
+               AND julianday(created_at) < julianday(kickoff)""")]
+    if not pending:
+        return 0
+    days = sorted({(a.utc(r['kickoff']).astimezone(a.LOCAL_TZ).date())
+                   for r in pending if a.utc(r['kickoff'])})
+    days = [d for d in days if d >= now.astimezone(a.LOCAL_TZ).date()
+            - timedelta(days=7)]
+    finished = []
+    for day in days:
+        for fetch in (espn_cup_matches, espn_league_matches):
+            try:
+                rows, _meta = await fetch(a, day)
+            except Exception:
+                continue
+            finished.extend(r for r in rows
+                            if r.get('finished') and r.get('score'))
+    changed = 0
+    with a.db() as con:
+        for row in pending:
+            kickoff = a.utc(row['kickoff'])
+            if not kickoff:
+                continue
+            matches = [r for r in finished
+                       if a.utc(r.get('kickoff'))
+                       and abs((a.utc(r['kickoff']) - kickoff).total_seconds())
+                       <= 2 * 3600
+                       and _same_match(a, row['home_team'], row['away_team'],
+                                       r.get('home_team'), r.get('away_team'))]
+            if len(matches) != 1:
+                continue
+            hg, ag = matches[0]['score']
+            won = a.prediction_won(row['market'], row['selection'], hg, ag)
+            if won is None:
+                continue
+            changed += con.execute(
+                """UPDATE predictions SET status=?,actual_result=?
+                   WHERE id=? AND status='PENDING'""",
+                ('WON' if won else 'LOST', f'{hg}-{ag}', row['id'])).rowcount
+    return changed
 
 
 def find_highlightly(a, rows, home, away, kickoff):
