@@ -719,6 +719,86 @@ async def _espn_all_events(day):
     raise last
 
 
+# 6.11.37: rezervă gratuită TheSportsDB (cheie test publică „123”) când
+# ESPN e blocat/limitat de pe IP-ul Vercel. slug ESPN -> idLeague.
+TSDB_LEAGUES = {
+    'eng.1': 4328, 'eng.2': 4329, 'eng.3': 4396, 'eng.4': 4397,
+    'esp.1': 4335, 'esp.2': 4400, 'ger.1': 4331, 'ger.2': 4399,
+    'ita.1': 4332, 'fra.1': 4334, 'fra.2': 4401, 'ned.1': 4337,
+    'bel.1': 4338, 'tur.1': 4339, 'sco.1': 4330, 'gre.1': 4336,
+    'eng.league_cup': 4570, 'esp.copa_del_rey': 4483,
+    'ger.dfb_pokal': 4485, 'ita.coppa_italia': 4506,
+    'fra.coupe_de_france': 4484,
+}
+
+
+async def _tsdb_matches(a, day, slugs):
+    """Meciurile zilei din TheSportsDB gratuit, format ca ESPN."""
+    wanted = {slug: TSDB_LEAGUES[slug] for slug in slugs
+              if slug in TSDB_LEAGUES}
+    if not wanted:
+        return []
+    semaphore = asyncio.Semaphore(10)
+
+    async def fetch(slug, league_id, kind):
+        async with semaphore:
+            try:
+                data = await _http_json(
+                    'https://www.thesportsdb.com/api/v1/json/123/'
+                    f'events{kind}league.php', {'id': league_id},
+                    {'User-Agent': 'Mozilla/5.0'})
+            except Exception:
+                return []
+            out = []
+            for e in (data or {}).get('events') or []:
+                ts = str(e.get('strTimestamp') or '')
+                kickoff = a.utc(ts + '+00:00' if ts and '+' not in ts
+                                and not ts.endswith('Z') else ts)
+                home = (e.get('strHomeTeam') or '').strip()
+                away = (e.get('strAwayTeam') or '').strip()
+                if not kickoff or not home or not away:
+                    continue
+                if kickoff.astimezone(a.LOCAL_TZ).date() != day:
+                    continue
+                name, country = (ESPN_LEAGUES.get(slug)
+                                 or ESPN_CUPS.get(slug))
+                status = str(e.get('strStatus') or '')
+                finished = status in ('FT', 'AET', 'PEN', 'Match Finished')
+                score = None
+                if finished and status == 'FT':
+                    try:
+                        score = [int(e['intHomeScore']),
+                                 int(e['intAwayScore'])]
+                    except (KeyError, TypeError, ValueError):
+                        score = None
+                out.append({
+                    'id': e.get('idEvent'), 'home_team': home,
+                    'away_team': away, 'home_id': e.get('idHomeTeam'),
+                    'away_id': e.get('idAwayTeam'),
+                    'kickoff': kickoff.isoformat(),
+                    'state': 'Finished' if finished else 'Not started',
+                    'finished': bool(score), 'finished_extra': False,
+                    'score': score, 'league': name, 'league_id': slug,
+                    'league_season': None, 'country': country,
+                    'country_code': None, 'round': e.get('intRound'),
+                    'cup': important_cup(name, country)
+                    if slug in ESPN_CUPS else None,
+                    'espn_league': name if slug in ESPN_LEAGUES else None,
+                    'source': 'ESPN'})
+            return out
+
+    batches = await asyncio.gather(*(
+        fetch(slug, lid, kind) for slug, lid in wanted.items()
+        for kind in ('next', 'past')))
+    seen, rows = set(), []
+    for batch in batches:
+        for row in batch:
+            key = (row['home_team'], row['away_team'], row['kickoff'])
+            if key not in seen:
+                seen.add(key); rows.append(row)
+    return rows
+
+
 async def _espn_matches(a, day, slugs, cache_name):
     """Cupele importante ale zilei de la ESPN (gratuit, fără cheie).
 
@@ -750,7 +830,17 @@ async def _espn_matches(a, day, slugs, cache_name):
         a.cache_write(key, {'rows': rows, 'meta': meta}, 10800)
         return rows, meta
     except Exception:
-        pass  # rezervă: cererile per slug de mai jos
+        pass  # rezervă: TheSportsDB, apoi cererile per slug
+    try:
+        tsdb_rows = await _tsdb_matches(a, day, slugs)
+    except Exception:
+        tsdb_rows = []
+    if tsdb_rows:
+        meta = {'returned': len(tsdb_rows), 'cups': len(tsdb_rows),
+                'matches': len(tsdb_rows), 'complete': False,
+                'failures': 0, 'fallback': 'TheSportsDB'}
+        a.cache_write(key, {'rows': tsdb_rows, 'meta': meta}, 3600)
+        return tsdb_rows, meta
     semaphore = asyncio.Semaphore(12)
 
     async def fetch(slug):
