@@ -150,6 +150,9 @@ ALIASES = {
     'real valladolid': 'valladolid', 'celta vigo': 'celta',
     'deportivo la coruna': 'la coruna', 'deportivo alaves': 'alaves',
     'athletic club': 'athletic bilbao', 'atletico madrid': 'athletico madrid',
+    # 6.11.37: ESPN vs football-data.co.uk (Grecia) — fără alias meciul
+    # Olympiacos–AEK Athens rămânea fără rating/pronostic.
+    'olympiacos': 'olympiakos', 'aek athens': 'aek',
 }
 
 
