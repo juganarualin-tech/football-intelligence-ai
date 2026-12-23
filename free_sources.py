@@ -647,6 +647,78 @@ def parse_espn_event(a, slug, event):
             'source': 'ESPN'}
 
 
+# 6.11.37: numele competiției din altGameNote (endpointul „all”) -> slug.
+ESPN_ALT_NAMES = {
+    'english premier league': 'eng.1', 'premier league': 'eng.1',
+    'efl championship': 'eng.2', 'english league championship': 'eng.2',
+    'efl league one': 'eng.3', 'efl league two': 'eng.4',
+    'spanish laliga': 'esp.1', 'laliga': 'esp.1', 'la liga': 'esp.1',
+    'spanish laliga 2': 'esp.2', 'laliga 2': 'esp.2',
+    'german bundesliga': 'ger.1', 'bundesliga': 'ger.1',
+    'german 2. bundesliga': 'ger.2', '2. bundesliga': 'ger.2',
+    'italian serie a': 'ita.1', 'serie a': 'ita.1',
+    'italian serie b': 'ita.2', 'serie b': 'ita.2',
+    'french ligue 1': 'fra.1', 'ligue 1': 'fra.1',
+    'french ligue 2': 'fra.2', 'ligue 2': 'fra.2',
+    'dutch eredivisie': 'ned.1', 'eredivisie': 'ned.1',
+    'liga portugal': 'por.1', 'portuguese primeira liga': 'por.1',
+    'belgian pro league': 'bel.1', 'belgian first division a': 'bel.1',
+    'turkish super lig': 'tur.1', 'super lig': 'tur.1',
+    'scottish premiership': 'sco.1',
+    'greek super league': 'gre.1',
+    'english fa cup': 'eng.fa', 'fa cup': 'eng.fa',
+    'english carabao cup': 'eng.league_cup', 'carabao cup': 'eng.league_cup',
+    'efl cup': 'eng.league_cup',
+    'spanish copa del rey': 'esp.copa_del_rey', 'copa del rey': 'esp.copa_del_rey',
+    'spanish supercopa': 'esp.super_cup', 'supercopa de espana': 'esp.super_cup',
+    'german dfb pokal': 'ger.dfb_pokal', 'dfb pokal': 'ger.dfb_pokal',
+    'german super cup': 'ger.super_cup', 'dfl supercup': 'ger.super_cup',
+    'italian coppa italia': 'ita.coppa_italia', 'coppa italia': 'ita.coppa_italia',
+    'italian supercoppa': 'ita.super_cup', 'supercoppa italiana': 'ita.super_cup',
+    'french coupe de france': 'fra.coupe_de_france',
+    'coupe de france': 'fra.coupe_de_france',
+    'french trophee des champions': 'fra.super_cup',
+    'portuguese taca de portugal': 'por.taca.portugal',
+    'taca de portugal': 'por.taca.portugal',
+    'dutch knvb cup': 'ned.cup', 'knvb cup': 'ned.cup',
+    'uefa super cup': 'uefa.super_cup',
+    'conmebol libertadores': 'conmebol.libertadores',
+    'copa libertadores': 'conmebol.libertadores',
+    'conmebol sudamericana': 'conmebol.sudamericana',
+    'copa sudamericana': 'conmebol.sudamericana',
+    'afc champions league': 'afc.champions',
+    'caf champions league': 'caf.champions',
+}
+
+
+async def _espn_all_events(day):
+    """O singură cerere ESPN pentru toate meciurile zilei (6.11.37).
+
+    Înainte: 36 de cereri (câte una per ligă/cupă) — IP-ul Vercel era
+    limitat tranzitoriu și actualizarea eșua. Endpointul „all” aduce
+    tot programul într-o cerere; filtrăm local după competiție."""
+    hosts = [ESPN_BASE,
+             'https://site.web.api.espn.com/apis/site/v2/sports/soccer',
+             ESPN_BASE]
+    last = None
+    for attempt, base in enumerate(hosts):
+        try:
+            r = await _http_get(f'{base}/all/scoreboard',
+                                {'dates': day.strftime('%Y%m%d'),
+                                 'limit': 500},
+                                ESPN_HEADERS, timeout=12)
+            data = r.json()
+            events = data.get('events') if isinstance(data, dict) else None
+            if isinstance(events, list):
+                return events
+            last = ValueError('format ESPN invalid')
+        except Exception as exc:
+            last = exc
+        if attempt < len(hosts) - 1:
+            await asyncio.sleep(0.6 * (attempt + 1))
+    raise last
+
+
 async def _espn_matches(a, day, slugs, cache_name):
     """Cupele importante ale zilei de la ESPN (gratuit, fără cheie).
 
@@ -656,6 +728,25 @@ async def _espn_matches(a, day, slugs, cache_name):
     cached = a.cache_read(key)
     if isinstance(cached, dict) and isinstance(cached.get('rows'), list):
         return cached['rows'], {**cached.get('meta', {}), 'cached': True}
+    try:
+        events = await _espn_all_events(day)
+        rows = []
+        for event in events:
+            comps = event.get('competitions') or []
+            note = str((comps[0] if comps else {}).get('altGameNote')
+                       or '').split(',')[0].strip().casefold()
+            slug = ESPN_ALT_NAMES.get(note)
+            if slug not in slugs:
+                continue
+            parsed = parse_espn_event(a, slug, event)
+            if parsed:
+                rows.append(parsed)
+        meta = {'returned': len(events), 'cups': len(rows),
+                'matches': len(rows), 'complete': True, 'failures': 0}
+        a.cache_write(key, {'rows': rows, 'meta': meta}, 10800)
+        return rows, meta
+    except Exception:
+        pass  # rezervă: cererile per slug de mai jos
     semaphore = asyncio.Semaphore(12)
 
     async def fetch(slug):
