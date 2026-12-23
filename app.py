@@ -3278,7 +3278,7 @@ async def _refresh_once():
                     model_match, games, fit, recent_fit, label = \
                         await asyncio.wait_for(
                             asyncio.to_thread(_cup_history, m, info, now),
-                            timeout=max(3.0, min(10.0, remaining())))
+                            timeout=max(3.0, min(30.0, remaining())))
                 except Exception:
                     deferred += 1
                     continue  # nemarcat: reîncercăm la următorul refresh
@@ -3301,7 +3301,7 @@ async def _refresh_once():
                             cup=not info.get('espn_league'),
                             history_label=label),
                         timeout=max(2.0, min(4.0 if essential_ready
-                                             else 8.0, remaining())))
+                                             else 25.0, remaining())))
                 except Exception:
                     deferred += 1
                     continue
