@@ -28,7 +28,7 @@ from pydantic import BaseModel
 APP_DIR = Path(__file__).parent
 DB_PATH = os.getenv("DB_PATH", str(APP_DIR / "football_ai.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-APP_VERSION = "6.11.37"
+APP_VERSION = "6.11.38"
 AUTO_RETRY_SECONDS = 1800
 AUTO_RECHECK_SECONDS = 3600
 DAILY_TICKET_MAX = 5
@@ -705,6 +705,29 @@ def _payload_needs_rebuild(key, payload):
             if row: return True
         except Exception:
             pass
+    if kind in ('predictions', 'matches'):
+        # 6.11.38: payload construit înainte de refresh (gol) nu mai
+        # acoperă pronosticurile/meciurile salvate între timp în DB.
+        empty = not (payload.get('predictions') if kind == 'predictions'
+                     else payload.get('matches'))
+        if empty:
+            try:
+                today, start, end = day_bounds()
+                with db() as con:
+                    if kind == 'predictions':
+                        row = con.execute(
+                            "SELECT 1 FROM predictions WHERE "
+                            "julianday(kickoff)>=julianday(?) AND "
+                            "julianday(kickoff)<julianday(?) LIMIT 1",
+                            (start.isoformat(), end.isoformat())).fetchone()
+                    else:
+                        row = con.execute(
+                            "SELECT 1 FROM saved_matches WHERE "
+                            "local_date=? LIMIT 1",
+                            (today.isoformat(),)).fetchone()
+                if row: return True
+            except Exception:
+                pass
     if kind == 'context':
         view = str(key).rsplit(':', 1)[-1]
         for m in payload.get('matches') or []:
@@ -2517,6 +2540,15 @@ async def _matches_producer(date_from: Optional[str]=None, date_to: Optional[str
 @app.get("/api/matches")
 async def matches(date_from: Optional[str]=None, date_to: Optional[str]=None):
     today=day_bounds()[0]
+    if not date_from and not date_to:
+        state = await ensure_today_data()
+        if state == 'refreshed':
+            saved = await _saved_schedule_payload()
+            await asyncio.to_thread(_payload_store_sync,
+                                    f'matches:{today.isoformat()}',
+                                    saved, today)
+            return await _attach_profiles(_tab_decorate(
+                saved, datetime.now(timezone.utc).isoformat(), True, False))
     if date_from or date_to:
         return await tab_response('matches',
             {'day':today.isoformat(),'from':date_from or '',
@@ -3470,12 +3502,17 @@ async def _refresh_once():
                  json.dumps(details)))
     await asyncio.to_thread(_log_refresh)
     try:
-        await asyncio.wait_for(ticket_odds.collect(sys.modules[__name__]),
-                               timeout=25)
         await asyncio.wait_for(asyncio.to_thread(publish_daily_ticket),
-                               timeout=15)
+                               timeout=10)
     except Exception:
         logger.exception("Daily ticket publication failed")
+    try:
+        await asyncio.wait_for(ticket_odds.collect(sys.modules[__name__]),
+                               timeout=8)
+        await asyncio.wait_for(asyncio.to_thread(publish_daily_ticket),
+                               timeout=5)
+    except Exception:
+        logger.warning("Ticket odds enrichment deferred; ticket kept")
     return {"ok": True, **details, "updated_at": stamp,
             "note": "Maximum cinci selecții per meci, cele mai mari procente întâi; 70% nominal, 62% în scenariile testate, minimum 14 meciuri per echipă. Pronosticurile publicate rămân neschimbate."}
 
@@ -3537,7 +3574,7 @@ async def run_manual_refresh():
         # recuperarea rulează doar după eroare/timeout, cu termene scurte.
         if not succeeded:
             try:
-                await asyncio.wait_for(ticket_odds.collect(sys.modules[__name__]),timeout=20)
+                await asyncio.wait_for(ticket_odds.collect(sys.modules[__name__]),timeout=8)
                 await asyncio.wait_for(asyncio.to_thread(publish_daily_ticket),timeout=10)
             except Exception:
                 logger.exception('Ticket recovery after manual refresh failed')
@@ -3559,6 +3596,62 @@ def claim_public_refresh(now=None):
             return 0
         row = con.execute("SELECT next_allowed FROM public_refresh_limit WHERE id=1").fetchone()
         return max(1, row['next_allowed']-now)
+
+
+def _today_counts_sync():
+    today, start, end = day_bounds()
+    with db() as con:
+        pred = con.execute(
+            "SELECT COUNT(*) AS n FROM predictions WHERE "
+            "julianday(kickoff)>=julianday(?) AND julianday(kickoff)<julianday(?)",
+            (start.isoformat(), end.isoformat())).fetchone()['n']
+        matches = con.execute(
+            "SELECT COUNT(*) AS n FROM saved_matches WHERE local_date=?",
+            (today.isoformat(),)).fetchone()['n']
+    return pred, matches
+
+async def ensure_today_data():
+    """6.11.38: pe Vercel SQLite e efemer per instanță; o instanță nouă
+    arăta 0 meciuri/pronosticuri/bilet deși refresh-ul manual reușise pe
+    altă instanță, iar taskurile de fundal sunt înghețate după răspuns.
+    Citirile esențiale (meciuri/pronosticuri/bilet) rulează refresh-ul
+    inline, în aceeași cerere, dacă ziua e goală, sau așteaptă refresh-ul
+    deja pornit pe aceeași instanță. Returnează 'present'/'refreshed'/
+    'empty'; 'empty' după un refresh complet recent = sincer fără
+    selecții eligibile, fără reîncercări grele la fiecare citire."""
+    async def _wait_for_data(seconds=48):
+        waited = 0.0
+        while waited < seconds:
+            await asyncio.sleep(2); waited += 2
+            pred, _m = await asyncio.to_thread(_today_counts_sync)
+            if pred: return True
+            if not refresh_lock.locked() and waited >= 6:
+                return False
+        return False
+    for _attempt in range(2):
+        pred, _m = await asyncio.to_thread(_today_counts_sync)
+        if pred: return 'present'
+        last = await asyncio.to_thread(latest_refresh)
+        if last and last['status'] != 'ERROR':
+            stamp = utc(last['updated_at'])
+            if stamp and (datetime.now(timezone.utc) - stamp).total_seconds() < 900:
+                return 'empty'
+        if refresh_lock.locked():
+            if await _wait_for_data(): return 'refreshed'
+            continue
+        retry_after = await asyncio.to_thread(claim_public_refresh)
+        if retry_after:
+            if await _wait_for_data(): return 'refreshed'
+            pred, _m = await asyncio.to_thread(_today_counts_sync)
+            return 'refreshed' if pred else 'empty'
+        try:
+            await refresh()
+        except Exception:
+            logger.warning('Inline today refresh failed; saved data served')
+        pred, _m = await asyncio.to_thread(_today_counts_sync)
+        return 'refreshed' if pred else 'empty'
+    pred, _m = await asyncio.to_thread(_today_counts_sync)
+    return 'refreshed' if pred else 'empty'
 
 @app.post('/api/refresh/start')
 async def start_manual_refresh(x_admin_token: Optional[str]=Header(default=None)):
@@ -3693,6 +3786,14 @@ async def _predictions_producer(status: Optional[str]=None):
 async def predictions(status: Optional[str]=None):
     today = day_bounds()[0]
     if status in ("TODAY", "PENDING", None):
+        state = await ensure_today_data()
+        if state == 'refreshed':
+            await _build_predictions_payload(status)
+            entry = _precomp_mem.get(
+                f'predictions:{today.isoformat()}:{status or "ALL"}')
+            if entry:
+                return await _attach_profiles(_tab_decorate(
+                    entry[1], entry[0].isoformat(), True, False))
         # 6.11.5: payload precalculat servit instant (chiar vechi,
         # cu reconstrucție în fundal); niciodată producător greu sau
         # fallback greu pe calea citirii.
@@ -4787,6 +4888,14 @@ def _tickets_fallback_sync(offset=0,limit=30):
 async def daily_tickets(offset:int=0, limit:int=30):
     today = day_bounds()[0]
     offset = max(0, offset); limit = max(1, min(90, limit))
+    state = await ensure_today_data()
+    if state == 'refreshed':
+        await _build_tickets_payload(offset, limit)
+        entry = _precomp_mem.get(
+            f'tickets:{today.isoformat()}:{offset}:{limit}')
+        if entry:
+            return await _attach_profiles(_tab_decorate(
+                entry[1], entry[0].isoformat(), True, False))
     # 6.11.5: biletul salvat se servește instant din payload
     # precalculat; reconstrucția rulează în fundal.
     return await precomputed_response(
@@ -5175,10 +5284,10 @@ async def automatic_daily_refresh():
                         logger.exception('Daily refresh failed')
                         log_refresh_failure(exc)
                     finally:
-                        await asyncio.wait_for(ticket_odds.collect(sys.modules[__name__]),timeout=45)
+                        await asyncio.wait_for(ticket_odds.collect(sys.modules[__name__]),timeout=8)
                         await asyncio.wait_for(asyncio.to_thread(publish_daily_ticket),timeout=20)
                 else:
-                    await asyncio.wait_for(ticket_odds.collect(sys.modules[__name__]),timeout=45)
+                    await asyncio.wait_for(ticket_odds.collect(sys.modules[__name__]),timeout=8)
                     await asyncio.wait_for(asyncio.to_thread(publish_daily_ticket),timeout=20)
         except Exception:
             logger.exception('Automatic refresh/ticket maintenance failed')
